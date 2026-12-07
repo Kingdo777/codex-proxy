@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="referrer" content="no-referrer">
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/simulator.css">
+  <script src="/simulator.js" defer></script>
+  <script src="/app.js" defer></script>
+  <title>Codex Proxy · 本地控制台</title>
+</head>
+<body>
+  <a class="skip" href="#main">跳至主要内容</a>
+  <aside class="sidebar">
+    <a class="brand" href="/" aria-label="Codex Proxy 工作台">
+      <span class="logo" aria-hidden="true"><i></i><b></b></span>
+      <span>Codex<span class="brand-light">Proxy</span></span>
+    </a>
+    <nav aria-label="主导航">
+      <div class="nav-caption">工作空间</div>
+      <a class="nav-item" id="overview-link" href="/"><i data-icon="overview"></i>工作台概览</a>
+      <a class="nav-item" id="chat-link" href="/chat"><i data-icon="chat"></i>聊天模拟器</a>
+      <div class="nav-caption settings-caption">设置</div>
+      <a class="nav-item" id="settings-link" href="/settings/robot"><i data-icon="sliders"></i>机器人接入</a>
+      <a class="nav-item" id="updates-link" href="/settings/updates"><i data-icon="refresh"></i>应用更新</a>
+    </nav>
+    <div class="sidebar-foot"><span class="cli-icon" aria-hidden="true">›_</span><div><strong>本地工作区</strong><small>Codex CLI</small></div></div>
+  </aside>
+  <div class="shell">
+    <header class="topbar"><div class="crumb"><i data-icon="panel"></i><span id="crumb-group">工作空间</span><span class="slash">/</span><strong id="crumb-page">工作台概览</strong></div><span class="local"><i data-icon="monitor"></i>本机控制台</span></header>
+    <main id="main" tabindex="-1"></main>
+  </div>
+  <noscript>请启用 JavaScript 以查看项目和配置机器人。</noscript>
+</body>
+</html>

@@ -1,0 +1,178 @@
+import { createServer } from 'node:http';
+import { readFile } from 'node:fs/promises';
+import { accountKey, SIMULATOR_ACCOUNT } from './store.mjs';
+import { parseSettings } from './office.mjs';
+import { loadWorkspace } from './chat.mjs';
+
+const files = new Map([
+  ['/', ['index.html', 'text/html']],
+  ['/chat', ['index.html', 'text/html']],
+  ['/chat/', ['index.html', 'text/html']],
+  ['/settings/robot', ['index.html', 'text/html']],
+  ['/settings/robot/', ['index.html', 'text/html']],
+  ['/settings/updates', ['index.html', 'text/html']],
+  ['/settings/updates/', ['index.html', 'text/html']],
+  ['/app.js', ['app.js', 'text/javascript']],
+  ['/simulator.js', ['simulator.js', 'text/javascript']],
+  ['/simulator.css', ['simulator.css', 'text/css']],
+  ['/styles.css', ['styles.css', 'text/css']]
+]);
+
+class HttpError extends Error {
+  constructor(status, message) { super(message); this.status = status; }
+}
+
+function json(response, status, data) {
+  response.writeHead(status, { 'content-type': 'application/json; charset=utf-8' });
+  response.end(JSON.stringify(data));
+}
+
+async function readBody(request) {
+  if (request.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') {
+    throw new HttpError(415, '请使用 application/json。');
+  }
+  let size = 0;
+  const chunks = [];
+  for await (const chunk of request) {
+    size += chunk.length;
+    if (size > 256 * 1024) throw new HttpError(413, '消息超过 256 KiB。');
+    chunks.push(chunk);
+  }
+  let data;
+  try { data = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { throw new HttpError(400, 'JSON 格式错误。'); }
+  if (!data || typeof data !== 'object' || Array.isArray(data)) throw new HttpError(400, '请求体必须是 JSON 对象。');
+  return data;
+}
+
+function only(request, response, ...methods) {
+  if (!methods.includes(request.method)) {
+    response.setHeader('allow', methods.join(', '));
+    throw new HttpError(405, '请求方法不支持。');
+  }
+}
+
+function listener(handler) {
+  return createServer({ requestTimeout: 30_000, headersTimeout: 15_000 }, (req, res) => {
+    res.setHeader('cache-control', 'no-store');
+    res.setHeader('x-content-type-options', 'nosniff');
+    res.setHeader('referrer-policy', 'no-referrer');
+    handler(req, res).catch(error => {
+      if (!error.status) console.error('处理 HTTP 请求时遇到内部错误。');
+      if (!res.headersSent) json(res, error.status || 500, { error: error.status ? error.message : '服务暂时无法完成请求。' });
+      else res.end();
+    });
+  });
+}
+
+function visibleSettings(settings, callbackOrigin) {
+  return {
+    url: settings.url, appId: settings.appId, hasToken: Boolean(settings.token),
+    callbackUrl: callbackOrigin.replace(/\/+$/, '') + '/callbacks/office/' + settings.secret
+  };
+}
+
+function requireSessionId(sessionId) {
+  if (typeof sessionId !== 'string' || !sessionId.trim() || sessionId.length > 1024) {
+    throw new HttpError(400, 'sessionId 必须是 1 到 1024 个字符的非空字符串。');
+  }
+  return sessionId;
+}
+
+async function readMessage(request) {
+  const { sessionId, text } = await readBody(request);
+  requireSessionId(sessionId);
+  if (typeof text !== 'string' || !text.trim()) throw new HttpError(400, 'text 必须是非空字符串。');
+  return { sessionId, text };
+}
+
+function acceptMessage(store, worker, response, account, { sessionId, text }) {
+  store.enqueue(account, sessionId, text);
+  json(response, 202, { accepted: true });
+  worker.schedule();
+}
+
+export function callbackServer({ store, worker }) {
+  return listener(async (req, res) => {
+    const path = '/callbacks/office/' + store.settings().secret;
+    if (req.url !== path) throw new HttpError(404, '回调地址不存在。');
+    only(req, res, 'POST');
+    const message = await readMessage(req);
+    const settings = store.settings();
+    if (req.url !== '/callbacks/office/' + settings.secret) throw new HttpError(404, '回调地址已变更。');
+    if (!settings.token) throw new HttpError(503, '请先在设置页配置机器人。');
+    acceptMessage(store, worker, res, accountKey(settings), message);
+  });
+}
+
+export async function overview(codex) {
+  const projects = (await loadWorkspace(codex)).map(({ key, name, roots, threads }) => ({
+    id: key, name, path: roots.find(Boolean) || '',
+    threads: threads.map(({ id, title, status, updatedAt }) => ({ id, title, status, updatedAt }))
+  }));
+  return { connected: true, projects };
+}
+
+export function adminServer({ store, codex, callbackOrigin, worker, updater }) {
+  return listener(async (req, res) => {
+    const host = req.headers.host;
+    const port = req.socket.localPort;
+    const suffix = port === 80 ? '' : ':' + port;
+    if (!['127.0.0.1' + suffix, 'localhost' + suffix].includes(host)) throw new HttpError(403, '管理页仅允许本机访问。');
+    if (req.headers.origin && req.headers.origin !== 'http://' + host) throw new HttpError(403, '请求来源不匹配。');
+    res.setHeader('content-security-policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'");
+    const path = req.url.split('?')[0];
+    if (path === '/api/desktop/status') {
+      only(req, res, 'GET');
+      return json(res, 200, { product: 'codex-proxy', pid: process.pid,
+        busy: Boolean(worker.jobs?.size || worker.simulatorJobs?.size) });
+    }
+    if (path === '/api/simulator/messages') {
+      only(req, res, 'POST', 'GET');
+      if (req.method === 'POST') {
+        return acceptMessage(store, worker, res, SIMULATOR_ACCOUNT, await readMessage(req));
+      }
+      const query = new URL(req.url, 'http://localhost').searchParams;
+      const sessionId = requireSessionId(query.get('sessionId'));
+      const cursor = query.get('after') ?? '0';
+      const after = Number(cursor);
+      if (!/^\d+$/.test(cursor) || !Number.isSafeInteger(after)) {
+        throw new HttpError(400, 'after 必须是非负整数。');
+      }
+      return json(res, 200, store.simulatorMessages(sessionId, after));
+    }
+    if (path === '/api/settings') {
+      only(req, res, 'GET', 'PUT');
+      if (req.method === 'PUT') {
+        const body = await readBody(req);
+        let settings;
+        try { settings = parseSettings(body, store.settings()); } catch (error) { throw new HttpError(400, error.message); }
+        store.saveSettings(settings);
+        worker.schedule();
+      }
+      return json(res, 200, visibleSettings(store.settings(), callbackOrigin));
+    }
+    if (path === '/api/updates') {
+      only(req, res, 'GET', 'POST');
+      if (req.method === 'GET') return json(res, 200, await updater.status());
+      const { action } = await readBody(req);
+      if (!['check', 'install'].includes(action)) throw new HttpError(400, '无法识别更新操作。');
+      return json(res, 200, action === 'check' ? await updater.check() : await updater.install());
+    }
+    if (path === '/api/overview') {
+      only(req, res, 'GET');
+      try { return json(res, 200, await overview(codex)); }
+      catch { return json(res, 503, { connected: false, projects: [], error: '无法读取 Codex 工作区，请确认本机 Codex 已登录且命令行可用。' }); }
+    }
+    if (path === '/settings' || path === '/settings/') {
+      only(req, res, 'GET', 'HEAD');
+      res.writeHead(302, { location: '/settings/robot' });
+      return res.end();
+    }
+    const file = files.get(path);
+    if (!file) throw new HttpError(404, '页面不存在。');
+    only(req, res, 'GET', 'HEAD');
+    const buffer = await readFile(new URL('../public/' + file[0], import.meta.url));
+    res.writeHead(200, { 'content-type': file[1] + '; charset=utf-8' });
+    res.end(req.method === 'HEAD' ? undefined : buffer);
+  });
+}

@@ -1,0 +1,69 @@
+.sim-panel { overflow: hidden; display: flex; flex-direction: column; height: clamp(470px,calc(100dvh - 240px),830px); }
+.sim-header { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 16px 22px; border-bottom: 1px solid var(--line); }
+.sim-identity,.sim-actions,.sim-shortcuts,.sim-compose-foot,.sim-byline { display: flex; align-items: center; }
+.sim-identity { gap: 11px; }
+.sim-identity h2 { font: 620 16px/1.4 "Segoe UI","Microsoft YaHei UI",sans-serif; letter-spacing: -.02em; }
+.sim-state { font-size: 11px; color: var(--muted); display: flex; align-items: center; gap: 5px; padding-top: 2px; }
+.sim-state .dot { background: #869183; }
+.sim-state[data-state="ready"] .dot { background: #729878; }
+.sim-state[data-state="busy"] .dot { background: #c8914a; }
+.sim-state[data-state="error"] .dot { background: #b45e4f; }
+.sim-actions { gap: 7px; }
+.sim-actions select { font: inherit; font-size: 12px; border: 1px solid #cfd7cf; background: #fff; color: #3b483e; border-radius: 6px; padding: 7px 6px; max-width: 160px; }
+.sim-actions select:focus-visible { outline: 3px solid #58a783; outline-offset: 2px; }
+.sim-actions .button { font-size: 12px; padding: 5px 10px; }
+.sim-log { overflow-y: auto; overscroll-behavior-y: contain; flex: 1; min-height: 0; background-color: #f8faf6; padding: 20px clamp(13px,3.5vw,55px); scrollbar-gutter: stable; overflow-anchor: none; }
+.sim-empty { min-height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 11px; text-align: center; }
+.sim-empty-symbol { width: 60px; height: 60px; display: grid; place-items: center; color: #3c6349; border: 1px solid #d0ddc9; background-color: #eaf1e5; background-image: radial-gradient(#6f8c7128 .8px,transparent 1px); background-size: 6px 6px; border-radius: 18px; transform: rotate(-5deg); }
+.sim-empty-symbol [data-icon] { width: 26px; height: 26px; transform: rotate(5deg); }
+.sim-empty h3 { font-size: 17px; font-weight: 600; letter-spacing: -.025em; }
+.sim-empty p { font-size: 12px; line-height: 1.7; color: var(--muted); max-width: 370px; }
+.sim-message { display: flex; align-items: flex-start; flex-direction: column; margin-bottom: 17px; }
+.sim-message:last-child { margin-bottom: 0; }
+.sim-message.mine { align-items: flex-end; }
+.sim-byline { gap: 8px; margin: 0 3px 5px; font-size: 11px; color: #657269; }
+.sim-byline strong { font-weight: 600; }
+.sim-byline time { font: 10px var(--mono); color: #6c776d; }
+.sim-bubble { max-width: min(88%,840px); min-width: 0; border-radius: 2px 11px 11px; background: #fff; border: 1px solid #dbe2d8; padding: 10px 14px; font-size: 14px; line-height: 1.7; overflow-wrap: anywhere; }
+.mine .sim-bubble { border-radius: 11px 2px 11px 11px; background: #e1eedc; border-color: #cedec8; white-space: pre-wrap; }
+.sim-bubble > * { margin: 0; }
+.sim-bubble > * + * { margin-top: 6px; }
+.sim-bubble hr { border: 0; border-top: 1px solid #ccd9ca; margin: 14px 0 10px; }
+.sim-bubble ul,.sim-bubble ol { padding-left: 1.6em; }
+.sim-bubble pre { overflow: auto; max-width: 100%; padding: 9px 11px; border-radius: 6px; background: #24382c; color: #e5eee1; font: 12px/1.6 var(--mono); }
+.sim-bubble :not(pre)>code { background: #edf3e9; color: #385a43; border-radius: 4px; padding: 2px 4px; font: 12px/1.5 var(--mono); }
+.sim-bubble h3 { font-size: 15px; }
+.sim-bubble blockquote { color: var(--muted); border-left: 3px solid #afc5ac; padding-left: 9px; }
+.sim-bubble a { color: #285c3e; text-decoration: underline; }
+.sim-notice { border-top: 1px solid #ebd9bc; background: #fcf5e8; color: #775326; padding: 6px 18px; font-size: 12px; overflow-wrap: anywhere; }
+.sim-compose { border-top: 1px solid var(--line); background: white; padding: 13px 20px 15px; }
+.sim-shortcuts { gap: 6px; flex-wrap: wrap; margin-bottom: 9px; }
+.sim-shortcuts button { font: inherit; font-size: 11px; color: #4d6953; border: 1px solid #d9e3d5; border-radius: 15px; background: #f4f7f1; padding: 4px 10px; }
+.sim-shortcuts button:hover { background: #e8f0e4; }
+.sim-composer-box { border-radius: 8px; border: 1px solid #cfd8cd; padding: 8px 10px; background: #fcfdfb; }
+.sim-composer-box:focus-within { border-color: #70a980; box-shadow: 0 0 0 2px #dcebdd; }
+.sim-composer-box textarea { display: block; width: 100%; border: none; background: transparent; outline: none; resize: vertical; min-height: 42px; max-height: 18dvh; padding: 2px; font: inherit; font-size: 13px; line-height: 1.65; color: var(--ink); }
+.sim-compose-foot { justify-content: space-between; gap: 8px; }
+.sim-compose-foot small { color: var(--muted); font-size: 11px; }
+.sim-compose-foot .button { font-size: 12px; padding: 4px 11px; }
+.sim-compose-foot .button:disabled { opacity: .58; cursor: default; }
+@media (max-width:620px) {
+  .sidebar { flex-wrap: wrap; }
+  .sidebar nav { flex-wrap: wrap; }
+  .sim-panel { height: max(445px,calc(100dvh - 213px)); }
+  .sim-header { padding: 10px; gap: 6px; }
+  .sim-actions select { max-width: 76px; }
+  .sim-header .logo { display: none; }
+  .sim-identity h2 { font-size: 14px; }
+  .sim-state { font-size: 10px; }
+  .sim-actions .button { padding: 4px 5px; }
+  .sim-actions { gap: 3px; }
+  .sim-bubble { max-width: 96%; font-size: 13px; padding: 8px 10px; }
+  .sim-log { padding: 12px; }
+  .sim-compose { padding: 9px 10px; }
+}
+@media (max-width:500px) {
+  .sidebar { display: flex; gap: 5px; padding-block: 7px; }
+  .sidebar nav { width: 100%; justify-content: space-between; }
+  .sidebar nav .nav-item { justify-content: center; flex: 1; }
+}

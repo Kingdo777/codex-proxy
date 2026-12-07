@@ -1,0 +1,283 @@
+'use strict';
+
+function renderSimulator() {
+  const legacyKey = 'codex-proxy.simulator.sessions.v1';
+  const recordPrefix = 'codex-proxy.simulator.session.v2/';
+  const selectedKey = 'codex-proxy.simulator.selected.v2';
+  const drafts = new Map();
+  const sending = new Set();
+  const sendErrors = new Map();
+  const sessions = new Map();
+  let active;
+
+  main.innerHTML = `<section class="page-head"><div><h1>聊天模拟器</h1><p>和办公软件一样，回复每条消息底部的数字即可操作。</p></div></section>
+    <section class="card sim-panel" aria-label="办公聊天模拟器">
+      <header class="sim-header">
+        <div class="sim-identity"><span class="logo" aria-hidden="true"><i></i><b></b></span><div><h2>Codex Proxy 助手</h2><span class="sim-state" id="sim-state" role="status"><i class="dot"></i><span></span></span></div></div>
+        <div class="sim-actions"><select id="sim-session" aria-label="切换模拟会话"></select><button type="button" class="button" id="sim-new">新建会话</button></div>
+      </header>
+      <div class="sim-log" id="sim-log" role="log" aria-label="聊天消息" aria-live="polite" aria-relevant="additions" tabindex="0"></div>
+      <div class="sim-notice" id="sim-notice" role="status" hidden></div>
+      <form class="sim-compose" id="sim-form">
+        <div class="sim-shortcuts" role="group" aria-label="快捷输入"><button type="button" data-prompt="0">上一级 · 0</button><button type="button" data-prompt="00">主菜单 · 00</button><button type="button" data-prompt="/help">使用帮助</button></div>
+        <div class="sim-composer-box"><textarea id="sim-input" rows="2" aria-label="消息" placeholder="回复菜单序号，或在交互对话中输入消息…"></textarea>
+        <div class="sim-compose-foot"><small>Enter 发送 · Shift + Enter 换行</small><button class="button primary" id="sim-send" type="submit">发送<i data-icon="arrow"></i></button></div></div>
+      </form>
+    </section>`;
+  paintIcons();
+  const log = byId('sim-log'), input = byId('sim-input'), picker = byId('sim-session');
+  const sendButton = byId('sim-send'), state = byId('sim-state'), notice = byId('sim-notice');
+
+  function addSession(record) {
+    sessions.set(record.id,record);
+    try { localStorage.setItem(recordPrefix+record.id,JSON.stringify(record)); } catch { /* Keep the session in memory when storage is unavailable. */ }
+  }
+  function makeSession() {
+    const session = {id:'sim-'+crypto.randomUUID(),createdAt:Date.now()};
+    addSession(session);
+    return session.id;
+  }
+  function rememberRecord(key,value) {
+    try {
+      const record=JSON.parse(value);
+      if (record?.id===key.slice(recordPrefix.length) && Number.isFinite(record.createdAt)) sessions.set(record.id,record);
+    } catch { /* Ignore a malformed entry without losing other sessions. */ }
+  }
+  function updatePicker(selected) {
+    const ordered=Array.from(sessions.values()).sort((a,b)=>a.createdAt-b.createdAt || a.id.localeCompare(b.id));
+    picker.replaceChildren(...ordered.map((s,i)=>new Option(s.name || '会话 '+(i+1),s.id,false,s.id===selected)));
+  }
+  function loadSaved() {
+    try {
+      for (const key of Object.keys(localStorage)) {
+        if (key.startsWith(recordPrefix)) rememberRecord(key,localStorage.getItem(key));
+      }
+      let legacy;
+      try { legacy=JSON.parse(localStorage.getItem(legacyKey)); } catch { /* Existing v2 sessions remain available. */ }
+      if (Array.isArray(legacy?.sessions)) {
+        legacy.sessions.forEach((s,i)=>{
+          if (typeof s?.id==='string' && typeof s.name==='string' && !sessions.has(s.id)) addSession({id:s.id,name:s.name,createdAt:i});
+        });
+      }
+      const selected=sessionStorage.getItem(selectedKey) || localStorage.getItem(selectedKey) || legacy?.selected;
+      if (sessions.has(selected)) return selected;
+    } catch { /* Browser storage may be unavailable. */ }
+    return sessions.keys().next().value || makeSession();
+  }
+  function syncComposer() {
+    const isSending = sending.has(active.id);
+    sendButton.disabled = isSending || !input.value.trim();
+    sendButton.firstChild.textContent = isSending ? '发送中' : '发送';
+    const badge = active.readError ? ['error','连接中断'] : isSending ? ['busy','正在发送'] : active.pending ? ['busy','正在处理消息'] : !active.loaded ? ['loading','正在读取会话'] : ['ready','本地会话'];
+    state.dataset.state = badge[0];
+    state.lastElementChild.textContent = badge[1];
+    const feedback = [sendErrors.get(active.id),active.readError].filter(Boolean).join(' ');
+    notice.textContent = feedback;
+    notice.hidden = !feedback;
+  }
+  function showEmpty(loaded) {
+    log.innerHTML = `<div class="sim-empty"><span class="sim-empty-symbol"><i data-icon="chat"></i></span><h3></h3><p></p></div>`;
+    log.querySelector('h3').textContent = loaded ? '选择聊天模式' : '正在读取会话';
+    log.querySelector('p').textContent = loaded ? '回复 1 查看项目和对话记录，回复 2 创建项目或与 Codex 对话。' : '正在加载此会话的消息记录。';
+    paintIcons(log);
+  }
+  function openSession(id) {
+    if (active) {
+      drafts.set(active.id,input.value);
+      clearTimeout(active.timer);
+      active.controller.abort();
+    }
+    active = {id,after:0,loaded:false,pending:false,reading:false,readAgain:false,readError:'',controller:new AbortController(),timer:null};
+    updatePicker(id);
+    input.value = drafts.get(id) || '';
+    try {
+      sessionStorage.setItem(selectedKey,id);
+      localStorage.setItem(selectedKey,id);
+    } catch { /* The tab retains its selection in memory. */ }
+    showEmpty(false);
+    syncComposer();
+    readMessages(active);
+  }
+
+  function formattedText(container,text) {
+    // Build text and a small set of Markdown elements directly in the DOM.
+    // Assistant output can contain HTML examples; those remain ordinary text.
+    function inline(parent,source) {
+      const pattern = /(?<escape>\\[\x21-\x2f\x3a-\x40\x5b-\x60\x7b-\x7e])|`(?<code>[^`\n]+)`|\*\*(?<strong>(?:\\[^\n]|[^*\\\n]|\*(?!\*))+)\*\*|\[(?<label>(?:\\[^\n]|[^\]\\\n])+)\]\((?<url>https?:\/\/[^\s)]+)\)/g;
+      let start = 0;
+      for (const match of source.matchAll(pattern)) {
+        parent.append(source.slice(start,match.index));
+        const token = match[0];
+        const {escape,code,strong,label,url:href}=match.groups;
+        if (escape) parent.append(escape.slice(1));
+        else if (code) parent.append(make('code','',code));
+        else if (strong) {
+          const element=make('strong');
+          inline(element,strong);
+          parent.append(element);
+        }
+        else {
+          let url;
+          try { url = new URL(href); } catch { /* Leave an invalid link as text. */ }
+          if (url && ['https:','http:'].includes(url.protocol)) {
+            const link = make('a');
+            inline(link,label);
+            link.href=url.href; link.target='_blank'; link.rel='noopener noreferrer';
+            parent.append(link);
+          } else parent.append(token);
+        }
+        start=match.index+token.length;
+      }
+      parent.append(source.slice(start));
+    }
+    let list=null, code=null, fence='';
+    for (const line of text.replace(/\r\n?/g,'\n').split('\n')) {
+      const delimiter=/^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+      if (code) {
+        if (delimiter && delimiter[1][0]===fence[0] && delimiter[1].length>=fence.length && !delimiter[2].trim()) {
+          code=null; fence='';
+        } else code.append(line+'\n');
+        continue;
+      }
+      if (delimiter && !(delimiter[1][0]==='`' && delimiter[2].includes('`'))) {
+        list=null;
+        fence=delimiter[1];
+        const pre=make('pre'); code=make('code'); pre.append(code); container.append(pre); continue;
+      }
+      if (/^\s*-{3,}\s*$/.test(line)) {
+        list=null;
+        container.append(make('hr'));
+        continue;
+      }
+      const item=line.match(/^\s*(?:([-*])|(\d+)[.)])\s+(.+)/);
+      if (item) {
+        const type=item[1]?'ul':'ol';
+        if (!list || list.localName!==type) {
+          list=make(type);
+          if (type==='ol') list.start=Number(item[2]);
+          container.append(list);
+        }
+        const li=make('li'); inline(li,item[3]); list.append(li); continue;
+      }
+      list=null;
+      if (!line.trim()) continue;
+      const heading=line.match(/^#{1,6}\s+(.+)/), quote=line.match(/^>\s?(.*)/);
+      const el=make(heading?'h3':quote?'blockquote':'p');
+      inline(el,heading?.[1] || quote?.[1] || line);
+      container.append(el);
+    }
+  }
+  function renderMessage(message) {
+    const mine=message.role==='user';
+    const row=make('article','sim-message'+(mine?' mine':''));
+    const header=make('div','sim-byline'), timestamp=new Date(message.createdAt);
+    const time=make('time');
+    if (Number.isFinite(timestamp.getTime())) {
+      time.dateTime=timestamp.toISOString();
+      const options={hour:'2-digit',minute:'2-digit'};
+      if (timestamp.toDateString()!==new Date().toDateString()) { options.month='numeric'; options.day='numeric'; }
+      time.textContent=timestamp.toLocaleString('zh-CN',options);
+    }
+    header.append(make('strong','',mine?'我':'Codex Proxy'),time);
+    const bubble=make('div','sim-bubble');
+    if (mine) bubble.textContent=message.text; else formattedText(bubble,message.text);
+    row.append(header,bubble);
+    return row;
+  }
+  async function readMessages(view) {
+    if (view!==active) return;
+    clearTimeout(view.timer);
+    if (view.reading) { view.readAgain=true; return; }
+    view.reading=true;
+    try {
+      do {
+        view.readAgain=false;
+        const query=new URLSearchParams({sessionId:view.id,after:String(view.after)});
+        const data=await api('/api/simulator/messages?'+query,{signal:view.controller.signal});
+        if (view!==active) return;
+        const atBottom=!view.loaded || log.scrollHeight-log.scrollTop-log.clientHeight<64;
+        view.readError='';
+        const messages=data.messages.filter(m=>m.id>view.after);
+        if (messages.length) {
+          if (!view.after) log.replaceChildren();
+          const fragment=document.createDocumentFragment();
+          messages.forEach(m=>fragment.append(renderMessage(m)));
+          log.append(fragment);
+          view.after=messages[messages.length-1].id;
+        } else if (!view.loaded && !view.after) showEmpty(true);
+        view.loaded=true;
+        view.pending=data.pending;
+        if (atBottom) log.scrollTop=log.scrollHeight;
+        if (data.hasMore && messages.length) view.readAgain=true;
+        syncComposer();
+      } while (view.readAgain);
+    } catch (e) {
+      if (view!==active || view.controller.signal.aborted) return;
+      view.readError='无法读取消息，正在自动重连。'+e.message;
+      if (!view.loaded) {
+        log.querySelector('.sim-empty h3').textContent='等待连接会话';
+        log.querySelector('.sim-empty p').textContent='连接恢复后将自动加载消息记录。';
+      }
+      syncComposer();
+    } finally {
+      view.reading=false;
+      if (view===active) {
+        const delay=document.hidden?5000:view.readError?3000:view.pending?700:1800;
+        view.timer=setTimeout(()=>readMessages(view),delay);
+      }
+    }
+  }
+
+  async function sendMessage(event) {
+    event.preventDefault();
+    const view=active, value=input.value;
+    if (!value.trim() || sending.has(view.id)) return;
+    sending.add(view.id);
+    sendErrors.delete(view.id);
+    syncComposer();
+    try {
+      await api('/api/simulator/messages',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sessionId:view.id,text:value})});
+      if (active.id===view.id && input.value===value) { input.value=''; drafts.delete(view.id); }
+      else if (active.id!==view.id && drafts.get(view.id)===value) drafts.delete(view.id);
+      if (active.id===view.id) { active.pending=true; log.scrollTop=log.scrollHeight; }
+    } catch (e) {
+      sendErrors.set(view.id,'发送未获确认：'+e.message+'。请核对消息记录后重试。');
+    } finally {
+      sending.delete(view.id);
+      syncComposer();
+      if (active.id===view.id) readMessages(active);
+    }
+  }
+  input.addEventListener('input',()=>{
+    drafts.set(active.id,input.value);
+    syncComposer();
+  });
+  let composing=false;
+  input.addEventListener('compositionstart',()=>{composing=true;});
+  input.addEventListener('compositionend',()=>{composing=false;});
+  input.addEventListener('keydown',event=>{
+    if (event.key==='Enter' && !event.shiftKey && !event.isComposing && !composing && event.keyCode!==229) {
+      event.preventDefault();
+      if (!event.repeat && !sendButton.disabled) byId('sim-form').requestSubmit();
+    }
+  });
+  byId('sim-form').addEventListener('submit',sendMessage);
+  byId('sim-new').onclick=()=>{openSession(makeSession()); input.focus();};
+  picker.onchange=()=>openSession(picker.value);
+  for (const button of document.querySelectorAll('[data-prompt]')) {
+    button.onclick=()=>{
+      input.value = button.dataset.prompt;
+      input.setSelectionRange(input.value.length, input.value.length);
+      input.dispatchEvent(new Event('input'));
+      input.focus();
+    };
+  }
+  document.addEventListener('visibilitychange',()=>{ if (!document.hidden) readMessages(active); });
+  window.addEventListener('storage',event=>{
+    if (event.key?.startsWith(recordPrefix) && event.newValue) {
+      rememberRecord(event.key,event.newValue);
+      updatePicker(active.id);
+    }
+  });
+  openSession(loadSaved());
+}

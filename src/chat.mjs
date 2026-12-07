@@ -1,0 +1,370 @@
+import { loadWorkspace, markdownLabel, projectStatus, readHistory, statusOf, threadStatus, titleOf } from './chat-data.mjs';
+export { loadWorkspace } from './chat-data.mjs';
+
+const PAGE_SIZE = 8;
+const option = (action, label, value) => ({ action, label, value });
+const home = (host = '本机') => ({
+  screen: 'home', mode: 'view', connectionId: 'local', host, heading: 'Codex 主菜单',
+  body: '**Codex 主菜单**\n\n选择查看或交互模式。',
+  options: [option('view', '查看模式 · 项目、对话与内容'), option('interact', '交互模式 · 与 Codex 对话或创建项目')],
+});
+
+function restore(stored) {
+  if (stored?.menuVersion === 2 && stored.stack?.length) return structuredClone(stored);
+  // An older selected thread was writable by default. Require a new explicit mode choice.
+  return { menuVersion: 2, stack: [home()], models: { local: stored?.models || {} } };
+}
+
+const aliases = new Map(Object.entries({
+  主菜单: 'home', 菜单: 'home', 帮助: 'home', help: 'home', 返回: 'back', 上一级: 'back',
+  查看: 'view', 交互: 'interact', 项目: 'projects', 选择项目: 'project', 对话: 'chats',
+  选择对话: 'chat', 状态: 'status', 进展: 'status', 记录: 'history', 模型: 'models', 选择模型: 'model',
+}));
+
+export function parseMessage(text) {
+  const trimmed = text.trim();
+  if (trimmed.startsWith('//')) return { prompt: trimmed.slice(1) };
+  if (trimmed === '00') return { command: 'home', arg: '' };
+  if (trimmed === '0') return { command: 'back', arg: '' };
+  if (/^\d+$/.test(trimmed)) return { command: 'number', arg: trimmed };
+  const compact = /^记录\s*(\d+)$/.exec(trimmed);
+  if (compact) return { command: 'history', arg: compact[1] };
+  const [, word = '', rest = ''] = /^(\S+)(?:\s+([\s\S]*))?$/.exec(trimmed) || [];
+  const arg = rest.trim();
+  if (word === '/say' && arg) return { prompt: arg };
+  if (word.startsWith('/')) {
+    const command = word.slice(1).toLowerCase();
+    return { command: aliases.get(command) || command, arg };
+  }
+  if (aliases.has(word) && (!arg || word.startsWith('选择') || /^\d+$/.test(arg))) {
+    return { command: aliases.get(word), arg };
+  }
+  return { prompt: text };
+}
+
+const top = state => state.stack.at(-1);
+export function isChatPrompt(text, state) {
+  return state?.menuVersion === 2 && top(state)?.screen === 'talk' && 'prompt' in parseMessage(text);
+}
+export function isProgressQuery(text, state) {
+  const parsed = parseMessage(text);
+  if (parsed.command === 'status' && !parsed.arg) return true;
+  return parsed.command === 'number' && state?.menuVersion === 2 &&
+    top(state).options[Number(parsed.arg) - 1]?.action === 'status';
+}
+
+function closeCodeFence(body) {
+  let fence = '';
+  for (const line of body.split('\n')) {
+    const match = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (!match) continue;
+    if (!fence && !(match[1][0] === '`' && match[2].includes('`'))) fence = match[1];
+    else if (fence && match[1][0] === fence[0] && match[1].length >= fence.length && !match[2].trim()) fence = '';
+  }
+  return fence ? body + '\n' + fence : body;
+}
+
+export function withMenu(body, state) {
+  const frame = state?.menuVersion === 2 && state.stack?.length ? top(state) : home();
+  const choices = frame.options.map(({ label }, index) => '`' + (index + 1) + '` ' + label);
+  if (frame.screen === 'talk') choices.push('直接发文字继续对话，生成中发文字可追加提示。');
+  if (frame.screen === 'path') choices.push('输入项目目录的绝对路径。');
+  if (frame.screen === 'name') choices.push('也可直接输入自定义项目名称。');
+  if (frame.screen !== 'home') choices.push('`0` 返回上一级　·　`00` 主菜单');
+  return closeCodeFence(String(body).trimEnd()) + '\n\n---\n\n**可输入 · ' + frame.heading + '**\n\n' + choices.join('  \n');
+}
+
+const getClient = (codex, frame) => codex.forConnection ? codex.forConnection(frame.connectionId) : codex;
+const selectedModel = (state, frame) => state.models[frame.connectionId]?.[frame.thread?.id];
+const location = frame => markdownLabel(frame.host);
+const labelFor = frame => [location(frame), frame.project && markdownLabel(frame.project.name),
+  markdownLabel(frame.thread?.title || '新对话')].filter(Boolean).join(' / ');
+const invalid = '请使用当前菜单中显示的编号。';
+
+function frameFor(screen, previous, changes) {
+  return {
+    screen, mode: previous.mode, connectionId: previous.connectionId, host: previous.host,
+    project: previous.project, thread: previous.thread, page: 1, options: [], ...changes,
+  };
+}
+
+function paginate(frame, items) {
+  const count = Math.max(1, Math.ceil(items.length / PAGE_SIZE));
+  if (!Number.isSafeInteger(frame.page) || frame.page < 1 || frame.page > count) throw new Error('页码应在 1 至 ' + count + ' 之间。');
+  const start = (frame.page - 1) * PAGE_SIZE;
+  frame.options.push(...items.slice(start, start + PAGE_SIZE));
+  if (frame.page < count) frame.options.push(option('page', '下一页', frame.page + 1));
+  if (frame.page > 1) frame.options.push(option('page', '上一页', frame.page - 1));
+  return count > 1 ? ' · 第 ' + frame.page + '/' + count + ' 页' : '';
+}
+
+async function describe(codex, state, f) {
+  const client = () => getClient(codex, f);
+  switch (f.screen) {
+    case 'target':
+      f.heading = '交互方式';
+      f.options.push(option('projects', '进入已有项目'), option('newDirect', '直接与 Codex 对话'),
+        option(f.connectionId === 'local' ? 'where' : 'path', '创建项目'));
+      if (f.connectionId === 'local') f.options.push(option('remote', '选择远程连接'));
+      return '**交互模式 · ' + location(f) + '**\n\n选择要使用的工作区。';
+    case 'remote': {
+      f.heading = '远程连接';
+      const remotes = (await codex.listConnections?.() || []).filter(conn => conn.id !== 'local');
+      const pages = paginate(f, remotes.map(conn => option('connect', markdownLabel(conn.name), { id: conn.id, name: conn.name })));
+      return '**远程连接' + pages + '**\n\n' + (remotes.length ? '选择本次操作使用的连接。' : '还没有已配置的远程连接。');
+    }
+    case 'where':
+      f.heading = '创建位置';
+      f.options.push(option('path', '在' + location(f) + '创建项目'), option('remoteCreate', '从远程连接创建项目'));
+      return '**创建项目**\n\n选择项目目录在哪台主机上。';
+    case 'projects': {
+      f.heading = '选择项目';
+      const projects = await loadWorkspace(client());
+      const pages = paginate(f, projects.map(p => option('project', markdownLabel(p.name) + ' · ' + p.threads.length + ' 条对话',
+        { key: p.key, name: p.name, cwd: p.roots.find(Boolean) || '' })));
+      if (f.connectionId === 'local' && f.mode === 'view') f.options.push(option('remote', '查看远程项目'));
+      return '**' + (f.mode === 'view' ? '只读查看' : '交互模式') + ' · ' + location(f) + '项目' + pages + '**\n\n' +
+        (projects.length ? '请选择项目。' : '此连接下暂无项目。');
+    }
+    case 'threads': {
+      f.heading = '项目对话';
+      const project = (await loadWorkspace(client())).find(p => p.key === f.project.key);
+      if (!project) throw new Error('这个项目已移除，请返回项目列表。');
+      const pages = paginate(f, project.threads.map(t => option('thread', titleOf(t) + ' · ' + threadStatus(t), { id: t.id, title: t.title })));
+      if (f.mode === 'interact') f.options.push(option('newThread', '新建对话'));
+      f.options.push(option('projectStatus', '查看项目进展'));
+      return '**' + markdownLabel(project.name) + ' · 对话' + pages + '**\n\n' + (project.threads.length ? '请选择对话。' : '项目里还没有对话。');
+    }
+    case 'detail':
+    case 'talk': {
+      f.heading = f.screen === 'talk' ? '对话交互' : '只读对话';
+      f.options.push(option('status', '查看进展与已生成内容'), option('history', '阅读对话记录'));
+      if (f.screen === 'talk') f.options.push(option('models', '选择模型'));
+      if (f.fresh) return '**新对话 · ' + labelFor(f) + '**\n\n发送第一条消息开始对话。';
+      const thread = await client().getThread(f.thread.id, { limit: 1 });
+      return statusOf(thread, selectedModel(state, f));
+    }
+    case 'history': {
+      f.heading = '对话记录';
+      const entry = await readHistory(client(), f.thread.id, String(f.page));
+      if (entry.older) f.options.push(option('page', '上一轮 · 更早', f.page + 1));
+      if (entry.newer) f.options.push(option('page', '下一轮 · 更新', f.page - 1));
+      return entry.body;
+    }
+    case 'models': {
+      f.heading = '选择模型';
+      const models = await client().listModels();
+      const pages = paginate(f, models.map(m => option('model', markdownLabel(m.name || m.id) + ' · ' + markdownLabel(m.id) +
+        (m.isDefault ? '（默认）' : ''), { id: m.id, name: m.name || m.id })));
+      return '**对话模型' + pages + '**\n\n' + (models.length ? '选中的模型将在下一轮对话生效。' : '当前没有可用模型。');
+    }
+    case 'path':
+      f.heading = '项目位置';
+      return '**创建项目 · ' + location(f) + '**\n\n发送此连接上项目目录的绝对路径。';
+    case 'name':
+      f.heading = '创建项目';
+      f.options.push(option('create', '使用目录名「' + markdownLabel(f.defaultName) + '」创建'));
+      return '**创建项目 · ' + location(f) + '**\n\n目录：' + markdownLabel(f.path, 300) + '\n\n请确定项目名称。';
+    default: throw new Error('菜单已失效，请返回主菜单。');
+  }
+}
+
+async function open(codex, state, screen, changes = {}, replace = false) {
+  const f = frameFor(screen, top(state), changes);
+  const body = await describe(codex, state, f);
+  f.body = body;
+  if (replace) state.stack.pop();
+  state.stack.push(f);
+  return body;
+}
+
+async function refreshAfterCreate(codex, state, frame, createdThread) {
+  const fresh = { ...frame, page: 1, heading: '项目对话', options: [] };
+  try {
+    fresh.body = await describe(codex, state, fresh);
+  } catch {
+    // The write succeeded. A failed catalogue read can only retry the read.
+    fresh.options = frame.options.length ? [...frame.options] : [option('newThread', '新建对话'), option('projectStatus', '查看项目进展')];
+    if (!fresh.options.some(o => o.action === 'refresh')) fresh.options.push(option('refresh', '刷新对话列表'));
+    fresh.body = '**' + markdownLabel(frame.project.name) + ' · 对话**\n\n暂时无法刷新列表，可以再次刷新。';
+  }
+  if (createdThread && !fresh.options.some(o => o.action === 'thread' && o.value.id === createdThread.id)) {
+    fresh.options.unshift(option('thread', titleOf(createdThread), { id: createdThread.id, title: createdThread.title }));
+    fresh.body = '**' + markdownLabel(frame.project.name) + ' · 对话**\n\n请选择对话。';
+  }
+  return fresh;
+}
+
+function back(state) {
+  if (state.stack.length > 1) state.stack.pop();
+  const f = top(state);
+  return f.body || '**' + f.heading + '**';
+}
+
+async function act(codex, state, choice) {
+  const f = top(state);
+  const value = choice.value;
+  const client = () => getClient(codex, f);
+  switch (choice.action) {
+    case 'view': return open(codex, state, 'projects', { mode: 'view', project: null, thread: null });
+    case 'interact': return open(codex, state, 'target', { mode: 'interact', project: null, thread: null });
+    case 'remote': return open(codex, state, 'remote');
+    case 'where': return open(codex, state, 'where');
+    case 'remoteCreate': return open(codex, state, 'remote', { createAtHost: true });
+    case 'connect': return open(codex, state, f.createAtHost ? 'path' : f.mode === 'view' ? 'projects' : 'target',
+      { connectionId: value.id, host: value.name, project: null, thread: null });
+    case 'projects': return open(codex, state, 'projects', { project: null, thread: null });
+    case 'project': return open(codex, state, 'threads', { project: value, thread: null });
+    case 'thread': return open(codex, state, f.mode === 'interact' ? 'talk' : 'detail', { thread: value });
+    case 'page': return open(codex, state, f.screen, { page: value, createAtHost: f.createAtHost }, true);
+    case 'refresh': return open(codex, state, 'threads', { page: 1 }, true);
+    case 'projectStatus': {
+      const project = (await loadWorkspace(client())).find(p => p.key === f.project.key);
+      if (!project) throw new Error('未找到这个项目。');
+      return projectStatus(client(), project);
+    }
+    case 'status': return statusOf(await client().getThread(f.thread.id, { limit: 1 }), selectedModel(state, f));
+    case 'history': return open(codex, state, 'history', { page: value || 1 }, f.screen === 'history');
+    case 'models': return open(codex, state, 'models');
+    case 'model': {
+      const models = state.models[f.connectionId] || {};
+      state.models[f.connectionId] = { ...models, [f.thread.id]: value.id };
+      state.stack.pop();
+      return '已为 **' + labelFor(f) + '** 选择 **' + markdownLabel(value.name) + '**，下次对话时生效。';
+    }
+    case 'path': return open(codex, state, 'path');
+    case 'create': {
+      const project = await client().createProject({ name: value || f.defaultName, path: f.path });
+      // Return to the host menu when backing out of the newly created project.
+      const frame = frameFor('threads', f, { project: {
+        key: 'project:' + project.id, name: project.name, cwd: project.roots.find(Boolean) || f.path,
+      }, thread: null });
+      const confirmed = await refreshAfterCreate(codex, state, frame);
+      state.stack.splice(state.stack.findLastIndex(item => item.screen === 'target') + 1, Infinity, confirmed);
+      return '**项目已创建 · ' + markdownLabel(project.name) + '**\n\n' + markdownLabel(f.path, 300) + '\n\n' + confirmed.body;
+    }
+    case 'newDirect':
+    case 'newThread': {
+      const project = choice.action === 'newThread' ? f.project : null;
+      const args = {};
+      if (project?.key.startsWith('project:')) args.projectId = project.key.slice('project:'.length);
+      if (project?.cwd) args.cwd = project.cwd;
+      const created = await client().createThread(args);
+      if (project) state.stack[state.stack.length - 1] = await refreshAfterCreate(codex, state, f, created);
+      return open(codex, state, 'talk', { project, thread: { id: created.id, title: created.title || '新对话' }, fresh: true });
+    }
+    default: return invalid;
+  }
+}
+
+function itemNumber(f, arg, kind) {
+  if (!/^[1-9]\d*$/.test(arg)) return;
+  const selected = f.options[Number(arg) - 1];
+  if (selected && (!kind || selected.action === kind)) return selected;
+}
+
+async function command(codex, state, { command, arg }) {
+  const f = top(state);
+  const localHost = state.stack[0].host;
+  if (command === 'home' && !arg) { state.stack = [home(localHost)]; return back(state); }
+  if (command === 'back' && !arg) return back(state);
+  if (['view', 'interact'].includes(command) && !arg) {
+    state.stack = [home(localHost)];
+    return act(codex, state, option(command));
+  }
+  if (['number', 'project', 'chat', 'model'].includes(command)) {
+    const choice = itemNumber(f, arg, { project: 'project', chat: 'thread', model: 'model' }[command]);
+    return choice ? act(codex, state, choice) : invalid;
+  }
+  if (command === 'projects') {
+    const scope = { connectionId: f.connectionId, host: f.host, mode: 'view', project: null, thread: null, page: arg ? Number(arg) : 1 };
+    const candidate = restore(state);
+    candidate.stack = [home(localHost)];
+    const body = await open(codex, candidate, 'projects', scope);
+    state.stack = candidate.stack;
+    return body;
+  }
+  if (command === 'chats' && f.project) return open(codex, state, 'threads', { thread: null, page: arg ? Number(arg) : 1 }, f.screen === 'threads');
+  if (command === 'status' && !arg) {
+    if (f.thread) return act(codex, state, option('status'));
+    if (f.project) return act(codex, state, option('projectStatus'));
+  }
+  if (command === 'history' && f.thread && (!arg || /^[1-9]\d*$/.test(arg))) return act(codex, state, option('history', '', Number(arg) || 1));
+  if (command === 'models' && f.screen === 'talk' && !arg) return act(codex, state, option('models'));
+  return invalid;
+}
+
+function validPath(value) {
+  return /^(?:\/(?!\/)|[a-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)/i.test(value) && !/[\r\n\0]/.test(value);
+}
+
+export function createChatHandler({ codex, getSession, saveSession, send, sendProgress, runPrompt }) {
+  return async ({ sessionId, text }) => {
+    const state = restore(await getSession(sessionId));
+    const primary = codex.listConnections?.().find(conn => conn.id === 'local');
+    if (primary) state.stack[0].host = primary.name;
+    const f = top(state);
+    let parsed = parseMessage(text);
+    // POSIX project paths begin with the same slash used by command shortcuts.
+    if (f.screen === 'path' && text.trim().startsWith('/') && !['back', 'home'].includes(parsed.command)) {
+      parsed = { prompt: text };
+    }
+    let reply;
+    let turnStarted = false;
+    const currentMenu = async () => runPrompt ? await getSession(sessionId) || state : state;
+    try {
+      if ('command' in parsed) reply = await command(codex, state, parsed);
+      else if (f.screen === 'path') {
+        const path = parsed.prompt.trim();
+        if (!validPath(path)) reply = '请输入当前连接上的绝对目录路径。';
+        else {
+          const defaultName = path.split(/[\\/]/).filter(Boolean).at(-1)?.replace(/:$/, '') || '项目';
+          reply = await open(codex, state, 'name', { path, defaultName });
+        }
+      } else if (f.screen === 'name') {
+        const name = parsed.prompt.trim();
+        reply = name && !/[\r\n\0]/.test(name) ? await act(codex, state, option('create', '', name)) : '请输入单行项目名称。';
+      } else if (f.screen === 'talk' && f.mode === 'interact') {
+        const client = getClient(codex, f);
+        const tracked = client.hasActiveTurn?.(f.thread.id);
+        const thread = !tracked && !f.fresh ? await client.getThread(f.thread.id, { limit: 1 }) : null;
+        if (tracked || thread?.status === 'active') {
+          await client.steerTurn(f.thread.id, parsed.prompt, thread?.turns?.at(-1)?.id);
+          reply = '**已追加提示 · ' + labelFor(f) + '**\n\nCodex 将在当前任务中处理这条补充。';
+        } else {
+          delete f.fresh;
+          await saveSession(sessionId, state);
+          turnStarted = true;
+          const operation = async () => {
+            let lastUpdate = Date.now();
+            let pending = Promise.resolve();
+            const progress = (body) => {
+              if (sendProgress) pending = pending.then(async () => sendProgress(sessionId, withMenu(body, await currentMenu()))).catch(() => {});
+            };
+            progress('**已开始处理 · ' + labelFor(f) + '**');
+            try {
+              const result = await client.sendTurn(f.thread.id, parsed.prompt, {
+                model: selectedModel(state, f),
+                onProgress(detail) {
+                  if (!detail || Date.now() - lastUpdate < 45000) return;
+                  lastUpdate = Date.now();
+                  progress('**Codex 进展 · ' + labelFor(f) + '**\n\n' + detail);
+                },
+              });
+              return '**Codex 回复 · ' + labelFor(f) + '**\n\n' + (result || '本轮已结束。');
+            } finally { await pending; }
+          };
+          reply = await (runPrompt ? runPrompt(operation) : operation());
+        }
+      } else reply = invalid;
+    } catch (error) {
+      reply = '**操作未完成' + (f.thread ? ' · ' + labelFor(f) : '') + '**\n\n' + markdownLabel(error?.message || '请稍后重试。', 500);
+    }
+    if (!turnStarted) {
+      if (reply === invalid) reply = top(state).body || invalid;
+      else if (top(state).mode === 'view') top(state).body = reply;
+      await saveSession(sessionId, state);
+    }
+    await send(sessionId, withMenu(reply, turnStarted ? await currentMenu() : state));
+  };
+}

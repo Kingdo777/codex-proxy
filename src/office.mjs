@@ -1,0 +1,161 @@
+import { validateHeaderValue } from 'node:http';
+import { accountKey, SIMULATOR_ACCOUNT } from './store.mjs';
+import { createChatHandler, withMenu } from './chat.mjs';
+
+export function parseSettings(body, previous) {
+  if (typeof body.url !== 'string' || typeof body.appId !== 'string') throw new Error('请填写机器人 URL 和 APP ID。');
+  let url;
+  try { url = new URL(body.url.trim()); } catch { throw new Error('请输入完整的 HTTP 或 HTTPS 地址。'); }
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
+    throw new Error('机器人 URL 仅支持 HTTP 或 HTTPS 服务地址，请移除凭据、查询参数和片段。');
+  }
+  const base = url.href.replace(/\/+$/, '');
+  const appId = body.appId.trim();
+  const token = body.token === undefined ? previous.token : body.token;
+  if (typeof token !== 'string' || !token.trim() || !appId) throw new Error('请填写 APP ID 和 Token。');
+  try {
+    validateHeaderValue('x-app-id', appId);
+    validateHeaderValue('x-app-token', token.trim());
+  } catch { throw new Error('APP ID 或 Token 包含不支持的请求头字符。'); }
+  // Credentials must never silently move to a different endpoint.
+  if (previous.url && (base !== previous.url || appId !== previous.appId) && body.token === undefined) {
+    throw new Error('更改机器人 URL 或 APP ID 时，请重新输入对应的 Token。');
+  }
+  return { url: base, appId, token: token.trim() };
+}
+
+export async function postOfficeMessage(settings, sessionId, text, signal) {
+  const response = await fetch(settings.url + '/v1/messages', {
+    method: 'POST',
+    redirect: 'error',
+    signal,
+    headers: {
+      'content-type': 'application/json',
+      'x-app-id': settings.appId,
+      'x-app-token': settings.token
+    },
+    body: JSON.stringify({ sessionId, text, format: 'markdown' })
+  });
+  await response.body?.cancel();
+  if (!response.ok) throw Object.assign(new Error('HTTP ' + response.status), { status: response.status });
+}
+
+const CONCURRENCY = 6;
+
+export class OfficeWorker {
+  constructor(store, codex, deliver = postOfficeMessage) {
+    this.store = store;
+    this.codex = codex;
+    this.deliver = deliver;
+    this.jobs = new Set();
+    this.simulatorJobs = new Set();
+    this.waitingTurns = new Set();
+    this.waitingSimulatorTurns = new Set();
+    this.deliveries = new Map();
+    this.stopSignal = new AbortController();
+  }
+
+  start() {
+    this.store.recover(withMenu);
+    this.timer = setInterval(() => this.tick(), 1000);
+    this.tick();
+  }
+
+  tick() {
+    if (this.stopSignal.signal.aborted) return;
+    const settings = this.store.settings();
+    const account = settings.token ? accountKey(settings) : null;
+    // A long-running turn in every slot of one channel must still leave the
+    // other channel able to process new incoming messages.
+    if (account) this.startPending(account, this.jobs, this.waitingTurns);
+    this.startPending(SIMULATOR_ACCOUNT, this.simulatorJobs, this.waitingSimulatorTurns);
+    if (!account) return;
+    for (const reply of this.store.dueReplies(account, CONCURRENCY)) {
+      if (this.deliveries.has(reply.id) || this.deliveries.size >= CONCURRENCY) continue;
+      const task = this.sendReply(settings, reply).finally(() => { this.deliveries.delete(reply.id); this.schedule(); });
+      this.deliveries.set(reply.id, task);
+    }
+  }
+
+  startPending(account, pool, waiting) {
+    const available = CONCURRENCY - (pool.size - waiting.size);
+    if (available > 0) {
+      for (const job of this.store.pending(account, available)) this.startJob(job, pool, waiting);
+    }
+  }
+
+  startJob(job, pool, waiting) {
+    this.store.startJob(job.id);
+    const task = this.runJob(job, waiting).catch(() => {
+      console.error('无法保存回调处理结果，请检查本地数据库。');
+    }).finally(() => {
+      pool.delete(task);
+      waiting.delete(job.id);
+      this.schedule();
+    });
+    pool.add(task);
+  }
+
+  schedule() {
+    if (this.scheduled || this.stopSignal.signal.aborted) return;
+    this.scheduled = true;
+    setImmediate(() => { this.scheduled = false; this.tick(); });
+  }
+
+  async runJob(job, waiting) {
+    let state;
+    const replies = [];
+    const handler = createChatHandler({
+      codex: this.codex,
+      getSession: () => this.store.session(job.account, job.sessionId),
+      saveSession: (_id, updated) => { state = updated; },
+      runPrompt: operation => {
+        if (waiting.size >= CONCURRENCY) throw new Error('同时生成的对话已满，请稍后再发送。');
+        this.store.awaitTurn(job, state);
+        waiting.add(job.id);
+        this.schedule();
+        return operation();
+      },
+      sendProgress: (_id, text) => { this.store.addReply(job, text); this.schedule(); },
+      send: (_id, text) => { replies.push(text); }
+    });
+    try {
+      await handler({ sessionId: job.sessionId, text: job.text });
+    } catch {
+      replies.push(withMenu('处理消息时遇到错误。', this.store.session(job.account, job.sessionId)));
+    }
+    this.store.finishJob(job, waiting.has(job.id) ? undefined : state, replies);
+  }
+
+  async sendReply(settings, reply) {
+    try {
+      const signal = AbortSignal.any([this.stopSignal.signal, AbortSignal.timeout(15_000)]);
+      await this.deliver(settings, reply.sessionId, reply.text, signal);
+    } catch (error) {
+      if (error.status === 413 && [...reply.text].length > 1) {
+        const chars = Array.from(reply.text);
+        const middle = Math.ceil(chars.length / 2);
+        this.store.replaceParts(reply.id, [chars.slice(0, middle).join(''), chars.slice(middle).join(''), ...JSON.parse(reply.remainder)]);
+        return;
+      }
+      if ([400, 413, 422].includes(error.status)) {
+        this.store.rejectReply(reply);
+        console.error('办公软件拒收了一条回复（HTTP ' + error.status + '），已保存在本地发件箱。');
+        return;
+      }
+      this.store.retry(reply);
+      if (!this.stopSignal.signal.aborted && [0, 4, 10].includes(reply.attempts)) {
+        const reason = /^HTTP \d{3}$/.test(error.message) ? error.message : '网络错误';
+        console.error('办公软件消息投递失败（' + reason + '），已加入重试队列。');
+      }
+      return;
+    }
+    this.store.delivered(reply);
+  }
+
+  async stop() {
+    clearInterval(this.timer);
+    this.stopSignal.abort();
+    await Promise.allSettled([...this.jobs, ...this.simulatorJobs, ...this.deliveries.values()]);
+  }
+}

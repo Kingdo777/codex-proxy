@@ -1,0 +1,560 @@
+import { spawn } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { posix, win32 } from 'node:path';
+import { createInterface } from 'node:readline';
+
+function metadata(thread) {
+  const preview = thread.preview?.trim().split('\n')[0].slice(0, 100);
+  const name = thread.name?.trim();
+  const defaultName = name === '新对话' && thread.threadSource?.startsWith('codex-proxy');
+  return {
+    id: thread.id,
+    title: (defaultName && preview) || name || preview || '未命名对话',
+    cwd: thread.cwd || '',
+    projectId: thread.projectId || null,
+    ...(!thread.projectId && thread.threadSource === 'codex-proxy-standalone' ? { standalone: true } : {}),
+    model: thread.model || null,
+    status: thread.status?.type || 'notLoaded',
+    updatedAt: thread.updatedAt,
+  };
+}
+
+function projectMetadata(project) {
+  return { id: project.id, name: project.name, roots: project.roots.map(root => root.path) };
+}
+
+function textInput(text) {
+  return [{ type: 'text', text, text_elements: [] }];
+}
+
+function visibleDraft(turn, stream) {
+  // History already contains completed messages, including ones emitted before
+  // this client attached. Overlay the live copy by item ID to preserve order.
+  const items = new Map();
+  for (const item of turn.items || []) {
+    if (item.type === 'agentMessage' && item.text) {
+      items.set(item.id ?? Symbol(), { text: item.text, partial: false });
+    }
+  }
+  if (stream?.turnId === turn.id) {
+    for (const [id, fragment] of stream.items) {
+      const saved = items.get(id);
+      // All pre-subscription items stay first. Items we observed keep their
+      // start order even when several of them are already present in history.
+      items.delete(id);
+      if (fragment.text && (!saved || fragment.completed ||
+          (!fragment.partial && fragment.text.length >= saved.text.length))) {
+        items.set(id, fragment);
+      } else if (saved) {
+        items.set(id, saved);
+      }
+    }
+  }
+  const messages = [...items.values()];
+  return messages.length ? {
+    liveText: messages.map(item => item.text).join('\n\n'),
+    liveTextPartial: messages.some(item => item.partial),
+  } : {};
+}
+
+function summarizeTurn(turn) {
+  const items = turn.items || [];
+  const agentItems = items.filter(item => item.type === 'agentMessage' && item.text);
+  const answer = agentItems.findLast(item => item.phase === 'final_answer')
+    || agentItems.findLast(item => item.phase !== 'commentary');
+  const progress = items.findLast(item =>
+    (item.type === 'agentMessage' && item.phase === 'commentary') || item.type === 'plan');
+  const lastTool = items.findLast(item =>
+    ['commandExecution', 'fileChange', 'mcpToolCall', 'webSearch'].includes(item.type));
+  const activities = { commandExecution: '执行命令', fileChange: '修改文件', mcpToolCall: '调用工具', webSearch: '搜索网页' };
+  return {
+    id: turn.id,
+    status: turn.status,
+    userText: items.filter(item => item.type === 'userMessage').flatMap(item =>
+      item.content.filter(part => part.type === 'text').map(part => part.text)).join('\n'),
+    assistantText: answer?.text || '',
+    progress: progress?.text || activities[lastTool?.type] || '',
+  };
+}
+
+function methodUnavailable(error) {
+  return error.code === -32601 || /unknown method|method not found|unsupported method/i.test(error.message);
+}
+
+function serverRequestResponse(method) {
+  switch (method) {
+    case 'item/fileChange/requestApproval':
+    case 'item/commandExecution/requestApproval':
+      return { result: { decision: 'decline' } };
+    case 'applyPatchApproval':
+    case 'execCommandApproval':
+      return { result: { decision: 'abort' } };
+    case 'item/permissions/requestApproval':
+      return { result: { permissions: {}, scope: 'turn' } };
+    case 'mcpServer/elicitation/request':
+      return { result: { action: 'decline', content: null, _meta: null } };
+    default:
+      return { error: { code: -32601, message: 'This chat client does not implement ' + method } };
+  }
+}
+
+// Start collecting before turn/start resolves: stdout can deliver the result and
+// several notifications in one read, before the promise continuation assigns an ID.
+class TurnTracker {
+  constructor(onProgress) {
+    this.onProgress = onProgress;
+    this.buffer = [];
+    this.earlyRequests = [];
+    this.identity = Promise.withResolvers();
+    this.identity.promise.catch(() => {});
+    this.answer = '';
+    this.done = new Promise((resolve, reject) => {
+      this.resolve = resolve;
+      this.reject = reject;
+    });
+    // A transport error can arrive while sendTurn is still awaiting the start RPC.
+    this.done.catch(() => {});
+  }
+
+  started(turn) {
+    this.turnId = turn.id;
+    this.identity.resolve(turn.id);
+    for (const { turnId, respond } of this.earlyRequests) {
+      if (turnId === this.turnId) respond();
+    }
+    this.earlyRequests = [];
+    for (const event of this.buffer) this.notify(...event);
+    this.buffer = [];
+    if (turn.status !== 'inProgress') this.notify('turn/completed', { turn });
+  }
+
+  notify(method, params) {
+    if (!['item/completed', 'turn/plan/updated', 'turn/completed', 'error'].includes(method)) return;
+    if (method === 'item/completed' && params.item.type !== 'agentMessage') return;
+    if (!this.turnId) {
+      this.buffer.push([method, params]);
+      return;
+    }
+    if ((params.turnId || params.turn?.id) !== this.turnId) return;
+    if (method === 'item/completed') {
+      if (params.item.phase === 'commentary') this.progress(params.item.text);
+      else if (params.item.text) this.answer = params.item.text;
+    } else if (method === 'turn/plan/updated') {
+      this.progress(params.plan.find(step => step.status === 'inProgress')?.step || params.explanation);
+    } else if (method === 'error' && !params.willRetry) {
+      // Codex can report recoverable item failures. The terminal turn status
+      // decides whether the overall request succeeded.
+      this.errorMessage = params.error?.message;
+    } else if (method === 'turn/completed') {
+      const turn = params.turn;
+      if (turn.status === 'completed') this.resolve(summarizeTurn(turn).assistantText || this.answer);
+      else this.reject(new Error(turn.error?.message || this.errorMessage
+        || (turn.status === 'interrupted' ? '本轮对话已中断。' : 'Codex 未能完成本轮对话。')));
+    }
+  }
+
+  progress(text) {
+    if (text && this.onProgress) Promise.resolve().then(() => this.onProgress(text)).catch(() => {});
+  }
+
+  serverRequest(turnId, respond) {
+    if (this.turnId === turnId) respond();
+    else if (!this.turnId && this.startRequested) this.earlyRequests.push({ turnId, respond });
+  }
+}
+
+export class CodexClient {
+  constructor({
+    executable = process.env.CODEX_BIN || process.env.CODEX_APP_RUNTIME_CLI_PATH || 'codex',
+    endpoint = process.env.CODEX_APP_SERVER_URL,
+    tokenFile = process.env.CODEX_APP_SERVER_TOKEN_FILE,
+    spawnProcess = spawn,
+  } = {}) {
+    this.executable = executable;
+    this.endpoint = endpoint;
+    this.tokenFile = tokenFile;
+    this.spawnProcess = spawnProcess;
+    this.nextId = 0;
+    this.requests = new Map();
+    this.turns = new Map();
+    this.viewed = new Set();
+    this.observers = new Map();
+    this.liveOutput = new Map();
+  }
+
+  stdioTransport() {
+    const child = this.spawnProcess(this.executable, ['app-server'], { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
+    const transport = {
+      opened: Promise.resolve(),
+      write: text => child.stdin.write(text + '\n'),
+      close: () => child.kill(),
+    };
+    createInterface({ input: child.stdout, crlfDelay: Infinity }).on('line', line => this.frame(transport, line));
+    child.once('error', error => this.disconnect(transport, new Error(error.code === 'ENOENT'
+      ? '未找到 Codex CLI。请将 CODEX_BIN 设为 Codex 可执行文件的路径。'
+      : '无法启动 Codex：' + error.message)));
+    child.stdin.on('error', () => this.disconnect(transport, new Error('Codex 通信管道已断开。')));
+    child.once('close', () => this.disconnect(transport, new Error('Codex 连接已关闭，请重新发送请求。')));
+    return transport;
+  }
+
+  websocketTransport() {
+    const url = new URL(this.endpoint);
+    if (!['ws:', 'wss:'].includes(url.protocol)) throw new Error('CODEX_APP_SERVER_URL 需要 ws:// 或 wss:// 地址。');
+    const headers = {};
+    if (this.tokenFile) {
+      const token = readFileSync(this.tokenFile, 'utf8').trim();
+      if (!token || /[\r\n]/.test(token)) throw new Error('Codex 连接令牌文件内容无效。');
+      headers.Authorization = 'Bearer ' + token;
+    }
+    const socket = new WebSocket(url, { headers });
+    const transport = {
+      write: text => socket.send(text),
+      close: () => socket.close(),
+    };
+    transport.opened = new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => reject(new Error('连接共享 Codex 服务超时。')), 15_000);
+      socket.addEventListener('open', () => { clearTimeout(timeout); resolve(); }, { once: true });
+      const ended = () => {
+        clearTimeout(timeout);
+        const error = new Error('共享 Codex 连接已断开，请检查服务地址和连接令牌。');
+        reject(error);
+        this.disconnect(transport, error);
+      };
+      socket.addEventListener('error', ended, { once: true });
+      socket.addEventListener('close', ended, { once: true });
+    });
+    socket.addEventListener('message', event => this.frame(transport, event.data));
+    return transport;
+  }
+
+  frame(transport, data) {
+    if (transport !== this.transport) return;
+    try {
+      this.receive(JSON.parse(data));
+    } catch {
+      this.disconnect(transport, new Error('Codex 返回了无效的协议消息。'));
+    }
+  }
+
+  async connect() {
+    if (!this.ready) {
+      const transport = this.endpoint ? this.websocketTransport() : this.stdioTransport();
+      this.transport = transport;
+      this.ready = transport.opened.then(() => this.rpc('initialize', {
+        clientInfo: { name: 'codex-proxy', title: 'Codex Proxy', version: '0.1.0' },
+        capabilities: { experimentalApi: true },
+      })).then(info => {
+        this.serverInfo = info;
+        transport.write('{"method":"initialized"}');
+      }).catch(error => {
+        this.disconnect(transport, error);
+        throw error;
+      });
+    }
+    await this.ready;
+  }
+
+  disconnect(transport, error) {
+    if (transport !== this.transport) return;
+    this.transport = null;
+    this.ready = null;
+    for (const request of this.requests.values()) {
+      clearTimeout(request.timeout);
+      request.reject(error);
+    }
+    this.requests.clear();
+    for (const turn of this.turns.values()) turn.reject(error);
+    this.observers.clear();
+    this.liveOutput.clear();
+    transport.close();
+  }
+
+  close() {
+    if (this.transport) this.disconnect(this.transport, new Error('Codex 代理已关闭。'));
+  }
+
+  receive(message) {
+    if (message.method && message.id != null) {
+      const respond = () => this.transport.write(JSON.stringify({ id: message.id, ...serverRequestResponse(message.method) }));
+      const { threadId, turnId } = message.params ?? {};
+      // Shared services can replay pending approvals while a client joins an
+      // existing thread. Only answer for the turn this client actually started.
+      if (threadId && turnId) this.turns.get(threadId)?.serverRequest(turnId, respond);
+      else if (!this.endpoint || (!threadId && !/approval/i.test(message.method))) respond();
+    } else if (message.method) {
+      this.trackStream(message.method, message.params || {});
+      this.turns.get(message.params?.threadId)?.notify(message.method, message.params);
+    } else {
+      const request = this.requests.get(message.id);
+      if (!request) return;
+      this.requests.delete(message.id);
+      clearTimeout(request.timeout);
+      if (message.error) {
+        const detail = /already has an active writer/i.test(message.error.message)
+          ? '另一个 Codex 客户端仍占用这个对话。请先在那里释放对话，再从这里续聊。'
+          : message.error.message;
+        request.reject(Object.assign(new Error(detail), { code: message.error.code }));
+      } else {
+        request.resolve(message.result);
+      }
+    }
+  }
+
+  trackStream(method, params) {
+    const { threadId, turnId, item, itemId, delta } = params;
+    if (!threadId) return;
+    if (method === 'thread/status/changed') {
+      if (params.status.type === 'active' && this.viewed.has(threadId)) this.observe(threadId);
+      if (params.status.type !== 'active') this.endObservation(threadId);
+      return;
+    }
+    if (!this.turns.has(threadId) && !this.observers.has(threadId)) return;
+    const ownedId = this.turns.get(threadId)?.turnId;
+    if (ownedId && turnId && ownedId !== turnId) return;
+    let stream = this.liveOutput.get(threadId);
+    if (method === 'turn/completed') {
+      if (stream?.turnId === params.turn.id) this.liveOutput.delete(threadId);
+      return;
+    }
+    const messageEvent = (method === 'item/started' || method === 'item/completed') && item?.type === 'agentMessage';
+    const deltaEvent = method === 'item/agentMessage/delta' && typeof delta === 'string';
+    if (!messageEvent && !deltaEvent) return;
+    const id = messageEvent ? item.id : itemId;
+    if (!turnId || !id) return;
+    if (stream?.turnId !== turnId) {
+      stream = { turnId, items: new Map() };
+      this.liveOutput.set(threadId, stream);
+    }
+    const previous = stream.items.get(id);
+    if (messageEvent) {
+      stream.items.set(id, { text: item.text || previous?.text || '', partial: false, completed: method === 'item/completed' });
+    } else if (!previous) {
+      stream.items.set(id, { text: delta, partial: true, completed: false });
+    } else if (!previous.completed) {
+      previous.text += delta;
+    }
+  }
+
+  // Joining a thread is only necessary on a shared server: history RPCs omit
+  // unfinished message items, while a subscribed client receives their deltas.
+  observe(threadId) {
+    if (!this.endpoint || this.turns.has(threadId)) return;
+    const existing = this.observers.get(threadId);
+    if (existing) return existing.ready;
+    const watcher = { transport: this.transport };
+    this.observers.set(threadId, watcher);
+    watcher.ready = this.rpc('thread/resume', { threadId, excludeTurns: true }).then(({ thread }) => {
+      if (this.observers.get(threadId) !== watcher) return;
+      watcher.attached = true;
+      if (watcher.ended || thread.status?.type !== 'active') this.endObservation(threadId);
+    }).catch(() => {
+      if (this.observers.get(threadId) === watcher) this.observers.delete(threadId);
+    });
+    return watcher.ready;
+  }
+
+  endObservation(threadId) {
+    const watcher = this.observers.get(threadId);
+    if (!watcher) return;
+    watcher.ended = true;
+    if (!watcher.attached) return;
+    this.observers.delete(threadId);
+    this.liveOutput.delete(threadId);
+    if (!this.turns.has(threadId) && this.transport === watcher.transport) {
+      this.rpc('thread/unsubscribe', { threadId }).catch(() => {});
+    }
+  }
+
+  rpc(method, params) {
+    if (!this.transport) return Promise.reject(new Error('Codex 已断开连接。'));
+    const id = ++this.nextId;
+    return new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        this.requests.delete(id);
+        reject(new Error('Codex 请求超时（' + method + '）。'));
+      }, 90_000);
+      this.requests.set(id, { resolve, reject, timeout });
+      this.transport.write(JSON.stringify({ id, method, params }));
+    });
+  }
+
+  async request(method, params) {
+    await this.connect();
+    return this.rpc(method, params);
+  }
+
+  async pages(method, params) {
+    const data = [];
+    const seen = new Set();
+    let cursor;
+    do {
+      const page = await this.request(method, { ...params, cursor });
+      data.push(...page.data);
+      cursor = page.nextCursor;
+      if (cursor && seen.has(cursor)) throw new Error('Codex 返回了重复的分页位置。');
+      seen.add(cursor);
+    } while (cursor);
+    return data;
+  }
+
+  async listProjects() {
+    try {
+      const projects = await this.pages('project/list', { limit: 100 });
+      return projects.map(projectMetadata);
+    } catch (error) {
+      if (methodUnavailable(error)) return [];
+      throw error;
+    }
+  }
+
+  async createProject({ name, path }) {
+    await this.connect();
+    const label = name?.trim();
+    if (!label) throw new Error('请输入项目名称。');
+    const paths = this.serverInfo.platformFamily === 'windows' ? win32 : posix;
+    if (typeof path !== 'string' || !paths.isAbsolute(path) ||
+        (paths === win32 && !/^(?:[a-z]:[\\/]|[\\/]{2})/i.test(path))) {
+      throw new Error('请输入所选连接上的绝对目录路径。');
+    }
+    const normalized = paths.normalize(path);
+    const root = normalized.endsWith(paths.sep) && normalized !== paths.parse(normalized).root
+      ? normalized.slice(0, -1) : normalized;
+    // mkdir with recursive=true accepts both an existing directory and a new
+    // directory. Resolve and create it on the selected server, also for SSH hosts.
+    await this.request('fs/createDirectory', { path: root, recursive: true });
+    const canonical = paths === win32 ? root.toLowerCase() : root;
+    const key = createHash('sha256').update(JSON.stringify([label, canonical])).digest('hex');
+    const { project } = await this.request('project/create', {
+      name: label, roots: [{ path: root }], idempotencyKey: key,
+    });
+    return projectMetadata(project);
+  }
+
+  async createThread({ projectId, cwd, model } = {}) {
+    await this.connect();
+    const standalone = !projectId && !cwd;
+    if (standalone) {
+      const { platformFamily, codexHome } = this.serverInfo;
+      if (!codexHome) throw new Error('此 Codex 服务没有报告用于创建独立对话的工作目录。');
+      const paths = platformFamily === 'windows' ? win32 : posix;
+      cwd = paths.join(codexHome, 'codex-proxy-chats', randomUUID());
+      await this.request('fs/createDirectory', { path: cwd, recursive: true });
+    } else if (projectId && !cwd) {
+      const { project } = await this.request('project/read', { projectId });
+      cwd = project.roots[0]?.path;
+      if (!cwd) throw new Error('所选项目没有工作目录。');
+    }
+    const { thread } = await this.request('thread/start', {
+      cwd, ...(projectId ? { projectId } : {}), ...(model ? { model } : {}),
+      historyMode: 'paginated', threadSource: standalone ? 'codex-proxy-standalone' : 'codex-proxy',
+    });
+    // An unnamed, empty thread has no rollout to resume after the server
+    // restarts. Naming materializes it without manufacturing a user message.
+    try {
+      await this.request('thread/name/set', { threadId: thread.id, name: '新对话' });
+      return metadata({ ...thread, name: '新对话' });
+    } finally {
+      await this.rpc('thread/unsubscribe', { threadId: thread.id }).catch(() => {});
+    }
+  }
+
+  async listThreads() {
+    const threads = await this.pages('thread/list', {
+      limit: 100, sortKey: 'updated_at', modelProviders: [], currentAccountOnly: true,
+    });
+    return threads.map(metadata);
+  }
+
+  async listModels() {
+    const models = await this.pages('model/list', { limit: 100 });
+    return models.map(m => ({ id: m.model || m.id, name: m.displayName || m.id, isDefault: m.isDefault }));
+  }
+
+  async getThread(threadId, { limit = 10 } = {}) {
+    // Some hosts negotiate their shared transport on first connect.
+    this.viewed.delete(threadId);
+    this.viewed.add(threadId);
+    if (this.viewed.size > 128) this.viewed.delete(this.viewed.values().next().value);
+    const { thread } = await this.request('thread/read', { threadId });
+    if (thread.status?.type === 'active') await this.observe(threadId);
+    let turns;
+    let hasMoreTurns;
+    if (thread.historyMode === 'paginated') {
+      turns = [];
+      let cursor;
+      do {
+        const page = await this.request('thread/turns/list', {
+          threadId, cursor, limit: Math.min(100, limit - turns.length), sortDirection: 'desc', itemsView: 'full',
+        });
+        turns.push(...page.data);
+        if (cursor && cursor === page.nextCursor) throw new Error('Codex 返回了重复的分页位置。');
+        cursor = page.nextCursor;
+      } while (cursor && turns.length < limit);
+      hasMoreTurns = Boolean(cursor);
+      turns.reverse();
+    } else {
+      const read = await this.request('thread/read', { threadId, includeTurns: true });
+      hasMoreTurns = read.thread.turns.length > limit;
+      turns = read.thread.turns.slice(-limit);
+    }
+    const summaries = turns.map(summarizeTurn);
+    const last = summaries.at(-1);
+    if (last?.status === 'inProgress') Object.assign(last, visibleDraft(turns.at(-1), this.liveOutput.get(threadId)));
+    return { ...metadata(thread), turns: summaries, hasMoreTurns };
+  }
+
+  hasActiveTurn(threadId) {
+    return this.turns.has(threadId);
+  }
+
+  async steerTurn(threadId, text, expectedTurnId) {
+    const tracker = this.turns.get(threadId);
+    let currentId;
+    if (tracker) {
+      currentId = await tracker.identity.promise;
+    } else {
+      const thread = await this.getThread(threadId, { limit: 1 });
+      const latest = thread.turns.at(-1);
+      if (thread.status === 'active' && latest?.status === 'inProgress') currentId = latest.id;
+    }
+    if (!currentId) throw new Error('这个连接上没有可追加消息的运行中轮次。');
+    if (expectedTurnId && expectedTurnId !== currentId) throw new Error('原来的轮次已经结束，请刷新进展。');
+    return this.request('turn/steer', { threadId, expectedTurnId: currentId, input: textInput(text) });
+  }
+
+  async sendTurn(threadId, text, { model, onProgress } = {}) {
+    if (this.turns.has(threadId)) throw new Error('这个对话正在处理上一条消息。');
+    const tracker = new TurnTracker(onProgress);
+    this.turns.set(threadId, tracker);
+    let subscribed = false;
+    let transport;
+    try {
+      await this.connect();
+      transport = this.transport;
+      const resumed = await this.rpc('thread/resume', { threadId, excludeTurns: true });
+      subscribed = true;
+      if (resumed.thread.status?.type === 'active') throw new Error('这个对话正在运行，请在本轮结束后继续。');
+      tracker.startRequested = true;
+      const result = await this.rpc('turn/start', {
+        threadId,
+        input: textInput(text),
+        ...(model ? { model } : {}),
+      });
+      tracker.started(result.turn);
+      const answer = await tracker.done;
+      return answer || '本轮已完成，Codex 没有返回文字回复。';
+    } catch (error) {
+      tracker.identity.reject(error);
+      throw error;
+    } finally {
+      // Release the local writer so Desktop can resume this conversation again.
+      if (subscribed && this.transport === transport) {
+        await this.rpc('thread/unsubscribe', { threadId }).catch(() => {});
+      }
+      this.turns.delete(threadId);
+      this.liveOutput.delete(threadId);
+    }
+  }
+}

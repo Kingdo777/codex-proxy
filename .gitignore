@@ -1,0 +1,12 @@
+node_modules/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+.env
+*.log
+dist/
+build/
+artifacts/
+.cache/
+.codex-proxy-updates/
+release/
