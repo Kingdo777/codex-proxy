@@ -1,0 +1,59 @@
+// Attached by the smoke test to the end of the *temporary* app.js extracted
+// from the finished ZIP. Every interaction goes through the shipped WebView2 UI.
+// The two placeholders below are replaced with the test's actual version values.
+(async function exerciseDesktopWindow() {
+  if (!window.chrome?.webview || window.top!==window) return;
+  const currentVersion=__SMOKE_ORIGINAL__, nextVersion=__SMOKE_NEXT__;
+  const key='codex-proxy.window-smoke.phase';
+  const report=name=>window.chrome.webview.postMessage('codex-proxy:probe:'+name);
+  const phase=localStorage.getItem(key) || 'first';
+  const setPhase=value=>localStorage.setItem(key,value);
+  const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+  async function wait(check) {
+    const end=Date.now()+45000;
+    while (Date.now()<end) { if (await check()) return; await delay(100); }
+    throw new Error('UI did not reach expected state');
+  }
+  function click(selector) {
+    const node=document.querySelector(selector);
+    if (!node) throw new Error('Expected control not found');
+    node.click();
+  }
+  try {
+    if (location.pathname==='/') {
+      await wait(()=>document.querySelector('h1')?.textContent==='工作台概览');
+      report('dashboard');
+      if (phase==='first') { setPhase('check'); click('#updates-link'); }
+      else if (phase==='applied') { click('#updates-link'); }
+      else if (phase==='idle') {
+        await wait(async()=>{
+          const response=await fetch('/api/updates');
+          return response.ok && (await response.json()).status==='ready';
+        });
+        setPhase('restart'); click('#updates-link');
+      }
+    } else if (location.pathname==='/settings/updates') {
+      const action=()=>document.querySelector('#update-action');
+      const version=()=>document.querySelector('#app-version')?.textContent;
+      if (phase==='check') {
+        await wait(()=>version()?.includes(currentVersion) && !action()?.disabled && action()?.textContent==='检查更新');
+        report('version-and-check'); setPhase('chat'); click('#chat-link');
+      } else if (phase==='restart') {
+        await wait(()=>action()?.textContent==='重启应用' && !action().hidden && !action().disabled);
+        setPhase('applied'); report('restart-button'); click('#update-action');
+      } else if (phase==='applied') {
+        await wait(()=>version()?.includes(nextVersion));
+        report('updated-version'); setPhase('done');
+      }
+    } else if (location.pathname==='/chat' && phase==='chat') {
+      await wait(()=>document.querySelector('#sim-state')?.dataset.state==='ready');
+      const input=document.querySelector('#sim-input');
+      input.value='00';
+      input.dispatchEvent(new Event('input',{bubbles:true}));
+      click('#sim-send');
+      await wait(()=>[...document.querySelectorAll('.sim-message:not(.mine) .sim-bubble')]
+        .some(el=>el.querySelector('hr') && el.textContent.includes('查看模式') && el.textContent.includes('交互模式')));
+      setPhase('idle'); report('chat-menu');
+    }
+  } catch { report('failed-'+phase); }
+})();

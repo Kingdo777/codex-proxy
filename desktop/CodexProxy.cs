@@ -22,6 +22,23 @@ internal static class DesktopApp
     internal static readonly string Data = Path.GetFullPath(Environment.GetEnvironmentVariable("CODEX_PROXY_DATA_DIR") ??
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "codex-proxy"));
     internal static readonly Uri Home = ManagementAddress();
+    internal static readonly bool Diagnostics = Environment.GetEnvironmentVariable("CODEX_PROXY_DESKTOP_DIAGNOSTICS") == "1";
+
+    internal static void Trace(string message)
+    {
+        if (!Diagnostics) return;
+        try {
+            Directory.CreateDirectory(Data);
+            File.AppendAllText(Path.Combine(Data,"desktop-diagnostics.log"),DateTime.UtcNow.ToString("O")+" "+
+                Process.GetCurrentProcess().Id+" "+message.Replace('\r',' ').Replace('\n',' ')+Environment.NewLine);
+        } catch (IOException) { } catch (UnauthorizedAccessException) { }
+    }
+
+    internal static void TraceError(Exception ex)
+    {
+        for (var cause = ex; cause != null; cause = cause.InnerException)
+            Trace(cause.GetType().FullName+" HRESULT=0x"+cause.HResult.ToString("X8")+" "+cause.Message);
+    }
 
     private static Uri ManagementAddress()
     {
@@ -101,6 +118,8 @@ internal static class DesktopApp
             using (var activate = new EventWaitHandle(false, EventResetMode.AutoReset, key + "-show"))
             using (var gate = new Mutex(true, key, out owner)) {
                 if (!owner) { activate.Set(); return 0; }
+                Trace("starting version "+VersionOf(App)+"; x64="+Environment.Is64BitProcess+"; userInteractive="+Environment.UserInteractive);
+                CoreWebView2Environment.SetLoaderDllFolderPath(App);
                 using (var window = new ProxyWindow()) {
                     var listener = ThreadPool.RegisterWaitForSingleObject(activate,
                         delegate(object unused, bool timeout) { window.ActivateFromAnotherLaunch(); }, null, Timeout.Infinite, false);
@@ -112,6 +131,7 @@ internal static class DesktopApp
             if (restart) Launch(Install);
             return 0;
         } catch (Exception ex) {
+            TraceError(ex);
             MessageBox.Show(ex.GetBaseException().Message, Name, MessageBoxButtons.OK, MessageBoxIcon.Error);
             return 1;
         }
@@ -234,12 +254,19 @@ internal sealed class ProxyWindow : Form
         try {
             await StartOrAttach();
             if (closing) return;
+            DesktopApp.Trace("backend ready; "+(service == null ? "attached" : "owned"));
+            browser.Visible = true;
+            browser.CreateControl();
+            DesktopApp.Trace("WebView2 HWND="+browser.Handle.ToInt64()+"; SDK="+typeof(WebView2).Assembly.GetName().Version);
             var profile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "CodexProxy", "WebView2", DesktopApp.Key());
-            var environment = await CoreWebView2Environment.CreateAsync(null, profile, null);
+            Directory.CreateDirectory(profile);
+            var environment = await OpenEnvironment(profile);
             if (closing) return;
+            DesktopApp.Trace("WebView2 environment "+environment.BrowserVersionString);
             await browser.EnsureCoreWebView2Async(environment);
             if (closing) return;
+            DesktopApp.Trace("WebView2 controller ready");
             var core = browser.CoreWebView2;
             core.Settings.AreHostObjectsAllowed = false;
             core.Settings.AreDevToolsEnabled = false;
@@ -259,6 +286,7 @@ internal sealed class ProxyWindow : Form
             core.WebMessageReceived += OnWebMessage;
             core.NavigationCompleted += delegate(object sender, CoreWebView2NavigationCompletedEventArgs nav) {
                 if (closing || nav.WebErrorStatus == CoreWebView2WebErrorStatus.OperationCanceled) return;
+                DesktopApp.Trace("navigation "+(nav.IsSuccess ? "completed" : nav.WebErrorStatus.ToString()));
                 if (nav.IsSuccess) { notice.Visible = false; browser.Visible = true; }
                 else Fail("无法显示本机控制台，请重新启动应用。");
             };
@@ -268,9 +296,35 @@ internal sealed class ProxyWindow : Form
                     Fail("WebView2 进程已退出，请重新打开 Codex Proxy。");
             };
             Navigate("/");
-        } catch (WebView2RuntimeNotFoundException) {
+        } catch (WebView2RuntimeNotFoundException ex) {
+            DesktopApp.TraceError(ex);
             Fail("桌面窗口需要 Microsoft Edge WebView2 Runtime。请安装运行时后重新打开应用。");
-        } catch (Exception ex) { Fail(ex.GetBaseException().Message); }
+        } catch (Exception ex) { DesktopApp.TraceError(ex); Fail(ex.GetBaseException().Message); }
+    }
+
+    private static async Task<CoreWebView2Environment> OpenEnvironment(string profile)
+    {
+        string selected = null;
+        try { return await CoreWebView2Environment.CreateAsync(null,profile,null); }
+        catch (WebView2RuntimeNotFoundException ex) {
+            DesktopApp.TraceError(ex);
+            // Some Windows Server images retain the Evergreen binaries without
+            // the per-user registration. Try the installed Microsoft runtime.
+            var highest = new Version(0,0);
+            foreach (var root in new[] { Environment.SpecialFolder.ProgramFilesX86,Environment.SpecialFolder.ProgramFiles,
+                                        Environment.SpecialFolder.LocalApplicationData }) {
+                var application=Path.Combine(Environment.GetFolderPath(root),"Microsoft","EdgeWebView","Application");
+                if (!Directory.Exists(application)) continue;
+                foreach (var directory in Directory.GetDirectories(application)) {
+                    Version candidate;
+                    if (Version.TryParse(Path.GetFileName(directory),out candidate) && candidate.CompareTo(highest)>0 &&
+                        File.Exists(Path.Combine(directory,"msedgewebview2.exe"))) { selected=directory; highest=candidate; }
+                }
+            }
+            if (selected==null) throw;
+            DesktopApp.Trace("retry installed Microsoft WebView2 "+highest);
+        }
+        return await CoreWebView2Environment.CreateAsync(selected,profile,null);
     }
 
     private static bool Local(Uri url)
@@ -297,6 +351,10 @@ internal sealed class ProxyWindow : Form
         if (closing || updateWaiting || !Uri.TryCreate(e.Source, UriKind.Absolute, out source) || !Local(source)) return;
         string command;
         try { command = e.TryGetWebMessageAsString(); } catch (ArgumentException) { return; }
+        if (DesktopApp.Diagnostics && command != null && Regex.IsMatch(command,@"^codex-proxy:probe:[a-z-]{1,40}$")) {
+            DesktopApp.Trace(command);
+            return;
+        }
         if (command != "codex-proxy:restart") return;
         var selected = DesktopApp.Selected();
         if (selected.Equals(DesktopApp.App, StringComparison.OrdinalIgnoreCase) ||
@@ -336,6 +394,7 @@ internal sealed class ProxyWindow : Form
     private void Fail(string message)
     {
         if (closing || IsDisposed) return;
+        DesktopApp.Trace("window error: "+message);
         MessageBox.Show(this, message, DesktopApp.Name, MessageBoxButtons.OK, MessageBoxIcon.Error);
         Close();
     }
