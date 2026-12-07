@@ -40,7 +40,22 @@ Function .onInit
   SetRegView 64
 FunctionEnd
 
+!macro CheckUnused file
+  ${If} ${FileExists} "$INSTDIR\${file}"
+    ClearErrors
+    FileOpen $1 "$INSTDIR\${file}" a
+    ${If} ${Errors}
+      MessageBox MB_ICONEXCLAMATION|MB_OK "Please close Codex Proxy before changing this installation." /SD IDOK
+      SetErrorLevel 2
+      Abort
+    ${EndIf}
+    FileClose $1
+  ${EndIf}
+!macroend
+
 Section "Codex Proxy" SEC_APP
+  !insertmacro CheckUnused "CodexProxy.exe"
+  !insertmacro CheckUnused "runtime\node.exe"
   SetOutPath "$INSTDIR"
   File /r "${PAYLOAD}\*"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
@@ -60,12 +75,21 @@ SectionEnd
 Section "Uninstall"
   SetRegView 64
   SetShellVarContext current
+  !insertmacro CheckUnused "CodexProxy.exe"
+  !insertmacro CheckUnused "runtime\node.exe"
+  ${If} ${FileExists} "$INSTDIR\.codex-proxy-updates"
+    ExecWait '"$INSTDIR\runtime\node.exe" "$INSTDIR\runtime\remove-updates.cjs"' $1
+    ${If} $1 != 0
+      MessageBox MB_ICONEXCLAMATION|MB_OK "Please close Codex Proxy and run the uninstaller again." /SD IDOK
+      SetErrorLevel 2
+      Abort
+    ${EndIf}
+  ${EndIf}
   ReadRegStr $0 HKCU "${UNINSTALL_KEY}" "InstallLocation"
   ${If} $0 == "$INSTDIR"
     Delete "$SMPROGRAMS\Codex Proxy.lnk"
     DeleteRegKey HKCU "${UNINSTALL_KEY}"
   ${EndIf}
-  ExecWait '"$INSTDIR\runtime\node.exe" "$INSTDIR\runtime\remove-updates.cjs"'
   ; Delete exactly the shipped files. Other files in a custom directory belong to the user.
   !include "${UNINSTALL_FILES}"
   Delete "$INSTDIR\Uninstall.exe"
