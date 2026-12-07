@@ -143,10 +143,11 @@ internal sealed class ProxyWindow : Form
         app.DropDownItems.Add("检查更新…", null, delegate { Navigate("/settings/updates"); });
         app.DropDownItems.Add("退出", null, delegate { Close(); });
         MainMenuStrip = menu;
-        browser = new WebView2 { Dock = DockStyle.Fill, Visible = false };
+        browser = new WebView2 { Dock = DockStyle.Fill };
         notice = new Label { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter,
             Text = "正在连接本机 Codex Proxy…", BackColor = Color.FromArgb(246,247,244) };
         Controls.Add(browser); Controls.Add(notice); Controls.Add(menu);
+        notice.BringToFront(); menu.BringToFront();
     }
 
     internal void ActivateFromAnotherLaunch()
@@ -198,15 +199,18 @@ internal sealed class ProxyWindow : Form
         start.EnvironmentVariables["CODEX_PROXY_APP_ROOT"] = DesktopApp.App;
         start.EnvironmentVariables["CODEX_PROXY_DATA_DIR"] = DesktopApp.Data;
         start.EnvironmentVariables["CODEX_PROXY_DESKTOP_HOST"] = "1";
-        service = new Process { StartInfo = start };
+        var child = new Process { StartInfo = start };
         string error = null;
-        service.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs e) {
+        child.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs e) {
             if (!String.IsNullOrWhiteSpace(e.Data) && e.Data.StartsWith("Codex Proxy 启动失败",StringComparison.Ordinal)) error = e.Data;
         };
-        service.Start(); service.BeginErrorReadLine(); service.BeginOutputReadLine();
+        try { child.Start(); } catch { child.Dispose(); throw; }
+        service = child;
+        service.BeginErrorReadLine(); service.BeginOutputReadLine();
         var timer = Stopwatch.StartNew();
         while (!closing && timer.Elapsed < TimeSpan.FromSeconds(25)) {
             var status = await ReadStatus();
+            if (closing) return;
             if (status != null) {
                 object pid;
                 if (status.TryGetValue("pid",out pid) && Convert.ToInt32(pid) == service.Id) return;

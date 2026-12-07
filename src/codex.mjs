@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { posix, win32 } from 'node:path';
 import { createInterface } from 'node:readline';
+import app from '../package.json' with { type: 'json' };
 
 function metadata(thread) {
   const preview = thread.preview?.trim().split('\n')[0].slice(0, 100);
@@ -243,7 +244,7 @@ export class CodexClient {
       const transport = this.endpoint ? this.websocketTransport() : this.stdioTransport();
       this.transport = transport;
       this.ready = transport.opened.then(() => this.rpc('initialize', {
-        clientInfo: { name: 'codex-proxy', title: 'Codex Proxy', version: '0.1.0' },
+        clientInfo: { name: app.name, title: 'Codex Proxy', version: app.version },
         capabilities: { experimentalApi: true },
       })).then(info => {
         this.serverInfo = info;

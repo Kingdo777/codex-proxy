@@ -1,0 +1,109 @@
+name: Windows desktop
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify release version
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          if ($env:GITHUB_REF_NAME -cne "v$version") { throw 'The tag must match package.json.' }
+      - name: Build full and update packages
+        shell: pwsh
+        run: ./scripts/build-windows.ps1
+      - name: Verify packages and install and uninstall as the current user
+        shell: pwsh
+        run: ./scripts/test-windows-package.ps1
+      - name: Ensure the system WebView2 runtime is available
+        shell: pwsh
+        run: |
+          $browsers = @("${env:ProgramFiles(x86)}/Microsoft/EdgeWebView/Application/*/msedgewebview2.exe",
+                         "$env:LOCALAPPDATA/Microsoft/EdgeWebView/Application/*/msedgewebview2.exe")
+          if (!(Get-Item -Path $browsers -ErrorAction SilentlyContinue)) {
+            $exe = Join-Path $env:RUNNER_TEMP webview2-install.exe
+            curl.exe --fail --silent --show-error --location 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' --output $exe
+            if ($LASTEXITCODE -ne 0) { throw 'WebView2 bootstrapper download failed.' }
+            $signature = Get-AuthenticodeSignature -FilePath $exe
+            if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') {
+              throw 'Invalid WebView2 bootstrapper signature.'
+            }
+            $install = Start-Process -FilePath $exe -ArgumentList '/silent /install' -PassThru -Wait -WindowStyle Hidden
+            if ($install.ExitCode -ne 0) { throw "WebView2 setup failed: $($install.ExitCode)" }
+          }
+      - name: Exercise the native desktop window, server lifetime and restart
+        shell: pwsh
+        run: ./scripts/test-desktop.ps1 -PortableZip ./release/CodexProxy-Windows-x64.zip
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-release
+          path: |
+            release/CodexProxy-Setup-x64.exe
+            release/CodexProxy-Windows-x64.zip
+            release/CodexProxy-app-update.zip
+            release/SHA256SUMS.txt
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency: windows-release-${{ github.ref }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-release
+      - name: Publish verified Windows artifacts
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          sha256sum --check SHA256SUMS.txt
+          tag="$GITHUB_REF_NAME"
+          assets=(CodexProxy-Setup-x64.exe CodexProxy-Windows-x64.zip CodexProxy-app-update.zip SHA256SUMS.txt)
+          previous=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" |
+            jq -c --arg tag "$tag" '.[] | select(.tag_name==$tag)')
+          if [[ -n "$previous" && $(jq -r .draft <<<"$previous") == false ]]; then
+            echo "An existing published release will be kept."
+            for f in "${assets[@]}"; do
+              jq -e --arg f "$f" '.assets[] | select(.name==$f and .state=="uploaded") | .digest | startswith("sha256:")' <<<"$previous" >/dev/null
+            done
+            exit 0
+          fi
+          if [[ -z "$previous" ]]; then
+            cat > /tmp/codex-proxy-release-notes.md <<'NOTES'
+          Windows x64 用户可下载 **CodexProxy-Setup-x64.exe** 安装，或解压 **CodexProxy-Windows-x64.zip** 后启动 **CodexProxy.exe**。请在本机完成 Codex 登录。桌面窗口使用 Microsoft Edge WebView2 Runtime。
+
+          **CodexProxy-app-update.zip** 用于应用内更新。**SHA256SUMS.txt** 包含安装包、便携版和更新包的 SHA-256。
+          NOTES
+            gh release create "$tag" --verify-tag --draft --title "Codex Proxy $tag" --notes-file /tmp/codex-proxy-release-notes.md
+          fi
+          gh release upload "$tag" "${assets[@]}" --clobber
+          uploaded=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" |
+            jq -c --arg tag "$tag" '.[] | select(.tag_name==$tag)')
+          for f in "${assets[@]}"; do
+            digest="sha256:$(sha256sum "$f" | cut -d' ' -f1)"
+            jq -e --arg f "$f" --arg d "$digest" '.assets[] | select(.name==$f and .state=="uploaded" and .digest==$d)' <<<"$uploaded" >/dev/null
+          done
+          gh release edit "$tag" --draft=false
