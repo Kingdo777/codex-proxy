@@ -115,6 +115,7 @@ try {
   const owned=launch(exe);
   const first=await until('owned backend',async()=>{const s=await status();return s.product==='codex-proxy' && s;});
   assert.ok(await listening(callback));
+  await checkpoint(owned.pid,'rapid-navigation');
   await checkpoint(owned.pid,'version-and-check');
   await checkpoint(owned.pid,'chat-menu');
   const second=launch(exe);

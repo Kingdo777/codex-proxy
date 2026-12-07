@@ -20,11 +20,22 @@
     node.click();
   }
   try {
+    if (phase==='first' || phase==='rapid') {
+      await wait(()=>document.querySelector('#main h1'));
+      const counter='codex-proxy.window-smoke.jumps';
+      const jumps=Number(sessionStorage.getItem(counter) || 0);
+      if (jumps<8) {
+        sessionStorage.setItem(counter,String(jumps+1)); setPhase('rapid');
+        click(location.pathname==='/chat'?'#overview-link':'#chat-link');
+      } else {
+        report('rapid-navigation'); setPhase('check'); click('#updates-link');
+      }
+      return;
+    }
     if (location.pathname==='/') {
       await wait(()=>document.querySelector('h1')?.textContent==='工作台概览');
       report('dashboard');
-      if (phase==='first') { setPhase('check'); click('#updates-link'); }
-      else if (phase==='applied') { click('#updates-link'); }
+      if (phase==='applied') { click('#updates-link'); }
       else if (phase==='idle') {
         await wait(async()=>{
           const response=await fetch('/api/updates');

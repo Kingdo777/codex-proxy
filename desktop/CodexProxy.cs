@@ -140,10 +140,12 @@ internal static class DesktopApp
 
 internal sealed class ProxyWindow : Form
 {
-    private readonly Label notice;
+    private readonly LinkLabel notice;
     private readonly MenuStrip menu;
     private readonly WebView2 browser;
     private Process service;
+    private ulong currentNavigation;
+    private Uri navigationTarget;
     private bool closing, finished, updateWaiting;
     internal bool Restart { get; private set; }
 
@@ -164,8 +166,12 @@ internal sealed class ProxyWindow : Form
         app.DropDownItems.Add("退出", null, delegate { Close(); });
         MainMenuStrip = menu;
         browser = new WebView2 { Dock = DockStyle.Fill };
-        notice = new Label { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter,
+        notice = new LinkLabel { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter,
             Text = "正在连接本机 Codex Proxy…", BackColor = Color.FromArgb(246,247,244) };
+        notice.Links.Clear();
+        notice.LinkClicked += delegate {
+            if (!closing && navigationTarget != null) browser.CoreWebView2.Navigate(navigationTarget.AbsoluteUri);
+        };
         Controls.Add(browser); Controls.Add(notice); Controls.Add(menu);
         notice.BringToFront(); menu.BringToFront();
     }
@@ -275,6 +281,14 @@ internal sealed class ProxyWindow : Form
                 if (!Uri.TryCreate(nav.Uri, UriKind.Absolute, out dest) || !Local(dest)) {
                     nav.Cancel = true;
                     if (nav.IsUserInitiated) OpenExternal(dest);
+                    return;
+                }
+                currentNavigation = nav.NavigationId;
+                navigationTarget = dest;
+                DesktopApp.Trace("navigation "+currentNavigation+" started");
+                if (notice.Links.Count > 0) {
+                    notice.Links.Clear();
+                    notice.Text = "正在加载本机控制台…";
                 }
             };
             core.NewWindowRequested += delegate(object sender, CoreWebView2NewWindowRequestedEventArgs nav) {
@@ -284,12 +298,7 @@ internal sealed class ProxyWindow : Form
                 if (Local(dest)) core.Navigate(dest.AbsoluteUri); else OpenExternal(dest);
             };
             core.WebMessageReceived += OnWebMessage;
-            core.NavigationCompleted += delegate(object sender, CoreWebView2NavigationCompletedEventArgs nav) {
-                if (closing || nav.WebErrorStatus == CoreWebView2WebErrorStatus.OperationCanceled) return;
-                DesktopApp.Trace("navigation "+(nav.IsSuccess ? "completed" : nav.WebErrorStatus.ToString()));
-                if (nav.IsSuccess) { notice.Visible = false; browser.Visible = true; }
-                else Fail("无法显示本机控制台，请重新启动应用。");
-            };
+            core.NavigationCompleted += OnNavigationCompleted;
             core.ProcessFailed += delegate(object sender, CoreWebView2ProcessFailedEventArgs failure) {
                 if (failure.ProcessFailedKind == CoreWebView2ProcessFailedKind.BrowserProcessExited ||
                     failure.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessExited)
@@ -331,6 +340,42 @@ internal sealed class ProxyWindow : Form
     {
         var home = DesktopApp.Home;
         return url.Scheme == home.Scheme && url.Host == home.Host && url.Port == home.Port && String.IsNullOrEmpty(url.UserInfo);
+    }
+
+    private async void OnNavigationCompleted(object sender, CoreWebView2NavigationCompletedEventArgs e)
+    {
+        var id = e.NavigationId;
+        if (closing || id != currentNavigation) return;
+        var status = e.WebErrorStatus;
+        DesktopApp.Trace("navigation "+id+" "+(e.IsSuccess ? "completed" : status.ToString()));
+        if (e.IsSuccess) { notice.Visible = false; return; }
+
+        if (status == CoreWebView2WebErrorStatus.ConnectionAborted || status == CoreWebView2WebErrorStatus.OperationCanceled) {
+            // A link can be followed from an already interactive document before
+            // WebView2 dispatches NavigationStarting for its replacement.
+            await Task.Delay(200);
+            if (closing || id != currentNavigation) return;
+            try {
+                var rendered = await browser.CoreWebView2.ExecuteScriptAsync(
+                    "document.readyState !== 'loading' && !!document.querySelector('#main h1') ? location.href : null");
+                var href = new JavaScriptSerializer().Deserialize<string>(rendered);
+                Uri visible;
+                if (closing || id != currentNavigation) return;
+                if (Uri.TryCreate(href,UriKind.Absolute,out visible) && visible.Equals(navigationTarget)) {
+                    notice.Visible = false;
+                    return;
+                }
+            } catch (Exception error) { DesktopApp.TraceError(error); }
+        }
+        if (closing || id != currentNavigation) return;
+        // Keep the host and its running turns alive after a real page failure.
+        // The retry link and the native navigation menu both remain available.
+        const string retry = "重新加载";
+        notice.Links.Clear();
+        notice.Text = "无法加载本机页面（"+status+"）。\r\n"+retry;
+        notice.Links.Add(notice.Text.Length-retry.Length,retry.Length);
+        notice.Visible = true;
+        notice.BringToFront(); menu.BringToFront();
     }
 
     private static void OpenExternal(Uri url)
