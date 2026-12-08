@@ -415,7 +415,7 @@ function renderUpdates() {
   function show(state) {
     byId('app-version').textContent = '当前版本 ' + state.currentVersion;
     const text = {
-      idle: '可以从 GitHub 检查新版本。',
+      idle: '检查和下载更新时会自动读取代理环境变量或 Windows 系统代理。',
       current: '已是最新版本。',
       checking: '正在检查 GitHub 上的最新版本…',
       available: '发现新版本 ' + state.latestVersion + '，可以下载更新。',

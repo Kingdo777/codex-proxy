@@ -36,7 +36,8 @@ try {
     [IO.Compression.ZipFile]::ExtractToDirectory((Join-Path $release 'CodexProxy-Windows-x64.zip'), $portable)
     [IO.Compression.ZipFile]::ExtractToDirectory((Join-Path $release 'CodexProxy-app-update.zip'), $payload)
     foreach ($asset in 'CodexProxy.exe','Microsoft.Web.WebView2.Core.dll','Microsoft.Web.WebView2.WinForms.dll',
-        'WebView2Loader.dll','WebView2-LICENSE.txt','server.mjs','src/windows-updater.mjs','src/windows-update.ps1','public/index.html') {
+        'WebView2Loader.dll','WebView2-LICENSE.txt','server.mjs','src/windows-updater.mjs','src/windows-update.ps1',
+        'src/windows-update-network.ps1','public/index.html') {
         Check (Test-Path -LiteralPath (Join-Path $payload $asset) -PathType Leaf) "Incomplete update: $asset"
     }
     $runtimeNode = Join-Path $portable 'runtime/node.exe'
