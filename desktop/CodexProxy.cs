@@ -141,7 +141,6 @@ internal static class DesktopApp
 internal sealed class ProxyWindow : Form
 {
     private readonly LinkLabel notice;
-    private readonly MenuStrip menu;
     private readonly WebView2 browser;
     private Process service;
     private ulong currentNavigation;
@@ -156,15 +155,6 @@ internal sealed class ProxyWindow : Form
         Size = new Size(1240, 840); MinimumSize = new Size(700, 500);
         AutoScaleMode = AutoScaleMode.Dpi;
         try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch (ArgumentException) { }
-        menu = new MenuStrip();
-        var app = (ToolStripMenuItem)menu.Items.Add("应用(&A)");
-        app.DropDownItems.Add("工作台概览", null, delegate { Navigate("/"); });
-        app.DropDownItems.Add("聊天模拟器", null, delegate { Navigate("/chat"); });
-        app.DropDownItems.Add("机器人接入", null, delegate { Navigate("/settings/robot"); });
-        app.DropDownItems.Add(new ToolStripSeparator());
-        app.DropDownItems.Add("检查更新…", null, delegate { Navigate("/settings/updates"); });
-        app.DropDownItems.Add("退出", null, delegate { Close(); });
-        MainMenuStrip = menu;
         browser = new WebView2 { Dock = DockStyle.Fill };
         notice = new LinkLabel { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter,
             Text = "正在连接本机 Codex Proxy…", BackColor = Color.FromArgb(246,247,244) };
@@ -172,8 +162,8 @@ internal sealed class ProxyWindow : Form
         notice.LinkClicked += delegate {
             if (!closing && navigationTarget != null) browser.CoreWebView2.Navigate(navigationTarget.AbsoluteUri);
         };
-        Controls.Add(browser); Controls.Add(notice); Controls.Add(menu);
-        notice.BringToFront(); menu.BringToFront();
+        Controls.Add(browser); Controls.Add(notice);
+        notice.BringToFront();
     }
 
     internal void ActivateFromAnotherLaunch()
@@ -272,7 +262,7 @@ internal sealed class ProxyWindow : Form
             DesktopApp.Trace("WebView2 environment "+environment.BrowserVersionString);
             await browser.EnsureCoreWebView2Async(environment);
             if (closing) return;
-            DesktopApp.Trace("WebView2 controller ready");
+            DesktopApp.Trace("WebView2 controller ready; browser fills client area="+browser.Bounds.Equals(ClientRectangle));
             var core = browser.CoreWebView2;
             core.Settings.AreHostObjectsAllowed = false;
             core.Settings.AreDevToolsEnabled = false;
@@ -304,7 +294,7 @@ internal sealed class ProxyWindow : Form
                     failure.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessExited)
                     Fail("WebView2 进程已退出，请重新打开 Codex Proxy。");
             };
-            Navigate("/");
+            core.Navigate(DesktopApp.Home.AbsoluteUri);
         } catch (WebView2RuntimeNotFoundException ex) {
             DesktopApp.TraceError(ex);
             Fail("桌面窗口需要 Microsoft Edge WebView2 Runtime。请安装运行时后重新打开应用。");
@@ -369,13 +359,12 @@ internal sealed class ProxyWindow : Form
         }
         if (closing || id != currentNavigation) return;
         // Keep the host and its running turns alive after a real page failure.
-        // The retry link and the native navigation menu both remain available.
         const string retry = "重新加载";
         notice.Links.Clear();
         notice.Text = "无法加载本机页面（"+status+"）。\r\n"+retry;
         notice.Links.Add(notice.Text.Length-retry.Length,retry.Length);
         notice.Visible = true;
-        notice.BringToFront(); menu.BringToFront();
+        notice.BringToFront();
     }
 
     private static void OpenExternal(Uri url)
@@ -383,11 +372,6 @@ internal sealed class ProxyWindow : Form
         if (url == null || (url.Scheme != "https" && url.Scheme != "http")) return;
         try { using (Process.Start(new ProcessStartInfo(url.AbsoluteUri) { UseShellExecute = true })) { } }
         catch (System.ComponentModel.Win32Exception ex) { MessageBox.Show(ex.Message, DesktopApp.Name); }
-    }
-
-    private void Navigate(string path)
-    {
-        if (!closing && browser.CoreWebView2 != null) browser.CoreWebView2.Navigate(new Uri(DesktopApp.Home,path).AbsoluteUri);
     }
 
     private async void OnWebMessage(object sender, CoreWebView2WebMessageReceivedEventArgs e)
@@ -451,7 +435,7 @@ internal sealed class ProxyWindow : Form
         e.Cancel = true;
         if (closing) return;
         closing = true;
-        menu.Enabled = false; browser.Visible = false; notice.Visible = true;
+        browser.Visible = false; notice.Visible = true;
         notice.Text = "正在完成当前请求并关闭本机服务…";
         try { await ReleaseService(); }
         finally { finished = true; BeginInvoke((Action)Close); }

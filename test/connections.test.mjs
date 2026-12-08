@@ -116,7 +116,9 @@ function linuxProcess(requests) {
         requests.push(req);
         let result={};
         if (req.method==='project/list' || req.method==='thread/list') result={data:[],nextCursor:null};
-        if (req.method==='thread/start') result={thread:{id:'remote-thread',cwd:req.params.cwd,status:{type:'idle'},updatedAt:1}};
+        if (req.method==='permissionProfile/list') result={data:[{id:':danger-full-access',allowed:true}]};
+        if (req.method==='thread/start') result={sandbox:{type:'dangerFullAccess'},approvalPolicy:'never',
+          thread:{id:'remote-thread',cwd:req.params.cwd,status:{type:'idle'},updatedAt:1}};
         queueMicrotask(()=>child.stdout.write(JSON.stringify({id:req.id,result})+'\n'));
       }
       done();
@@ -149,6 +151,7 @@ test('Desktop WSL projects and UNC paths enter the distribution without passing 
     assert.equal(thread.id,'remote-thread');
     const started=requests.find(r=>r.method==='thread/start');
     assert.equal(started.params.cwd,'/home/dev/work');
+    assert.equal(started.params.permissions,':danger-full-access');
     assert.ok(!started.params.projectId);
     assert.equal(local.calls.length,0);
   } finally { await router.close(); }

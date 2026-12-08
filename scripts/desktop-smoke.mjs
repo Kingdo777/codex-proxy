@@ -116,6 +116,8 @@ try {
   const first=await until('owned backend',async()=>{const s=await status();return s.product==='codex-proxy' && s;});
   assert.ok(await listening(callback));
   await checkpoint(owned.pid,'rapid-navigation');
+  assert.ok(trace().includes(' '+owned.pid+' WebView2 controller ready; browser fills client area=True'),
+    'The page should fill the whole window client area below the Windows title bar');
   await checkpoint(owned.pid,'version-and-check');
   await checkpoint(owned.pid,'chat-menu');
   const second=launch(exe);

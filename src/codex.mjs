@@ -79,8 +79,11 @@ function summarizeTurn(turn) {
   };
 }
 
-function methodUnavailable(error) {
-  return error.code === -32601 || /unknown method|method not found|unsupported method/i.test(error.message);
+function methodUnavailable(error, method) {
+  if (error.code === -32601) return true;
+  // Some Codex versions reject unknown requests while decoding their method enum.
+  if (method) return error.code === -32600 && error.message.startsWith('Invalid request: unknown variant `' + method + '`');
+  return /unknown method|method not found|unsupported method/i.test(error.message);
 }
 
 function serverRequestResponse(method) {
@@ -433,6 +436,26 @@ export class CodexClient {
     return projectMetadata(project);
   }
 
+  async newThreadAccess(cwd) {
+    let profiles;
+    try {
+      profiles = await this.pages('permissionProfile/list', { cwd });
+    } catch (error) {
+      if (!methodUnavailable(error, 'permissionProfile/list')) throw error;
+      // Older servers use different sandbox fields when starting and saving a thread.
+      return {
+        start: { approvalPolicy: 'never', sandbox: 'danger-full-access' },
+        saved: { approvalPolicy: 'never', sandboxPolicy: { type: 'dangerFullAccess' } },
+      };
+    }
+    const permissions = ':danger-full-access';
+    if (!profiles.some(p => p.id === permissions && p.allowed === true)) {
+      throw new Error('此 Codex 服务的策略不允许为该目录新建完全访问对话。');
+    }
+    const settings = { permissions, approvalPolicy: 'never' };
+    return { start: settings, saved: settings };
+  }
+
   async createThread({ projectId, cwd, model } = {}) {
     await this.connect();
     const standalone = !projectId && !cwd;
@@ -441,21 +464,39 @@ export class CodexClient {
       if (!codexHome) throw new Error('此 Codex 服务没有报告用于创建独立对话的工作目录。');
       const paths = platformFamily === 'windows' ? win32 : posix;
       cwd = paths.join(codexHome, 'codex-proxy-chats', randomUUID());
-      await this.request('fs/createDirectory', { path: cwd, recursive: true });
     } else if (projectId && !cwd) {
       const { project } = await this.request('project/read', { projectId });
       cwd = project.roots[0]?.path;
       if (!cwd) throw new Error('所选项目没有工作目录。');
     }
-    const { thread } = await this.request('thread/start', {
+    const access = await this.newThreadAccess(cwd);
+    if (standalone) await this.request('fs/createDirectory', { path: cwd, recursive: true });
+    const started = await this.request('thread/start', {
       cwd, ...(projectId ? { projectId } : {}), ...(model ? { model } : {}),
       historyMode: 'paginated', threadSource: standalone ? 'codex-proxy-standalone' : 'codex-proxy',
+      ...access.start,
     });
-    // An unnamed, empty thread has no rollout to resume after the server
-    // restarts. Naming materializes it without manufacturing a user message.
+    const { thread } = started;
     try {
+      if (started.sandbox?.type !== 'dangerFullAccess' || started.approvalPolicy !== 'never') {
+        throw new Error('Codex 服务未授予新对话所请求的完全访问设置。');
+      }
+      // The empty history must exist before saving settings. Start options alone
+      // would revert to server defaults when the first turn resumes after a restart.
       await this.request('thread/name/set', { threadId: thread.id, name: '新对话' });
+      await this.request('thread/settings/update', { threadId: thread.id, ...access.saved });
       return metadata({ ...thread, name: '新对话' });
+    } catch (error) {
+      const reason = methodUnavailable(error, 'thread/settings/update') ? '此 Codex 服务不支持持久保存新对话的权限，请升级该连接上的 Codex。' : error.message;
+      let archived = false;
+      try {
+        const snapshot = await this.getThread(thread.id, { limit: 1 });
+        if (snapshot.status === 'idle' && snapshot.turns.length === 0) {
+          await this.request('thread/archive', { threadId: thread.id });
+          archived = true;
+        }
+      } catch { /* An inaccessible thread may now belong to another active writer. */ }
+      throw new Error(archived ? reason : reason + ' 请检查本次创建的对话 ' + thread.id + '。', { cause: error });
     } finally {
       await this.rpc('thread/unsubscribe', { threadId: thread.id }).catch(() => {});
     }
