@@ -34,6 +34,54 @@ async function readCatalog(codex) {
   return { projects: await codex.listProjects(), authoritative: true };
 }
 
+async function recentOnHost(connections, host, needed) {
+  const chats = [];
+  try {
+    if (host.unavailableReason) return { chats, unavailable: true };
+    const client = connections.forConnection ? connections.forConnection(host.id) : connections;
+    const threadIds = new Set();
+    const cursors = new Set();
+    let cursor = null;
+    do {
+      const limit = Math.min(100, needed - chats.length);
+      const batch = await client.listRecentThreads({ limit, cursor });
+      for (const thread of batch.threads) {
+        if (threadIds.has(thread.id)) continue;
+        threadIds.add(thread.id);
+        chats.push({ ...thread, connectionId: host.id, host: host.name });
+        if (chats.length === needed) break;
+      }
+      cursor = batch.nextCursor;
+      if (cursor && cursors.has(cursor)) return { chats, unavailable: true };
+      cursors.add(cursor);
+    } while (cursor && chats.length < needed);
+    return { chats, unavailable: false };
+  } catch {
+    // Keep any pages already received if the connection drops on a later one.
+    return { chats, unavailable: true };
+  }
+}
+
+export async function loadRecentChats(connections, page = 1, pageSize = 8) {
+  const end = page * pageSize;
+  if (!Number.isSafeInteger(page) || page < 1 || !Number.isSafeInteger(pageSize) || pageSize < 1 ||
+      !Number.isSafeInteger(end + 1)) throw new Error('最近对话的页码或每页条数无效。');
+  const hosts = connections.listConnections ? await connections.listConnections() : [{ id: 'local', name: '本机 Codex' }];
+  // The first end+1 visible rows per host suffice for a global page plus its
+  // next-page indicator, regardless of how many results come from one host.
+  const results = await Promise.all(hosts.map(host => recentOnHost(connections, host, end + 1)));
+  const all = results.flatMap(result => result.chats);
+  const recency = chat => chat.recencyAt ?? chat.updatedAt ?? 0;
+  // Stable sort preserves Codex's native order within a host's equal timestamps.
+  all.sort((a, b) => recency(b) - recency(a) ||
+    (a.connectionId < b.connectionId ? -1 : a.connectionId > b.connectionId ? 1 : 0));
+  return {
+    chats: all.slice(end - pageSize, end),
+    hasMore: all.length > end,
+    unavailableHosts: hosts.filter((_, i) => results[i].unavailable).map(({ id, name }) => ({ id, name })),
+  };
+}
+
 export async function loadWorkspace(codex, threadOptions) {
   const [catalog, threads] = await Promise.all([readCatalog(codex), codex.listThreads(threadOptions)]);
   const projects = new Map(catalog.projects.map(({ id, name, roots }) => [

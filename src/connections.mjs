@@ -259,6 +259,9 @@ export class CodexConnections {
     if (!host.client) throw new Error(host.unavailableReason);
     if (this.views.has(id)) return this.views.get(id);
     const client = host.client;
+    if (client.explicitDefaultNames && this.store) {
+      client.explicitDefaultNames = new Set(this.store.explicitDefaultTitleIds(id));
+    }
     const primaryWindows = id==='local' && this.primaryWindows;
     const cwdByThread = new Map();
     const starting = new Map();
@@ -275,11 +278,17 @@ export class CodexConnections {
       projectCatalog: () => this.projectCatalog(host),
       listProjects: async () => (await this.projectCatalog(host)).projects,
       lastTurnStatuses: threads => client.lastTurnStatuses ? client.lastTurnStatuses(threads) : Promise.resolve(threads),
+      listRecentThreads: async options => {
+        // Apply the connection boundary before the native cursor advances past a page.
+        const page = await client.listRecentThreads(options, thread => !primaryWindows || !wslRoot(thread.cwd));
+        page.threads.forEach(track);
+        return page;
+      },
       listThreads: async options => {
         const threads = [...await client.listThreads(options)];
         const native = new Set(threads.map(t=>t.id));
         const wanted = options?.includedThreadIds && new Set(options.includedThreadIds);
-        const cached = (this.store?.listCreatedThreads(id) || []).filter(t=>!wanted || wanted.has(t.id));
+        const cached = (this.store?.listCreatedThreads(id, options?.includedThreadIds) || []).filter(t=>!wanted || wanted.has(t.id));
         const missing = cached.filter(t => !native.has(t.id));
         let visible = missing;
         if (missing.length && client.visibleCreatedThreads) {
@@ -296,6 +305,17 @@ export class CodexConnections {
         if (!primaryWindows) return threads;
         threads.forEach(track);
         return threads.filter(t=>!wslRoot(t.cwd));
+      },
+      isVisibleThread: async threadId => {
+        if (typeof threadId !== 'string' || !threadId) return false;
+        const matches = await view.listThreads({ includeTurnStatus: false, includedThreadIds: [threadId] });
+        return matches.some(thread => thread.id === threadId);
+      },
+      renameThread: async (threadId, name) => {
+        if (!await view.isVisibleThread(threadId)) throw new Error('该对话已归档或不可用，请重新选择。');
+        const result = await client.renameThread(threadId, name);
+        this.store?.recordThreadName(id, threadId, result.title);
+        return result;
       },
       createProject: options => { guard(options.path); return client.createProject(options); },
       createThread: async options => {

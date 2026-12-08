@@ -94,6 +94,21 @@ async function waitFor(read, description) {
   assert.fail('Timed out waiting for ' + description);
 }
 
+function optionNumber(reply, label) {
+  const footer = reply.slice(reply.lastIndexOf('\n\n---\n\n'));
+  const lines = footer.split('\n').map(line => /^`(\d+)`\s+(.+)$/.exec(line));
+  const option = lines.find(match => match && match[2].includes(label));
+  assert.ok(option, 'Missing menu option: ' + label);
+  return option[1];
+}
+
+async function enterExistingChat(replyTo, title) {
+  let reply = await replyTo('2');
+  for (const label of ['工作项目', title, '继续对话']) {
+    reply = await replyTo(optionNumber(reply, label));
+  }
+}
+
 test('simulated edits and progress use Codex without office credentials and stay isolated from same-named callbacks', async t => {
   const id = ' 群组 & 频道/01 ';
   const threads = ['sim-thread', 'office-thread'].map((name, index) => ({
@@ -122,8 +137,24 @@ test('simulated edits and progress use Codex without office credentials and stay
     deliver: async (_settings, sessionId, text) => { deliveries.push({ sessionId, text }); },
   });
   assert.deepEqual(await history(app, id), { messages: [], pending: false, hasMore: false });
-  const inputs = ['2', '1', '1', '1', '模拟修改'];
-  for (const text of inputs) await send(app.api, id, text);
+  const inputs = [];
+  let cursor = 0;
+  async function simulatorReply(text) {
+    inputs.push(text);
+    await send(app.api, id, text);
+    const row = await waitFor(async () => {
+      const page = await history(app, id, cursor);
+      return page.messages.find(m => m.role === 'assistant');
+    }, 'simulator menu reply');
+    cursor = row.id;
+    return row.text;
+  }
+  const main = await simulatorReply('00');
+  assert.deepEqual(['最近对话','选择对话','新对话'].map(label => optionNumber(main,label)), ['1','2','3']);
+  await enterExistingChat(simulatorReply, 'sim-thread');
+  assert.deepEqual(edits, []);
+  inputs.push('模拟修改');
+  await send(app.api, id, '模拟修改');
   await waitFor(() => edits.length === 1, 'simulated edit to start');
   const active = await history(app, id);
   assert.equal(active.pending, true);
@@ -146,8 +177,13 @@ test('simulated edits and progress use Codex without office credentials and stay
   const { callbackUrl } = await settings.json();
   await send(callbackUrl, id, '检查办公会话是否已选择对话');
   await waitFor(() => deliveries.length === 1, 'office reply');
-  assert.match(deliveries[0].text, /查看模式/);
-  for (const text of ['2', '1', '1', '2', '办公修改']) await send(callbackUrl, id, text);
+  assert.equal(optionNumber(deliveries[0].text, '最近对话'), '1');
+  await enterExistingChat(async text => {
+    const before = deliveries.length;
+    await send(callbackUrl, id, text);
+    return waitFor(() => deliveries[before]?.text, 'office menu reply');
+  }, 'office-thread');
+  await send(callbackUrl, id, '办公修改');
   await waitFor(() => deliveries.at(-1)?.text.includes('**已完成** 办公修改'), 'office edit to finish');
   assert.deepEqual(await history(app, id), completed);
   // Keep exercising the simulator after a real destination has been configured.

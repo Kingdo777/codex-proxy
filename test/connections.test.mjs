@@ -124,6 +124,48 @@ test('empty chat caches remain isolated by host when local records are recovered
   } finally {await reopened.close();await router.close();store.close();}
 });
 
+test('recent and rename stay on the selected host and allow a detached chat or a verified empty chat', async t => {
+  const files = fixture(t), local = stub('local'), store = new Store(files.dir);
+  const router = new CodexConnections({localClient:local,desktopStateFile:null,platform:'win32',store});
+  const recent = {id:'detached',title:'First',cwd:'C:/former',projectId:'removed'};
+  const unc = {id:'unc',cwd:'//wsl$/Ubuntu/home/dev'};
+  const empty = {id:'empty',title:'New',cwd:'C:/work'};
+  local.threads = [unc,recent];
+  local.listRecentThreads = async (options,accept) => {
+    assert.equal(options.limit,1);
+    return {threads:local.threads.filter(accept).slice(0,options.limit),nextCursor:'next'};
+  };
+  local.listProjects = () => assert.fail('project membership must not gate a recent chat');
+  local.visibleCreatedThreads = async values => values.filter(t => t.id === empty.id && !local.archived.has(t.id));
+  const renamed = [];
+  local.renameThread = async (id,title) => {
+    if (title==='fail') throw new Error('server denied');
+    renamed.push(id);
+    return {id,title};
+  };
+  try {
+    store.rememberCreatedThread('local',empty);
+    store.rememberCreatedThread('other-host',empty);
+    const view = router.forConnection();
+    assert.deepEqual(await view.listRecentThreads({limit:1}),{threads:[recent],nextCursor:'next'});
+    assert.equal(await view.isVisibleThread(recent.id),true);
+    assert.equal(await view.isVisibleThread(unc.id),false);
+    assert.equal(await view.isVisibleThread('absent'),false);
+    await assert.rejects(view.renameThread(unc.id,'Wrong host'),/不可用/);
+    assert.deepEqual(await view.renameThread(recent.id,'Again'),{id:recent.id,title:'Again'});
+    assert.equal(await view.isVisibleThread(empty.id),true);
+    await assert.rejects(view.renameThread(empty.id,'fail'),/server denied/);
+    assert.equal(store.listCreatedThreads('local')[0].title,'New');
+    assert.deepEqual(await view.renameThread(empty.id,'Renamed'),{id:empty.id,title:'Renamed'});
+    assert.equal(store.listCreatedThreads('local')[0].title,'Renamed');
+    assert.equal(store.listCreatedThreads('other-host')[0].title,'New');
+    local.archived.add(empty.id);
+    await assert.rejects(view.renameThread(empty.id,'Too late'),/归档/);
+    assert.deepEqual(renamed,[recent.id,empty.id]);
+    assert.deepEqual(store.listCreatedThreads('local'),[]);
+  } finally {await router.close();store.close();}
+});
+
 test('steer waits for the original turn when a restored Windows conversation needs a first path check', async t=>{
   const files=fixture(t), local=stub('local');
   let inspected, finish;
@@ -173,6 +215,45 @@ function linuxProcess(requests, nativeProjects = [], respond = () => undefined) 
     return child;
   };
 }
+
+test('an explicit placeholder name survives a cold start while other native names still take precedence', async t => {
+  const files = fixture(t);
+  const hostId = 'remote-wsl:Ubuntu';
+  const desktopStateFile = files.write('desktop.json',{'remote-connection-auto-connect-by-host-id':{[hostId]:true}});
+  const native = {id:'old-proxy-chat',name:'新对话',preview:'原始首条消息',cwd:'/project',
+    threadSource:'codex-proxy',historyMode:'paginated',updatedAt:1};
+  const other = {...native,id:'untouched'};
+  const transport = linuxProcess([],[],req => {
+    if (req.method === 'thread/list') return {data:[native,other],nextCursor:null};
+    if (req.method === 'thread/name/set') {native.name = req.params.name; return {};}
+    if (req.method === 'thread/read') return {thread:native};
+    if (req.method === 'thread/turns/list') return {data:[],nextCursor:null};
+  });
+  let store, router;
+  const open = () => {
+    store = new Store(files.dir);
+    router = new CodexConnections({localClient:stub('local'),desktopStateFile,store,platform:'win32',spawnProcess:transport});
+    return router.forConnection(hostId);
+  };
+  let view = open();
+  const recentNames = async () => (await view.listRecentThreads()).threads.map(t=>t.title);
+  try {
+    assert.deepEqual(await recentNames(),[native.preview,other.preview]);
+    await view.renameThread(native.id,'新对话');
+    await router.close();
+    store.close();
+    view = open();
+    assert.deepEqual(await recentNames(),['新对话',other.preview]);
+    assert.equal((await view.getThread(native.id,{observe:false})).title,'新对话');
+    assert.deepEqual(store.explicitDefaultTitleIds('local'),[]);
+    native.name = '桌面端的新名字';
+    assert.equal((await view.listThreads({includeTurnStatus:false}))[0].title,native.name);
+    native.name = null;
+    assert.deepEqual(await recentNames(),[native.preview,other.preview]);
+    await view.renameThread(native.id,'其他名称');
+    assert.deepEqual(store.explicitDefaultTitleIds(hostId),[]);
+  } finally {await router.close();store.close();}
+});
 
 test('legacy Desktop registrations enter WSL and stale Windows UNC registrations are never promoted', async t=>{
   const files=fixture(t), local=stub('windows'), requests=[];

@@ -340,6 +340,77 @@ test('archived empty conversations are checked in protocol-sized batches and nev
   } finally { client.close(); }
 });
 
+test('recent conversations fill bounded native pages without loading turns or requiring a current project', async () => {
+  const responses = [
+    {data:[{id:'old-project',projectId:'removed',recencyAt:30,updatedAt:3},{id:'archived',archived:true},{id:'internal',threadSource:'ambient_suggestions'}],nextCursor:'native-2'},
+    {data:[{id:'old-project'},{id:'private',cwd:'/excluded'}],nextCursor:'native-3'},
+    {data:[{id:'standalone',threadSource:'codex-proxy-standalone',recencyAt:20},{id:'cli',source:'cli',updatedAt:10}],nextCursor:'native-4'},
+    {data:[{id:'fork',forkedFromId:'earlier',recencyAt:4}],nextCursor:null},
+  ];
+  const {client,requests} = fixture((msg,send) => {
+    assert.equal(msg.method,'thread/list');
+    send({id:msg.id,result:responses.shift()});
+  });
+  try {
+    const first = await client.listRecentThreads({limit:3}, t => t.cwd !== '/excluded');
+    assert.deepEqual(first.threads.map(t => [t.id,t.recencyAt]), [['old-project',30],['standalone',20],['cli',10]]);
+    assert.equal(first.threads[0].projectId,'removed');
+    assert.equal(first.threads[1].standalone,true);
+    const next = await client.listRecentThreads({limit:2,cursor:first.nextCursor});
+    assert.deepEqual(next.threads.map(t => t.id),['fork']);
+    assert.equal(next.nextCursor,null);
+    const params = requests.filter(r => r.method === 'thread/list').map(r => r.params);
+    assert.deepEqual(params.map(p => [p.limit,p.cursor]),[[3,null],[2,'native-2'],[2,'native-3'],[2,'native-4']]);
+    for (const p of params) {
+      assert.equal(p.sortKey,'recency_at');
+      assert.equal(p.sortDirection,'desc');
+      assert.equal(p.archived,false);
+      assert.equal(p.useStateDbOnly,true);
+      assert.equal(p.currentAccountOnly,true);
+      assert.deepEqual(p.sourceKinds,[]);
+      assert.equal(p.projectId,undefined);
+      assert.equal(p.cwd,undefined);
+    }
+  } finally {client.close();}
+});
+
+test('recent pages fall back only on a rejected recency enum, remember the order, and reject cursor loops', async () => {
+  let fail = true;
+  const {client,requests} = fixture((msg,send) => {
+    if (fail) return send({id:msg.id,error:{code:-32600,message:'unavailable'}});
+    if (msg.params.sortKey === 'recency_at') {
+      return send({id:msg.id,error:{code:-32600,message:"Invalid request: unknown variant 'recency_at', expected one of 'created_at', 'updated_at'"}});
+    }
+    send({id:msg.id,result:msg.params.cursor ? {data:[],nextCursor:msg.params.cursor} :
+      {data:[{id:'old',recencyAt:0,updatedAt:2}],nextCursor:'repeat'}});
+  });
+  try {
+    await assert.rejects(client.listRecentThreads({limit:0}),/1 至 100/);
+    await assert.rejects(client.listRecentThreads({limit:1}),/unavailable/);
+    fail = false;
+    const page = await client.listRecentThreads({limit:1});
+    assert.equal(page.threads[0].recencyAt,2);
+    await assert.rejects(client.listRecentThreads({limit:1,cursor:page.nextCursor}),/重复/);
+    assert.deepEqual(requests.filter(r => r.method === 'thread/list').map(r => r.params.sortKey),
+      ['recency_at','recency_at','updated_at','updated_at']);
+  } finally {client.close();}
+});
+
+test('native rename updates one title without resuming a thread or starting a turn', async () => {
+  const {client,requests} = fixture((msg,send) => {
+    assert.equal(msg.method,'thread/name/set');
+    send(msg.params.threadId==='blocked' ? {id:msg.id,error:{code:-32600,message:'rename failed'}} : {id:msg.id,result:{}});
+  });
+  try {
+    await assert.rejects(client.renameThread('a','  '),/不能为空/);
+    assert.deepEqual(await client.renameThread('a','  本周计划  '),{id:'a',title:'本周计划'});
+    await assert.rejects(client.renameThread('blocked','other'),/rename failed/);
+    assert.deepEqual(requests.filter(r => r.method==='thread/name/set').map(r=>r.params),[
+      {threadId:'a',name:'本周计划'},{threadId:'blocked',name:'other'},
+    ]);
+  } finally {client.close();}
+});
+
 test('only verified empty proxy chats survive cache recovery; an unavailable host can be retried', async () => {
   const candidates = ['empty','legacy','archived','deleted','background','started','other','wrong-id'].map(id => ({id,projectId:'desktop-root'}));
   let offline = false;

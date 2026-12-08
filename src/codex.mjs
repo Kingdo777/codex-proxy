@@ -26,24 +26,6 @@ function visibleThread(thread) {
     !/(?:^|[\\/])archived_sessions[\\/](?:\d{4}[\\/]\d{2}[\\/]\d{2}[\\/])?rollout-[^\\/]+\.jsonl$/i.test(thread.path || '');
 }
 
-function metadata(thread) {
-  const preview = thread.preview?.trim().split('\n')[0].slice(0, 100);
-  const name = thread.name?.trim();
-  const defaultName = name === '新对话' && thread.threadSource?.startsWith('codex-proxy');
-  return {
-    id: thread.id,
-    title: (defaultName && preview) || name || preview || '未命名对话',
-    cwd: thread.cwd || '',
-    projectId: thread.projectId || null,
-    ...(!thread.projectId && thread.threadSource === 'codex-proxy-standalone' ? { standalone: true } : {}),
-    model: thread.model || null,
-    status: thread.status?.type || (typeof thread.status === 'string' ? thread.status : 'notLoaded'),
-    updatedAt: thread.updatedAt,
-    // thread/list omits history and returns turns:[] even for existing work.
-    ...lastTurnFields(thread.turns?.at(-1)),
-  };
-}
-
 function projectMetadata(project) {
   return { id: project.id, name: project.name, roots: project.roots.map(root => root.path) };
 }
@@ -210,6 +192,26 @@ export class CodexClient {
     this.liveOutput = new Map();
     this.recentTurns = new Map();
     this.statusRequests = new Map();
+    this.explicitDefaultNames = new Set();
+  }
+
+  metadata(thread) {
+    const preview = thread.preview?.trim().split('\n')[0].slice(0, 100);
+    const name = thread.name?.trim();
+    const explicit = thread.name === '新对话' && this.explicitDefaultNames.has(thread.id);
+    const placeholder = name === '新对话' && thread.threadSource?.startsWith('codex-proxy') && !explicit;
+    return {
+      id: thread.id,
+      title: (placeholder && preview) || name || preview || '未命名对话',
+      cwd: thread.cwd || '',
+      projectId: thread.projectId || null,
+      ...(!thread.projectId && thread.threadSource === 'codex-proxy-standalone' ? { standalone: true } : {}),
+      model: thread.model || null,
+      status: thread.status?.type || (typeof thread.status === 'string' ? thread.status : 'notLoaded'),
+      updatedAt: thread.updatedAt,
+      // thread/list omits history and returns turns:[] even for existing work.
+      ...lastTurnFields(thread.turns?.at(-1)),
+    };
   }
 
   stdioTransport() {
@@ -520,7 +522,7 @@ export class CodexClient {
       // would revert to server defaults when the first turn resumes after a restart.
       await this.request('thread/name/set', { threadId: thread.id, name: '新对话' });
       await this.request('thread/settings/update', { threadId: thread.id, ...access.saved });
-      const item = metadata({ ...thread, projectId, name: '新对话' });
+      const item = this.metadata({ ...thread, projectId, name: '新对话' });
       return { ...item, ...this.rememberLastTurn(item, lastTurnFields(null, true)) };
     } catch (error) {
       const reason = methodUnavailable(error, 'thread/settings/update') ? '此 Codex 服务不支持持久保存新对话的权限，请升级该连接上的 Codex。' : error.message;
@@ -599,7 +601,7 @@ export class CodexClient {
     const threads = await this.pages('thread/list', {
       ...threadList, sortKey: 'updated_at', archived: false, ...(ids && { includedThreadIds: [...ids] }),
     });
-    const listed = threads.filter(t => visibleThread(t) && (!ids || ids.has(t.id))).map(metadata);
+    const listed = threads.filter(t => visibleThread(t) && (!ids || ids.has(t.id))).map(t => this.metadata(t));
     if (includeTurnStatus && !this.turnListUnavailable) {
       const lastChecked = t => this.recentTurns.get(t.id)?.checkedAt || 0;
       const needed = listed.filter(t => t.status === 'notLoaded' && !t.lastTurnStatus && !this.cachedLastTurn(t));
@@ -608,6 +610,50 @@ export class CodexClient {
       await this.lastTurnStatuses(needed.slice(0, 12));
     }
     return listed.map(t => ({ ...t, ...this.cachedLastTurn(t) }));
+  }
+
+  async listRecentThreads({ limit = 20, cursor = null } = {}, accept = () => true) {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new Error('每页可读取 1 至 100 条最近对话。');
+    if (cursor !== null && (typeof cursor !== 'string' || !cursor)) throw new Error('最近对话的分页位置无效。');
+    const threads = [];
+    const ids = new Set();
+    const seenCursors = new Set([cursor]);
+    do {
+      const params = { ...threadList, archived: false, limit: limit - threads.length, cursor,
+        sortKey: this.recentSortKey || 'recency_at', sortDirection: 'desc' };
+      let page;
+      try {
+        page = await this.request('thread/list', params);
+      } catch (error) {
+        // Older servers have no recency_at enum. Never retry account or network errors with a different ordering.
+        if (params.sortKey !== 'recency_at' || ![-32600, -32602].includes(error.code) ||
+            !/unknown variant [`"']recency_at[`"']/i.test(error.message)) throw error;
+        this.recentSortKey = params.sortKey = 'updated_at';
+        page = await this.request('thread/list', params);
+      }
+      if (page.data.length > params.limit) throw new Error('Codex 返回的对话数量超出了分页范围。');
+      for (const raw of page.data) {
+        if (!visibleThread(raw) || ids.has(raw.id)) continue;
+        const thread = this.metadata(raw);
+        if (!accept(thread)) continue;
+        ids.add(thread.id);
+        const recencyAt = params.sortKey === 'recency_at' ? raw.recencyAt ?? raw.updatedAt : raw.updatedAt;
+        threads.push({ ...thread, ...this.cachedLastTurn(thread), recencyAt });
+      }
+      cursor = page.nextCursor || null;
+      if (cursor && seenCursors.has(cursor)) throw new Error('Codex 返回了重复的分页位置。');
+      seenCursors.add(cursor);
+    } while (cursor && threads.length < limit);
+    return { threads, nextCursor: cursor };
+  }
+
+  async renameThread(threadId, name) {
+    const title = typeof name === 'string' && name.trim();
+    if (!title) throw new Error('对话名称不能为空。');
+    await this.request('thread/name/set', { threadId, name: title });
+    if (title === '新对话') this.explicitDefaultNames.add(threadId);
+    else this.explicitDefaultNames.delete(threadId);
+    return { id: threadId, title };
   }
 
   async archivedThreadIds(ids) {
@@ -638,7 +684,7 @@ export class CodexClient {
           ? (await this.request('thread/turns/list', { threadId: cached.id, limit: 1, itemsView: 'notLoaded' })).data
           : (await this.request('thread/read', { threadId: cached.id, includeTurns: true })).thread.turns;
         if (!turns.length) {
-          const item = metadata(thread);
+          const item = this.metadata(thread);
           visible.push({ ...item, ...this.rememberLastTurn(item, lastTurnFields(null, true)), projectId: item.projectId || cached.projectId || null });
         }
       } catch (error) {
@@ -685,7 +731,7 @@ export class CodexClient {
     const summaries = turns.map(summarizeTurn);
     const last = summaries.at(-1);
     if (last?.status === 'inProgress') Object.assign(last, visibleDraft(turns.at(-1), this.liveOutput.get(threadId)));
-    const item = metadata(thread);
+    const item = this.metadata(thread);
     const pending = this.statusRequests.get(threadId);
     if (pending) pending.outdated = true;
     const fields = lastTurnFields(last, !turns.length && !hasMoreTurns && limit > 0);

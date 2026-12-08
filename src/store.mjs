@@ -41,6 +41,9 @@ export class Store {
         connectionId TEXT NOT NULL, threadId TEXT NOT NULL, metadata TEXT NOT NULL,
         PRIMARY KEY (connectionId,threadId)
       );
+      CREATE TABLE IF NOT EXISTS explicit_default_titles (
+        connectionId TEXT NOT NULL, threadId TEXT NOT NULL, PRIMARY KEY (connectionId,threadId)
+      );
       CREATE TABLE IF NOT EXISTS inbox (
         id INTEGER PRIMARY KEY, account TEXT NOT NULL, sessionId TEXT NOT NULL,
         text TEXT NOT NULL, running INTEGER NOT NULL DEFAULT 0
@@ -112,7 +115,11 @@ export class Store {
     return row ? JSON.parse(row.state) : null;
   }
 
-  listCreatedThreads(connectionId) {
+  listCreatedThreads(connectionId, threadIds) {
+    if (threadIds) {
+      return this.db.prepare('SELECT metadata FROM created_threads WHERE connectionId=? AND threadId IN (SELECT value FROM json_each(?))')
+        .all(connectionId, JSON.stringify(threadIds)).map(row => JSON.parse(row.metadata));
+    }
     return this.db.prepare('SELECT metadata FROM created_threads WHERE connectionId=?')
       .all(connectionId).map(row => JSON.parse(row.metadata));
   }
@@ -120,6 +127,23 @@ export class Store {
   rememberCreatedThread(connectionId, thread) {
     this.db.prepare('INSERT OR REPLACE INTO created_threads(connectionId,threadId,metadata) VALUES(?,?,?)')
       .run(connectionId, thread.id, JSON.stringify(thread));
+  }
+
+  explicitDefaultTitleIds(connectionId) {
+    return this.db.prepare('SELECT threadId FROM explicit_default_titles WHERE connectionId=?').all(connectionId).map(row => row.threadId);
+  }
+
+  recordThreadName(connectionId, threadId, title) {
+    this.transaction(() => {
+      this.db.prepare("UPDATE created_threads SET metadata=json_set(metadata,'$.title',?) WHERE connectionId=? AND threadId=?")
+        .run(title, connectionId, threadId);
+      // Codex stores the same native string for our empty-chat placeholder and a user-supplied name.
+      if (title === '新对话') {
+        this.db.prepare('INSERT OR IGNORE INTO explicit_default_titles(connectionId,threadId) VALUES(?,?)').run(connectionId, threadId);
+      } else {
+        this.db.prepare('DELETE FROM explicit_default_titles WHERE connectionId=? AND threadId=?').run(connectionId, threadId);
+      }
+    });
   }
 
   forgetCreatedThread(connectionId, threadId) {

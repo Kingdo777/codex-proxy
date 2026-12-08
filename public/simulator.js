@@ -21,7 +21,7 @@ function renderSimulator() {
       <div class="sim-notice" id="sim-notice" role="status" hidden></div>
       <form class="sim-compose" id="sim-form">
         <div class="sim-shortcuts" role="group" aria-label="快捷输入"><button type="button" data-prompt="0">上一级 · 0</button><button type="button" data-prompt="00">主菜单 · 00</button><button type="button" data-prompt="/help">使用帮助</button></div>
-        <div class="sim-composer-box"><textarea id="sim-input" rows="2" aria-label="消息" placeholder="回复菜单序号，或在交互对话中输入消息…"></textarea>
+        <div class="sim-composer-box"><textarea id="sim-input" rows="2" aria-label="消息" placeholder="输入菜单编号，或在续聊时发送消息…"></textarea>
         <div class="sim-compose-foot"><small>Enter 发送 · Shift + Enter 换行</small><button class="button primary" id="sim-send" type="submit">发送<i data-icon="arrow"></i></button></div></div>
       </form>
     </section>`;
@@ -78,8 +78,8 @@ function renderSimulator() {
   }
   function showEmpty(loaded) {
     log.innerHTML = `<div class="sim-empty"><span class="sim-empty-symbol"><i data-icon="chat"></i></span><h3></h3><p></p></div>`;
-    log.querySelector('h3').textContent = loaded ? '选择聊天模式' : '正在读取会话';
-    log.querySelector('p').textContent = loaded ? '回复 1 查看项目和对话记录，回复 2 创建项目或与 Codex 对话。' : '正在加载此会话的消息记录。';
+    log.querySelector('h3').textContent = loaded ? '从主菜单开始' : '正在读取会话';
+    log.querySelector('p').textContent = loaded ? '发送 1 查看最近对话，2 按项目选择对话，或 3 新建对话。' : '正在加载此会话的消息记录。';
     paintIcons(log);
   }
   function openSession(id) {

@@ -96,7 +96,7 @@ test('HTTP callback accepts durably, posts markdown with original session ID, an
     assert.equal(reply.status, 202);
     assert.deepEqual(await reply.json(), { accepted: true });
   };
-  for (const command of ['2', '1', '1', '1', '继续写代码']) await send(command);
+  for (const command of ['2', '1', '1', '3', '继续写代码']) await send(command);
   await waitFor(() => turnStarted);
   await send('1');
   await waitFor(() => received.some(reply => reply.text.includes('已生成第一段')));
@@ -104,10 +104,10 @@ test('HTTP callback accepts durably, posts markdown with original session ID, an
   await waitFor(() => steers.length === 1);
   assert.deepEqual(steers, [['thread1', '先完成注释']]);
   await send('00');
-  await waitFor(() => received.at(-1)?.text.includes('查看模式') && received.at(-1)?.text.includes('交互模式'));
+  await waitFor(() => received.at(-1)?.text.includes('最近对话') && received.at(-1)?.text.includes('选择对话'));
   finish('**代码已更新**');
   await waitFor(() => received.at(-1)?.text.includes('**代码已更新**'));
-  assert.match(received.at(-1).text.split('\n---\n').at(-1), /查看模式/);
+  assert.match(received.at(-1).text.split('\n---\n').at(-1), /新对话/);
   assert.ok(received.every(r => r.text.includes('\n---\n')));
   assert.ok(received.every(r => r.path === '/robot/v1/messages' && r.method === 'POST' &&
     r.headers['x-app-id'] === 'test-app' && r.headers['x-app-token'] === 'test-secret' &&

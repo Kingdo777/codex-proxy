@@ -143,7 +143,7 @@ function initPaint() {
 }
 
 function renderGuide() {
-  return '<section class="card command-guide"><h2>在办公软件中使用</h2><dl class="command-list"><div><dt>00</dt><dd>主菜单</dd></div><div><dt>1</dt><dd>从主菜单进入查看模式</dd></div><div><dt>2</dt><dd>从主菜单进入交互模式</dd></div><div><dt>0</dt><dd>上一级</dd></div></dl></section>';
+  return '<section class="card command-guide"><h2>办公聊天主菜单</h2><dl class="command-list"><div><dt>1</dt><dd>最近对话</dd></div><div><dt>2</dt><dd>选择对话</dd></div><div><dt>3</dt><dd>新对话</dd></div><div><dt>0</dt><dd>上一级</dd></div><div><dt>00</dt><dd>返回主菜单</dd></div></dl></section>';
 }
 
 function renderSettings() {

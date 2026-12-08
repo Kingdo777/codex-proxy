@@ -70,8 +70,13 @@
       input.value='00';
       input.dispatchEvent(new Event('input',{bubbles:true}));
       click('#sim-send');
-      await wait(()=>[...document.querySelectorAll('.sim-message:not(.mine) .sim-bubble')]
-        .some(el=>el.querySelector('hr') && el.textContent.includes('查看模式') && el.textContent.includes('交互模式')));
+      await wait(()=>[...document.querySelectorAll('.sim-message:not(.mine) .sim-bubble')].some(bubble=>{
+        const divider=bubble.querySelector('hr:last-of-type');
+        if (!divider?.nextElementSibling?.textContent.startsWith('可输入')) return false;
+        const items=[...bubble.querySelectorAll('hr:last-of-type ~ p code')];
+        const labels=['最近对话','选择对话','新对话'];
+        return labels.every((label,i)=>items[i]?.textContent===String(i+1) && items[i].parentElement.textContent.includes(label));
+      }));
       setPhase('idle'); report('chat-menu');
     }
   } catch { report('failed-'+phase); }

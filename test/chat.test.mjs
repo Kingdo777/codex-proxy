@@ -14,12 +14,23 @@ function host(name) {
     { id: 'latest', status: 'interrupted', userText: '第二问', progress: '运行验证' },
   ];
   const writes = [];
+  const histories = new Map();
   const api = {
     listProjects: async () => projects,
-    listThreads: async () => threads,
-    getThread: async (id, { limit = 10 } = {}) => ({
-      ...threads.find(t => t.id === id), turns: turns.slice(-limit), hasMoreTurns: turns.length > limit,
-    }),
+    listThreads: async ({includedThreadIds} = {}) => includedThreadIds ? threads.filter(t => includedThreadIds.includes(t.id)) : threads,
+    async listRecentThreads({limit, cursor}) {
+      const rows = threads.filter(t => !histories.has(t.id) || histories.get(t.id).length)
+        .sort((a,b) => (b.recencyAt ?? b.updatedAt ?? 0) - (a.recencyAt ?? a.updatedAt ?? 0));
+      const start = Number(cursor || 0);
+      return {threads:rows.slice(start,start+limit),nextCursor:start+limit<rows.length ? String(start+limit) : null};
+    },
+    isVisibleThread: async id => threads.some(t => t.id === id),
+    async getThread(id, { limit = 10 } = {}) {
+      const thread = threads.find(t => t.id === id);
+      if (!thread) throw new Error('对话已移除');
+      const history = histories.get(id) || turns;
+      return { ...thread, turns: history.slice(-limit), hasMoreTurns: history.length > limit };
+    },
     listModels: async () => [{ id: 'alpha', name: 'Alpha', isDefault: true }],
     async createProject(input) {
       writes.push({ create: input });
@@ -31,14 +42,23 @@ function host(name) {
       writes.push({ thread: input });
       const thread = { id: 'new-' + threads.length, title: '新对话', status: 'idle', ...input };
       threads.push(thread);
+      histories.set(thread.id, []);
       return thread;
     },
     async sendTurn(id, text, { model }) {
       writes.push({ id, text, model });
+      histories.get(id)?.push({id:'first',status:'completed',userText:text,assistantText:'已经完成。'});
       return '已经完成。';
     },
     async steerTurn(id, text, expected) {
       writes.push({ steer: id, text, expected });
+    },
+    async renameThread(id, title) {
+      const thread = threads.find(t => t.id === id);
+      if (!thread) throw new Error('对话已移除');
+      writes.push({rename:id,title});
+      thread.title = title;
+      return {id,title};
     },
   };
   return { api, projects, threads, turns, writes };
@@ -83,10 +103,9 @@ test('read-only numeric navigation, history, precise external status, back, and 
   const f = fixture();
   f.sessions.set('test', { threadId: 't', models: { t: 'previous' } });
   const main = await f.send('旧会话继续修改');
-  assert.match(main, /`1` 查看/);
-  assert.match(main, /`2` 交互/);
+  assert.match(main, /`1` 最近对话[\s\S]*`2` 选择对话[\s\S]*`3` 新对话/);
   assert.equal(menu(await f.send('003')), menu(main));
-  const projects = await f.send('1');
+  const projects = await f.send('2');
   assert.match(projects, /本地项目 · 2 条对话/);
   const chats = await f.send('1');
   assert.match(chats, /`1` 本地任务/);
@@ -97,7 +116,7 @@ test('read-only numeric navigation, history, precise external status, back, and 
   const detail = await f.send('1');
   assert.match(detail, /^\*\*本地任务\*\*\n\n---\n\n对话状态：/);
   assert.match(detail, /记录未确认结束/);
-  assert.match(detail, /只读对话/);
+  assert.match(menu(detail), /`3` 继续对话[\s\S]*`4` 重命名对话/);
   assert.equal(await f.send('修改源代码'), detail);
   assert.equal(menu(await f.send('/model 1')), menu(detail));
   const latest = await f.send('2');
@@ -156,7 +175,7 @@ test('an office project fetches last turns for unread entries on the selected pa
     queries.push(threads.map(t=>t.id));
     return threads.map(t=>({...t,lastTurnStatus:'completed'}));
   };
-  const first = await f.sequence(['1','1']);
+  const first = await f.sequence(['2','1']);
   assert.match(first,/本地任务 · 最近一轮已完成/);
   assert.equal(queries[0].length,7);
   const second = await f.send('9');
@@ -167,20 +186,22 @@ test('an office project fetches last turns for unread entries on the selected pa
 
 test('interact resumes a selected conversation, scopes the model and prompt to its host, and never routes from read shortcuts', async () => {
   const f = fixture();
-  await f.sequence(['2', '1', '1', '1', '3', '1']);
+  await f.sequence(['2', '1', '1', '3', '3', '1']);
   assert.match(await f.send('继续执行'), /已经完成/);
   assert.deepEqual(f.local.writes, [{ id: 't', text: '继续执行', model: 'alpha' }]);
   assert.match(f.notices[0].text, /已开始处理[\s\S]*\n\n---\n\n/);
   assert.equal(isChatPrompt('继续', f.sessions.get('test')), true);
   assert.equal(isChatPrompt('1', f.sessions.get('test')), false);
   assert.equal(isProgressQuery('1', f.sessions.get('test')), true);
-  await f.sequence(['00', '2', '3', '1', '1', '1', '1', '//format']);
+  await f.sequence(['00', '2', '2', '1', '1', '1', '3', '//format']);
   assert.deepEqual(f.remote.writes, [{ id: 't', text: '/format', model: undefined }]);
+  assert.match(menu(await f.send('0')), /`3` 继续对话/);
+  assert.equal(isChatPrompt('普通文字', f.sessions.get('test')), false);
   await f.sequence(['/projects', '选择项目 1', '选择对话 1', '普通文字']);
   assert.equal(isChatPrompt('继续', f.sessions.get('test')), false);
   assert.equal(f.remote.writes.length, 1);
   assert.match(await f.send('/status'), /远程任务/);
-  await f.sequence(['00', '1', '2', '1', '1', '1']);
+  await f.sequence(['00', '2', '2', '1', '1', '1']);
   assert.match(await f.send('/status'), /远程任务/);
   assert.match(await f.send('继续', 'second-office-session'), /Codex 主菜单/);
 });
@@ -188,12 +209,12 @@ test('interact resumes a selected conversation, scopes the model and prompt to i
 test('remote menus discover new hosts and never send old selections or prompts to a replacement host', async () => {
   const f = fixture();
   const remote = f.connections.pop();
-  assert.match(await f.sequence(['2', '3']), /尚未发现远程连接/);
+  assert.match(await f.sequence(['2', '2']), /尚未发现远程连接/);
   f.connections.push(remote);
   const changed = await f.send('1');
   assert.match(changed, /远程连接列表已更新/);
   assert.match(menu(changed), /`1` 开发机/);
-  await f.sequence(['1', '1', '1', '1']);
+  await f.sequence(['1', '1', '1', '3']);
   f.connections.splice(1, 1, { id:'other', name:'另一台主机' });
   const removed = await f.send('继续修改');
   assert.match(removed, /原连接已不在 Codex/);
@@ -203,29 +224,126 @@ test('remote menus discover new hosts and never send old selections or prompts t
   assert.deepEqual(f.remote.writes, []);
 });
 
+test('recent selections, native renames, and explicit continuation stay bound to the same host across back navigation', async () => {
+  const f = fixture();
+  f.remote.threads[0].updatedAt=24;
+  f.local.api.listProjects = f.remote.api.listProjects = async () => { throw new Error('最近对话不应读取项目'); };
+  const list = await f.send('1');
+  assert.match(menu(list), /`1` 远程任务 · 开发机[\s\S]*`2` 本地任务 · 本机/);
+  const detail = await f.send('1');
+  assert.match(detail, /远程任务/);
+  assert.match(menu(detail), /`1` 查看进展[\s\S]*`2` 阅读对话记录[\s\S]*`3` 继续对话[\s\S]*`4` 重命名对话/);
+  assert.equal(await f.send('不应发送给 Codex'),detail);
+  assert.match(await f.send('4'),/输入新的对话名称/);
+  const rename = await f.send('远程周报');
+  assert.match(rename,/远程周报/);
+  assert.equal(f.remote.threads[0].title,'远程周报');
+  assert.equal(f.local.threads[0].title,'本地任务');
+  const back = await f.send('0');
+  assert.match(menu(back), /`1` 远程周报 · 开发机[\s\S]*`2` 本地任务 · 本机/);
+  assert.doesNotMatch(menu(back),/远程任务/);
+  const talk = await f.sequence(['1','3']);
+  assert.match(menu(talk), /`3` 选择模型[\s\S]*`4` 重命名对话[\s\S]*直接发文字/);
+  await f.sequence(['4','最终周报']);
+  assert.equal(isChatPrompt('写周报',f.sessions.get('test')),true);
+  assert.match(await f.send('写周报'), /开发机 \/ 最终周报/);
+  assert.match(menu(await f.send('0')), /`3` 继续对话/);
+  assert.match(menu(await f.send('0')), /`1` 最终周报 · 开发机/);
+  assert.deepEqual(f.remote.writes,[{rename:'t',title:'远程周报'},{rename:'t',title:'最终周报'},{id:'t',text:'写周报',model:undefined}]);
+  assert.deepEqual(f.local.writes,[]);
+});
+
+test('archiving a recent chat invalidates its displayed number, pending rename and open prompt without affecting another host', async () => {
+  const f = fixture();
+  const list = await f.send('1');
+  assert.match(menu(list), /`1` 本地任务/);
+  const recent = structuredClone(f.sessions.get('test'));
+  await f.sequence(['1','4']);
+  const rename = structuredClone(f.sessions.get('test'));
+  await f.sequence(['0','3']);
+  const talk = structuredClone(f.sessions.get('test'));
+  f.local.threads.shift();
+  for (const [snapshot, text] of [[recent,'1'],[rename,'过期的改名'],[talk,'过期的续聊']]) {
+    f.sessions.set('test', snapshot);
+    const updated = await f.send(text);
+    assert.match(updated,/已不在可见列表/);
+    assert.match(menu(updated), /远程任务 · 开发机/);
+    assert.doesNotMatch(menu(updated), /本地任务 · 本机|直接发文字/);
+  }
+  assert.deepEqual(f.remote.writes,[]);
+  assert.deepEqual(f.local.writes,[]);
+});
+
+test('renaming a chat from its project supports numeric titles and updates the row only after Codex accepts the name', async () => {
+  const f = fixture();
+  await f.sequence(['2','1','1','4']);
+  const rename = f.local.api.renameThread;
+  f.local.api.renameThread = async () => { throw new Error('主机暂时不能改名'); };
+  assert.match(await f.send('第一次改名'),/主机暂时不能改名/);
+  assert.equal(f.local.threads[0].title,'本地任务');
+  assert.equal(f.sessions.get('test').stack.at(-1).screen,'rename');
+  f.local.api.renameThread = rename;
+  const confirmed = await f.send('123');
+  assert.match(confirmed,/\*\*123\*\*/);
+  const list = await f.send('0');
+  assert.match(menu(list),/`1` 123 ·/);
+  assert.doesNotMatch(menu(list),/本地任务 ·/);
+  assert.match(await f.send('1'),/\*\*123\*\*/);
+  assert.deepEqual(f.local.writes,[{rename:'t',title:'123'}]);
+});
+
 test('a new chat requires a project, and project creation validates the directory on the selected host', async () => {
   const f = fixture();
-  const target = await f.send('2');
+  const target = await f.send('3');
   assert.doesNotMatch(target, /直接与 Codex 对话/);
-  assert.match(target, /`2` 创建项目/);
+  assert.match(target, /`1` 本地项目[\s\S]*`2` 创建项目[\s\S]*`3` 选择远程项目/);
   const enterPath = await f.sequence(['3', '1', '2']);
   assert.equal(menu(await f.send('relative/project')), menu(enterPath));
   assert.equal(f.remote.writes.length, 0);
   assert.match(await f.send('/srv/dev/reports'), /使用目录名「reports」创建/);
-  assert.match(await f.send('1'), /项目已创建/);
-  await f.send('1');
+  const created = await f.send('1');
+  assert.match(created, /项目已创建/);
+  assert.match(created, /直接发文字继续对话/);
   await f.send('开始项目任务');
   assert.deepEqual(f.remote.writes, [
     { create: { name: 'reports', path: '/srv/dev/reports' } },
     { thread: { projectId: 'p1', cwd: '/srv/dev/reports' } },
     { id: 'new-2', text: '开始项目任务', model: undefined },
   ]);
-  await f.sequence(['00', '2', '2', '无项目消息']);
+  await f.sequence(['00', '3', '无项目消息']);
   assert.deepEqual(f.local.writes, []);
-  await f.sequence(['00', '2', '2', '1', 'C:\\work\\demo', '自选名称']);
-  assert.deepEqual(f.local.writes.at(-1), { create: { name: '自选名称', path: 'C:\\work\\demo' } });
-  await f.sequence(['00', '2', '2', '2', '1', '/srv/remotenew', '1']);
-  assert.deepEqual(f.remote.writes.at(-1), { create: { name: 'remotenew', path: '/srv/remotenew' } });
+  await f.sequence(['00', '3', '2', 'C:\\work\\demo', '自选名称']);
+  assert.deepEqual(f.local.writes, [
+    {create:{name:'自选名称',path:'C:\\work\\demo'}}, {thread:{projectId:'p1',cwd:'C:\\work\\demo'}},
+  ]);
+  await f.sequence(['00', '3', '1', '已有项目的任务']);
+  assert.deepEqual(f.local.writes.slice(-2), [
+    {thread:{projectId:'p',cwd:'/projects/sample'}}, {id:'new-3',text:'已有项目的任务',model:undefined},
+  ]);
+});
+
+test('retrying chat creation after the project was created writes only the missing chat', async () => {
+  const f = fixture();
+  const attempts=[];
+  const create = f.local.api.createThread;
+  f.local.api.createThread = async input => {
+    attempts.push(input);
+    if (attempts.length === 1) throw new Error('创建对话暂时失败');
+    return create(input);
+  };
+  const failed = await f.sequence(['3','2','/work/retry','1']);
+  assert.match(failed,/创建对话暂时失败/);
+  assert.match(menu(failed),/`1` 在此项目中新建对话/);
+  assert.equal(f.local.projects.length,2);
+  assert.deepEqual(f.local.writes,[{create:{name:'retry',path:'/work/retry'}}]);
+  await f.send('无效的重试方式');
+  assert.equal(attempts.length,1);
+  const opened = await f.send('1');
+  assert.match(opened,/发送第一条消息开始对话/);
+  assert.deepEqual(attempts,[{projectId:'p1',cwd:'/work/retry'},{projectId:'p1',cwd:'/work/retry'}]);
+  assert.deepEqual(f.local.writes,[{create:{name:'retry',path:'/work/retry'}},{thread:{projectId:'p1',cwd:'/work/retry'}}]);
+  assert.equal(f.local.projects.length,2);
+  assert.equal(f.local.threads.filter(t=>t.projectId==='p1').length,1);
 });
 
 test('live reads preserve text and markdown, steering targets the active turn, and the finished reply uses the latest menu', async () => {
@@ -239,7 +357,7 @@ test('live reads preserve text and markdown, steering targets the active turn, a
     await gate.promise;
     return '最终答复';
   };
-  await f.sequence(['2', '1', '1', '1']);
+  await f.sequence(['2', '1', '1', '3']);
   const pending = f.send('开始处理');
   await started.promise;
   const partial = await f.send('1');
@@ -258,35 +376,36 @@ test('live reads preserve text and markdown, steering targets the active turn, a
 test('registering an existing directory shows its threads and backing out of a new empty thread preserves it', async () => {
   const f = fixture();
   f.local.threads.push({ id: 'existing', title: '旧目录中的对话', cwd: '/work/new', updatedAt: 2, status: 'idle' });
-  const registered = await f.sequence(['2', '2', '1', '/work/new', '1']);
-  assert.match(registered, /旧目录中的对话/);
-  await f.send('2');
+  const registered = await f.sequence(['3', '2', '/work/new', '1']);
+  assert.match(registered, /项目已创建[\s\S]*发送第一条/);
   const previous = await f.send('0');
   assert.match(previous, /新对话/);
   assert.match(previous, /旧目录中的对话/);
   assert.equal(f.local.writes.filter(w => w.thread).length, 1);
   // A temporary read failure after a successful creation still leaves an actionable menu.
-  await f.sequence(['00', '2', '2', '1', '/work/another']);
+  await f.sequence(['00', '3', '3', '/work/another']);
   const list = f.local.api.listProjects;
   f.local.api.listProjects = async () => { throw new Error('网络故障'); };
   const fallback = await f.send('1');
   assert.match(fallback, /项目已创建/);
-  assert.match(fallback, /刷新对话列表/);
+  assert.match(fallback, /发送第一条/);
   f.local.api.listProjects = list;
-  await f.send('1');
+  assert.match(menu(await f.send('0')), /`2` 刷新对话列表/);
+  await f.send('2');
   assert.equal(f.local.writes.filter(w => w.create).length, 2);
+  assert.equal(f.local.writes.filter(w => w.thread).length, 2);
 });
 
 test('pagination is navigable with numbers alone and errors preserve the displayed choices', async () => {
   const f = fixture();
   for (let i = 0; i < 10; i++) f.local.projects.push({ id: 'p' + i, name: '分类' + i, roots: ['/other/' + i] });
-  const first = await f.send('1');
+  const first = await f.send('2');
   assert.match(first, /`9` 下一页/);
   const second = await f.send('9');
   assert.match(second, /第 2\/2 页/);
   assert.equal(menu(await f.send('100')), menu(second));
   await f.send('0');
-  await f.sequence(['2', '1', '1', '1']);
+  await f.sequence(['2', '1', '1', '3']);
   const before = await f.send('/status');
   f.local.api.sendTurn = async () => { throw new Error('无法连接运行实例'); };
   const failed = await f.send('请继续');
@@ -310,30 +429,47 @@ test('menus saved before the direct-chat removal never reinterpret old numbers; 
   f.sessions.set('test', { ...old, stack: [oldTarget, task] });
   await f.send('继续我的项目任务');
   assert.deepEqual(f.local.writes.at(-1), { id: 't', text: '继续我的项目任务', model: 'selected-model' });
-  assert.match(await f.send('0'), /项目对话/);
+  assert.match(menu(await f.send('0')), /`3` 继续对话/);
+  assert.match(menu(await f.send('0')), /项目对话/);
+
+  f.sessions.set('test', {...old,menuVersion:3,stack:[oldTarget]});
+  const oldNumber = await f.send('3');
+  assert.match(oldNumber,/菜单已更新[\s\S]*最近对话/);
+  assert.deepEqual(f.sessions.get('test').models,old.models);
+  assert.equal(f.local.writes.length,1);
+
+  // The old fourth option is never replayed as the new rename action.
+  f.sessions.set('test',{...old,menuVersion:3,stack:[oldTarget,task]});
+  assert.match(await f.send('4'),/菜单已更新/);
+  assert.equal(f.sessions.get('test').stack.at(-1).screen,'talk');
+  await f.send('恢复旧模型');
+  assert.deepEqual(f.local.writes.at(-1),{id:'t',text:'恢复旧模型',model:'selected-model'});
+  assert.match(menu(await f.send('0')), /`3` 继续对话/);
 
   f.local.projects.length = 0;
   f.sessions.set('test', { ...old, stack: [oldTarget, task] });
   assert.match(await f.send('这条不能发给归档项目'), /请重新选择项目和对话/);
-  assert.equal(f.local.writes.length, 1);
+  assert.equal(f.local.writes.length, 2);
 });
 
 test('archiving a project invalidates its displayed numbers, its open thread menu and a selected chat', async () => {
   const f = fixture();
   f.local.projects.push({ id: 'other', name: '保留的项目', roots: ['/other'] });
-  await f.sequence(['2', '1']);
+  await f.send('2');
   const listState = structuredClone(f.sessions.get('test'));
   const threadMenu = await f.send('1');
-  assert.match(threadMenu, /`3` 新建对话/);
+  assert.match(threadMenu, /`3` 查看项目进展/);
   const threadsState = structuredClone(f.sessions.get('test'));
-  await f.send('1');
+  await f.sequence(['1','3']);
   const talkState = structuredClone(f.sessions.get('test'));
+  await f.sequence(['00','3']);
+  const createState = structuredClone(f.sessions.get('test'));
   f.local.projects.shift();
-  for (const [snapshot, text] of [[listState, '1'], [listState, '/home extra'], [threadsState, '3'], [talkState, '尝试继续'], [talkState, '0']]) {
+  for (const [snapshot, text] of [[listState, '1'], [listState, '/home extra'], [threadsState, '3'], [talkState, '尝试继续'], [talkState, '0'], [createState,'1']]) {
     f.sessions.set('test', snapshot);
     const page = await f.send(text);
     assert.match(page, /保留的项目/);
-    assert.doesNotMatch(page, /本地项目|本地任务|新建对话/);
+    assert.doesNotMatch(page, /本地项目|本地任务/);
     assert.equal(f.sessions.get('test').stack.at(-1).screen, 'projects');
     assert.deepEqual(f.local.writes, []);
   }
@@ -343,10 +479,10 @@ test('archived chats leave both the selectable menu and a saved project count wi
   const f = fixture();
   f.local.threads.push({id:'extra',title:'待归档',cwd:'/projects/sample',updatedAt:10});
   f.local.projects.push({id:'other',name:'另一个项目',roots:['/other']});
-  const before = await f.sequence(['2','1']);
+  const before = await f.send('2');
   assert.match(before, /`1` 本地项目 · 3 条对话/);
   const stored = structuredClone(f.sessions.get('test'));
-  await f.sequence(['1','1']);
+  await f.sequence(['1','1','3']);
   f.local.threads.splice(0,1);
   f.local.threads.pop();
   // A second project's newer chat changes the catalogue sort order.
@@ -369,21 +505,24 @@ test('standalone chats and the combined legacy history allow continuation and ne
   f.local.threads.splice(0, 2,
     { id: 's', title: '独立旧对话', standalone: true, cwd: '/legacy', updatedAt: 2, status: 'idle' },
     { id: 'l', title: '目录旧对话', cwd: '/anonymous', updatedAt: 1, status: 'idle' });
-  const groups = await f.sequence(['2', '1']);
+  const groups = await f.send('2');
   assert.match(groups, /无项目对话/);
   assert.match(groups, /历史对话/);
   assert.doesNotMatch(groups, /anonymous/);
   for (const [number, id] of [['1', 's'], ['2', 'l']]) {
-    const page = await f.sequence(['00', '2', '1', number]);
+    const page = await f.sequence(['00', '2', number]);
     assert.doesNotMatch(menu(page), /新建对话/);
     const frame = f.sessions.get('test').stack.at(-1);
     frame.options.push({ action: 'newThread', label: '旧菜单的创建操作' });
     const stale = await f.send(String(frame.options.length));
     assert.doesNotMatch(stale, /旧菜单的创建操作|新建对话/);
-    await f.sequence(['1', '接着聊']);
+    await f.sequence(['1', '3', '接着聊']);
     assert.deepEqual(f.local.writes.at(-1), { id, text: '接着聊', model: undefined });
   }
   assert.equal(f.local.writes.some(op => op.thread), false);
+  const available = await f.sequence(['00','3']);
+  assert.doesNotMatch(menu(available), /历史对话|无项目对话/);
+  assert.match(menu(available), /`1` 创建项目/);
 
   const migrated = { screen: 'detail', mode: 'view', connectionId: 'local', host: '本机',
     project: { key: 'cwd:/anonymous', name: 'anonymous' }, thread: { id: 'l' } };
