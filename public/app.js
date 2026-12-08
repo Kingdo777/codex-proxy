@@ -2,9 +2,8 @@
 
 const main = document.getElementById('main');
 const byId = id => document.getElementById(id);
-const settingsPage = /^\/settings(?:\/|$)/.test(location.pathname);
+const settingsPage = /^\/settings\/(?:robot|updates)\/?$/.test(location.pathname);
 const updatesPage = /^\/settings\/updates\/?$/.test(location.pathname);
-const connectionsPage = /^\/settings\/connections\/?$/.test(location.pathname);
 const chatPage = /^\/chat\/?$/.test(location.pathname);
 const iconPaths = {
   overview: 'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z',
@@ -397,46 +396,59 @@ function renderOverview() {
     const box=make('div','empty'), symbol=make('i');
     symbol.dataset.icon=icon;
     box.append(symbol,make('strong','',heading),make('small','',subtitle));
-    projectsBox.append(box);
+    return box;
   }
   function renderProjects() {
     const q = filter.value.trim().toLocaleLowerCase();
-    pageObserver.disconnect();
-    projectsBox.replaceChildren();
-    if (problem) {
-      empty('无法读取 Codex 对话',problem,'monitor');
-    } else if (!hosts.length) {
-      empty('正在读取主机列表…','','folder');
-    } else {
-      const results = document.createDocumentFragment();
-      let count = 0;
-      for (const host of hosts) {
+    const sections = [], fresh = [];
+    let count = 0;
+    for (const host of hosts) {
+      const data = host.result;
+      if (!host.view || host.view.query !== q || host.view.data !== data) {
         const section = make('section','overview-host');
         section.append(make('h3','host-heading',host.name));
-        const data = host.result;
         const hostMatches = host.name.toLocaleLowerCase().includes(q);
         if (!data || data.error || !data.projects.length) {
           const note = !data ? '正在连接…' : data.error || '此主机暂无项目。';
           section.append(make('p','host-note',note));
         }
-        let visible = 0;
+        let shown = 0;
         for (const project of data?.projects || []) {
           const projectMatches = hostMatches || [project.name,project.path].some(s => s && s.toLocaleLowerCase().includes(q));
           const matches = projectMatches ? project.threads : project.threads.filter(t => t.title?.toLocaleLowerCase().includes(q));
           if (!projectMatches && !matches.length) continue;
           const key = JSON.stringify([host.id,project.id]);
-          const block = projectBlock(host,project,matches,Boolean(q) || (expanded.get(key) ?? count === 0),watchRows);
+          const block = projectBlock(host,project,matches,Boolean(q) || (expanded.get(key) ?? count + shown === 0),watchRows);
           block.ontoggle = () => { if (!q && block.isConnected) expanded.set(key,block.open); };
           section.append(block);
-          visible++; count++;
+          shown++;
         }
-        if (visible || !q || hostMatches) results.append(section);
+        host.view = {query:q,data,shown,section:shown || !q || hostMatches ? section : null};
+        if (host.view.section) fresh.push(section);
       }
-      if (results.childElementCount) projectsBox.append(results);
-      else if (q) empty('没有匹配的项目或对话','尝试其他项目名称、路径或对话标题。','search');
-      else empty('还没有项目对话','在本地 Codex 中开始对话后，刷新即可在这里查看。','folder');
+      if (host.view.section) sections.push(host.view.section);
+      count += host.view.shown;
     }
-    paintIcons(projectsBox);
+    if (!sections.length) {
+      const placeholder = problem && !hosts.length ? empty('无法读取 Codex 对话',problem,'monitor')
+        : !hosts.length ? empty('正在读取主机列表…','','folder')
+        : empty('没有匹配的项目或对话','尝试其他项目名称、路径或对话标题。','search');
+      sections.push(placeholder);
+      fresh.push(placeholder);
+    }
+    // Keep unchanged sections mounted, including their pagination, focus and open projects.
+    const retained = new Set(sections);
+    for (const old of [...projectsBox.children]) {
+      if (retained.has(old)) continue;
+      for (const row of old.querySelectorAll('.thread-list li')) pageObserver.unobserve(row);
+      old.remove();
+    }
+    let next = projectsBox.firstElementChild;
+    for (const section of sections) {
+      if (section !== next) projectsBox.insertBefore(section,next);
+      next = section.nextElementSibling;
+    }
+    fresh.forEach(section => paintIcons(section));
   }
   function updateCounts() {
     const known = hosts.flatMap(h=>h.result ? [h.result] : []);
@@ -446,7 +458,9 @@ function renderOverview() {
     byId('projects-count').textContent=total || hasLive ? String(total) : '—';
     byId('chats-count').textContent=hasLive ? String(threads.length) : '—';
     byId('active-count').textContent=hasLive ? String(threads.filter(t=>threadState(t)==='active').length) : '—';
-    byId('overview-status').textContent='已连接 '+known.filter(h=>h.connected).length+' / '+hosts.length+' 台主机，已读取 '+threads.length+' 个未归档对话。';
+    const status = byId('overview-status');
+    status.className = problem && hosts.length ? 'host-note' : 'sr-only';
+    status.textContent = problem ? '主机列表刷新失败：'+problem : '已连接 '+known.filter(h=>h.connected).length+' / '+hosts.length+' 台主机，已读取 '+threads.length+' 个未归档对话。';
   }
   async function loadRobotStatus() {
     const badge=byId('robot-status');
@@ -460,110 +474,108 @@ function renderOverview() {
       badge.lastElementChild.textContent='配置状态未知';
     }
   }
-  async function reload() {
-    refresh.disabled=true;
-    byId('overview-status').textContent='正在刷新工作台';
-    const robot = loadRobotStatus();
+  const legacyHost = {id:'local', name:'本机 Codex（旧版服务）', legacy:true};
+  let legacy = false, discovery, timer;
+
+  async function loadHost(host) {
+    host.controller?.abort();
+    const controller = new AbortController();
+    host.controller = controller;
+    let result;
     try {
-      try {
-        hosts = (await api('/api/connections')).connections;
-      } catch (error) {
-        if (error.status !== 404) throw error;
-        hosts = [{ id:'local', name:'本机 Codex（旧版服务）', legacy:true, result:await api('/api/overview') }];
-      }
-      problem='';
-      updateCounts();
-      renderProjects();
-      await Promise.all(hosts.filter(host => !host.result).map(async host => {
-        try { host.result = await api('/api/overview?connection='+encodeURIComponent(host.id)); }
-        catch (e) { host.result={connected:false,projectCount:0,projects:[],error:e.message}; }
-        updateCounts();
-        renderProjects();
-      }));
-    } catch (e) {
-      problem=e.message;
-      for (const id of ['projects-count','chats-count','active-count']) byId(id).textContent='—';
-      byId('overview-status').textContent='无法读取对话：'+problem;
+      const url = host.legacy ? '/api/overview' : '/api/overview?connection='+encodeURIComponent(host.id);
+      result = await api(url,{signal:controller.signal});
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      result = {connected:false,projectCount:0,projects:[],error:error.message};
     }
+    if (controller.signal.aborted || !hosts.includes(host)) return;
+    host.result = result;
+    updateCounts();
     renderProjects();
-    await robot;
-    refresh.disabled=false;
   }
+
+  function discover(force = false) {
+    // A manual refresh can reuse an in-flight list check and request all host overviews.
+    if (discovery) {
+      if (force) discovery.force = true;
+      return discovery.promise;
+    }
+    const request = {force};
+    discovery = request;
+    request.promise = (async () => {
+      try {
+        let records = [legacyHost];
+        if (!legacy) {
+          try { records = (await api('/api/connections')).connections; }
+          catch (error) {
+            if (error.status !== 404) throw error;
+            legacy = true;
+            clearTimeout(timer);
+          }
+        }
+        const previous = new Map(hosts.map(h=>[h.id,h]));
+        const toRead = [];
+        const next = records.map(record => {
+          const old = previous.get(record.id);
+          if (old && old.name === record.name && old.revision === record.revision &&
+              old.unavailableReason === record.unavailableReason && old.legacy === record.legacy) {
+            if (request.force) toRead.push(old);
+            return old;
+          }
+          const host = {...record};
+          toRead.push(host);
+          return host;
+        });
+        const changed = next.length !== hosts.length || next.some((h,i)=>h !== hosts[i]);
+        const recovered = Boolean(problem);
+        problem = '';
+        if (changed) {
+          const retained = new Set(next);
+          for (const old of hosts) if (!retained.has(old)) old.controller?.abort();
+          hosts = next;
+        }
+        if (changed || recovered) {
+          updateCounts();
+          renderProjects();
+        }
+        return toRead.map(loadHost);
+      } catch (error) {
+        if (problem !== error.message) {
+          problem = error.message;
+          updateCounts();
+          if (!hosts.length) renderProjects();
+        }
+        return [];
+      } finally {
+        discovery = null;
+      }
+    })();
+    return request.promise;
+  }
+
+  async function reload() {
+    refresh.disabled = true;
+    try { await Promise.all([loadRobotStatus(),discover(true).then(reads=>Promise.all(reads))]); }
+    finally { refresh.disabled = false; }
+  }
+  function scheduleDiscovery() {
+    clearTimeout(timer);
+    if (!document.hidden && !legacy) timer = setTimeout(checkConnections,12_000);
+  }
+  async function checkConnections() {
+    if (!document.hidden && !legacy) await discover();
+    scheduleDiscovery();
+  }
+  document.addEventListener('visibilitychange',() => {
+    clearTimeout(timer);
+    if (!document.hidden) checkConnections();
+  });
   filter.addEventListener('input',renderProjects);
   refresh.addEventListener('click',reload);
   renderProjects();
   reload();
-}
-
-function renderConnections() {
-  main.innerHTML = `<div class="page-head"><div><h1>远程连接</h1><p>从这台电脑通过 SSH 访问 Linux 服务器上的 Codex 项目和对话。</p></div></div>
-    <div class="settings-grid"><form id="ssh-form" class="card card-pad">
-      <div class="card-heading"><span class="card-icon"><i data-icon="link"></i></span><h2>连接 Linux 主机</h2></div>
-      <div class="form-fields">
-        <div class="field"><label for="ssh-target">SSH 目标</label><input id="ssh-target" required placeholder="devbox 或 user@server" spellcheck="false" autocapitalize="off">
-          <small>使用另一台电脑连接服务器时的 Linux 用户。请先在这台电脑的终端确认 SSH 可以免交互登录，远端已安装 Codex。</small></div>
-        <div class="field"><label for="ssh-port">SSH 端口（可选）</label><input id="ssh-port" type="number" min="1" max="65535" placeholder="使用 OpenSSH 配置，通常为 22"></div>
-        <div class="field"><label for="ssh-name">连接名称（可选）</label><input id="ssh-name" maxlength="120" placeholder="例如：开发服务器"></div>
-        <div class="field"><label for="ssh-path">已有项目目录（可选）</label><input id="ssh-path" placeholder="/home/user/project" spellcheck="false" autocapitalize="off">
-          <small>如果项目目录只登记在另一台电脑的 Codex 里，填写它在 Linux 上的绝对路径。留空会读取服务器已登记的项目。</small></div>
-      </div><div class="card-footer"><span id="ssh-status" role="status" class="form-feedback"></span><button type="submit" class="button primary">保存并连接</button></div></form>
-      <section class="card card-pad"><div class="card-heading"><h2>已登记的主机</h2></div><div id="ssh-hosts"></div></section></div>`;
-  initPaint();
-  const form = byId('ssh-form'), list = byId('ssh-hosts'), status = byId('ssh-status');
-  const target = byId('ssh-target'), port = byId('ssh-port'), name = byId('ssh-name'), path = byId('ssh-path');
-  const send = (url, method, body) => api(url, {method, headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
-  function feedback(message, error = false) {
-    status.textContent = message;
-    status.classList.toggle('error', error);
-  }
-  async function refresh() {
-    const data = await api('/api/connections');
-    list.replaceChildren();
-    for (const host of data.connections) {
-      const row = make('div','host-row'), info = make('div','host-info');
-      info.append(make('strong','',host.name));
-      if (host.target) info.append(make('small','hint',host.target+(host.port?' · 端口 '+host.port:'')));
-      row.append(info);
-      if (host.target) {
-        const edit = make('button','text-button','选用'), remove = make('button','text-button','移除');
-        edit.type = remove.type = 'button';
-        edit.onclick = () => { target.value=host.target; port.value=host.port ?? ''; name.value=host.name; path.value=''; path.focus(); };
-        remove.onclick = async () => {
-          remove.disabled=true;
-          try {
-            await send('/api/connections','DELETE',{id:host.id});
-            await refresh(); feedback('已移除此 SSH 连接。');
-          } catch (error) { remove.disabled=false; feedback(error.message,true); }
-        };
-        row.append(edit,remove);
-      }
-      list.append(row);
-    }
-  }
-  form.onsubmit = async event => {
-    event.preventDefault();
-    const submit = form.querySelector('[type="submit"]');
-    const root = path.value.trim();
-    if (root && !root.startsWith('/')) { feedback('请输入以 / 开头的 Linux 绝对路径。',true); path.focus(); return; }
-    submit.disabled=true;
-    let saved=false;
-    feedback('正在保存 SSH 连接…');
-    try {
-      const host = await send('/api/connections','POST',{target:target.value.trim(),name:name.value.trim(),port:port.value ? port.valueAsNumber : null});
-      saved=true; await refresh();
-      feedback('已保存，正在读取远程主机…');
-      if (root) {
-        const project = await send('/api/connections/project','POST',{id:host.id,path:root});
-        feedback('已连接并登记项目「'+project.name+'」。可在工作台或聊天菜单查看。');
-      } else {
-        const result = await api('/api/overview?connection='+encodeURIComponent(host.id));
-        if (!result.connected) throw new Error(result.error);
-        feedback('已连接，读到 '+result.projectCount+' 个项目。'+(result.projectCount?'':'可填写已有项目目录后再次保存。'));
-      }
-    } catch (error) { feedback((saved?'连接设置已保存。':'')+error.message,true); }
-    finally { submit.disabled=false; }
-  };
-  refresh().catch(error=>feedback(error.message,true));
+  scheduleDiscovery();
 }
 
 function renderUpdates() {
@@ -616,9 +628,9 @@ function renderUpdates() {
   refresh();
 }
 
-const pageName = updatesPage ? '应用更新' : connectionsPage ? '远程连接' : settingsPage ? '机器人接入' : chatPage ? '聊天模拟器' : '工作台概览';
-byId(updatesPage ? 'updates-link' : connectionsPage ? 'connections-link' : settingsPage ? 'settings-link' : chatPage ? 'chat-link' : 'overview-link').setAttribute('aria-current','page');
+const pageName = updatesPage ? '应用更新' : settingsPage ? '机器人接入' : chatPage ? '聊天模拟器' : '工作台概览';
+byId(updatesPage ? 'updates-link' : settingsPage ? 'settings-link' : chatPage ? 'chat-link' : 'overview-link').setAttribute('aria-current','page');
 byId('crumb-group').textContent = settingsPage ? '设置' : '工作空间';
 byId('crumb-page').textContent = pageName;
 document.title = pageName + ' · Codex Proxy';
-if (updatesPage) renderUpdates(); else if (connectionsPage) renderConnections(); else if (settingsPage) renderSettings(); else if (chatPage) renderSimulator(); else renderOverview();
+if (updatesPage) renderUpdates(); else if (settingsPage) renderSettings(); else if (chatPage) renderSimulator(); else renderOverview();

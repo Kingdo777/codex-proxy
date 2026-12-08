@@ -52,38 +52,16 @@ GitHub API 限流或暂时无法连接时，更新器会尝试从本仓库的正
 
 ### 本机和远程项目
 
-工作台按主机显示本机、WSL 和远程项目。项目对话数只统计当前账号可见的未归档对话。聊天菜单可以选择远程连接，再查看项目或续聊。连接中断时，概览会标记该主机，其余主机仍可查看。
+工作台按主机显示本机、WSL 和远程项目。代理自动读取本机 Codex 桌面登记的连接。在这台电脑的 Codex 桌面添加或移除连接后，已打开的工作台约每 12 秒更新一次主机清单，切回工作台时也会立即检查。要更新已列主机的项目和对话，例如刚在 Codex 桌面打开了另一个项目，可以点击「刷新」。办公聊天里可以选择已发现的连接，查看项目、续聊或创建项目。
 
-Windows 上的 WSL 项目由本机 Codex 桌面登记，代理通过相应发行版的 Codex 读取。只在另一台电脑上登记的 SSH 项目，可以在 **设置 → 远程连接** 添加同一台 Linux 主机。填写当前电脑可用的 OpenSSH 别名或 `用户@主机`，使用原来的 Linux 账户和 Codex 登录。端口和密钥可以配置在当前用户的 SSH 配置文件里。首次连接先在终端核验主机指纹，并确认 SSH 能免交互登录，远程命令能找到 `codex`。
+在 Windows 上，代理通过对应的 WSL 发行版读取其中的 Codex 项目。对于 Codex 桌面登记的 SSH 主机，代理使用当前用户的 OpenSSH 配置。请确认该主机已受信任、可以免交互登录，且远程账户能运行已登录的 Codex CLI。打开或刷新工作台时，代理会分别读取已发现主机的项目和未归档对话。连接失败时，工作台显示对应主机的提示，其他主机仍可查看。
 
-保存后即可查看服务器已有的项目。若项目目录只登记在另一台电脑上，可同时填写 Linux 上的已有项目绝对路径，代理会在远端确认目录存在后登记。聊天里的「创建项目」另支持在所选主机上创建新目录。
-
-#### 本机远程连接配置接口
-
-默认管理地址为 `http://127.0.0.1:4317`。使用 JSON 请求体时设置 `Content-Type: application/json`。
+可通过本机管理接口查询连接列表和项目概览。
 
 | 请求 | 用途 |
 | --- | --- |
-| `GET /api/connections` | 列出当前可用的连接配置。手动保存的 SSH 主机另有 `target` 字段 |
-| `POST /api/connections` | 传入 `{"target":"dev@server","name":"开发机","port":2222}`，保存并返回连接记录及 `id`。名称和端口可省略，省略端口时遵循 OpenSSH 配置。相同目标和端口重复保存会复用原 ID |
-| `POST /api/connections/project` | 传入 `{"id":"上一步返回的 ID","path":"/home/dev/repo"}`，在该主机上登记已有项目 |
-| `GET /api/overview?connection=<URL 编码后的连接 ID>` | 查询此主机的连接状态、项目和对话 |
-| `DELETE /api/connections` | 传入 `{"id":"连接 ID"}`，移除这台电脑上手动保存的 SSH 连接 |
-
-其他远程 App Server 可通过 `CODEX_PROXY_CONNECTIONS_FILE` 指向 JSON 文件注册。连接名会出现在聊天菜单中，`tokenFile` 的相对路径以配置文件所在目录为准。更新配置文件后重启代理。
-
-```json
-{
-  "connections": [
-    {
-      "id": "dev",
-      "name": "开发机",
-      "url": "wss://codex.example.com",
-      "tokenFile": "dev-token.txt"
-    }
-  ]
-}
-```
+| `GET /api/connections` | 列出本机 Codex 与自动发现的连接 |
+| `GET /api/overview?connection=<URL 编码后的连接 ID>` | 查询指定主机的连接状态、项目和对话 |
 
 ### 桌面对话的状态与续聊
 
@@ -131,7 +109,6 @@ x-app-token: <Token>
 | `CODEX_BIN` | 指定 Codex CLI 可执行文件路径。Windows 默认查找 Codex 桌面环境、PATH 和当前用户的 Microsoft Store 安装 |
 | `CODEX_APP_SERVER_URL` | 可选的共享 Codex App Server WebSocket 地址 |
 | `CODEX_APP_SERVER_TOKEN_FILE` | 共享 App Server 的 Bearer 令牌文件 |
-| `CODEX_PROXY_CONNECTIONS_FILE` | 办公菜单中可选择的额外远程 Codex 连接 |
 
 Windows 默认使用 `%LOCALAPPDATA%\codex-proxy`，其他系统使用 `$XDG_STATE_HOME/codex-proxy` 或 `~/.local/state/codex-proxy`。Token 保存在本地 SQLite 数据库，设置 API 只返回是否已保存。请使用个人账户的受限数据目录。服务重启后保留选择并恢复收发队列。如果处理中的续聊已经交给 Codex，代理会发出中断提示，避免自动重复执行。
 

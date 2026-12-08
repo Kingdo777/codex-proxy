@@ -22,6 +22,14 @@
   try {
     if (phase==='first' || phase==='rapid') {
       await wait(()=>document.querySelector('#main h1'));
+      if (phase==='first') {
+        const hostVisible=()=>[...document.querySelectorAll('.host-heading')].some(el=>el.textContent==='Smoke remote host');
+        await wait(()=>document.querySelector('.host-heading'));
+        report('discovery-ready');
+        await wait(hostVisible);
+        report('discovered-host');
+        await wait(()=>!hostVisible());
+      }
       const counter='codex-proxy.window-smoke.jumps';
       const jumps=Number(sessionStorage.getItem(counter) || 0);
       if (jumps<8) {

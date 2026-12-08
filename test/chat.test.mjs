@@ -49,8 +49,9 @@ function fixture() {
   const sessions = new Map();
   const messages = [];
   const notices = [];
+  const connections = [{ id: 'local', name: '本机' }, { id: 'remote', name: '开发机' }];
   const codex = {
-    listConnections: () => [{ id: 'local', name: '本机' }, { id: 'remote', name: '开发机' }],
+    listConnections: () => connections,
     forConnection: id => ({ local, remote }[id].api),
   };
   const handler = createChatHandler({
@@ -73,7 +74,7 @@ function fixture() {
     for (const input of inputs) last = await send(input);
     return last;
   }
-  return { local, remote, send, sequence, sessions, notices };
+  return { local, remote, send, sequence, sessions, notices, connections };
 }
 
 const menu = text => text.slice(text.lastIndexOf('\n\n---\n\n'));
@@ -182,6 +183,24 @@ test('interact resumes a selected conversation, scopes the model and prompt to i
   await f.sequence(['00', '1', '2', '1', '1', '1']);
   assert.match(await f.send('/status'), /远程任务/);
   assert.match(await f.send('继续', 'second-office-session'), /Codex 主菜单/);
+});
+
+test('remote menus discover new hosts and never send old selections or prompts to a replacement host', async () => {
+  const f = fixture();
+  const remote = f.connections.pop();
+  assert.match(await f.sequence(['2', '3']), /尚未发现远程连接/);
+  f.connections.push(remote);
+  const changed = await f.send('1');
+  assert.match(changed, /远程连接列表已更新/);
+  assert.match(menu(changed), /`1` 开发机/);
+  await f.sequence(['1', '1', '1', '1']);
+  f.connections.splice(1, 1, { id:'other', name:'另一台主机' });
+  const removed = await f.send('继续修改');
+  assert.match(removed, /原连接已不在 Codex/);
+  assert.match(menu(removed), /`1` 另一台主机/);
+  assert.doesNotMatch(menu(removed), /开发机|直接发文字/);
+  assert.deepEqual(f.local.writes, []);
+  assert.deepEqual(f.remote.writes, []);
 });
 
 test('a new chat requires a project, and project creation validates the directory on the selected host', async () => {

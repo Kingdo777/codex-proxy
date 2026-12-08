@@ -25,9 +25,12 @@ const [admin, callback] = reserved.map(s=>s.address().port);
 await Promise.all(reserved.map(s=>new Promise(resolve=>s.close(resolve))));
 const home = 'http://127.0.0.1:'+admin;
 const env = {...process.env, CODEX_PROXY_PORT:String(admin), CODEX_PROXY_CALLBACK_PORT:String(callback),
+  CODEX_HOME:join(temp,'codex-home'),
   CODEX_PROXY_DATA_DIR:join(temp,'data'), WEBVIEW2_USER_DATA_FOLDER:join(temp,'browser-profile'),
   CODEX_PROXY_DESKTOP_DIAGNOSTICS:'1'};
 const traceFile=join(env.CODEX_PROXY_DATA_DIR,'desktop-diagnostics.log');
+mkdirSync(env.CODEX_HOME,{recursive:true});
+const desktopRegistry=join(env.CODEX_HOME,'.codex-global-state.json');
 const trace=()=>existsSync(traceFile)?readFileSync(traceFile,'utf8'):'';
 const children = new Set();
 function launch(file,args=[]) {
@@ -144,6 +147,12 @@ try {
   const owned=launch(exe);
   const first=await until('owned backend',async()=>{const s=await status();return s.product==='codex-proxy' && s;});
   assert.ok(await listening(callback));
+  await checkpoint(owned.pid,'discovery-ready');
+  writeFileSync(desktopRegistry,JSON.stringify({'codex-managed-remote-connections':[
+    { hostId:'remote-control:smoke', displayName:'Smoke remote host' },
+  ]}));
+  await checkpoint(owned.pid,'discovered-host');
+  writeFileSync(desktopRegistry,'{}');
   await checkpoint(owned.pid,'rapid-navigation');
   assert.ok(trace().includes(' '+owned.pid+' WebView2 controller ready; browser fills client area=True'),
     'The page should fill the whole window client area below the Windows title bar');

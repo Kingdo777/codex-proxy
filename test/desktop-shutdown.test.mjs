@@ -35,7 +35,7 @@ test('desktop command exits during a stalled Codex request and can immediately r
   const backendPort = await listen(backend);
   t.after(()=>{ for (const socket of sockets) socket.destroy(); backend.close(); });
   const env = {...process.env, CODEX_HOME:directory, CODEX_PROXY_DATA_DIR:directory, CODEX_PROXY_DESKTOP_HOST:'1',
-    CODEX_PROXY_PORT:String(admin), CODEX_PROXY_CALLBACK_PORT:String(callback), CODEX_PROXY_CONNECTIONS_FILE:'',
+    CODEX_PROXY_PORT:String(admin), CODEX_PROXY_CALLBACK_PORT:String(callback),
     CODEX_APP_SERVER_URL:'ws://127.0.0.1:'+backendPort, CODEX_APP_SERVER_TOKEN_FILE:''};
   const service = () => {
     const proc = spawn(process.execPath,['server.mjs'],{env,windowsHide:true,stdio:['pipe','ignore','pipe']});

@@ -70,10 +70,11 @@ export function withMenu(body, state) {
 // invalidate it; a subsequent incoming message starts with a fresh catalogue.
 function menuRequest(connections) {
   const catalogs = new Map();
+  const hosts = connections.listConnections?.() || [];
   const forConnection = id => connections.forConnection ? connections.forConnection(id) : connections;
   return {
     forConnection,
-    listConnections: () => connections.listConnections?.() || [],
+    listConnections: () => hosts,
     workspace(frame, refresh = false) {
       const id = frame.connectionId;
       if (refresh || !catalogs.has(id)) catalogs.set(id, loadWorkspace(forConnection(id)));
@@ -120,7 +121,7 @@ async function describe(codex, state, f) {
       f.heading = '远程连接';
       const remotes = (await codex.listConnections?.() || []).filter(conn => conn.id !== 'local');
       const pages = paginate(f, remotes.map(conn => option('connect', markdownLabel(conn.name), { id: conn.id, name: conn.name })));
-      return '**远程连接' + pages + '**\n\n' + (remotes.length ? '选择本次操作使用的连接。' : '还没有已配置的远程连接。');
+      return '**远程连接' + pages + '**\n\n' + (remotes.length ? '选择本次操作使用的连接。' : '尚未发现远程连接。在本机 Codex 桌面添加连接后，再查看此菜单。');
     }
     case 'where':
       f.heading = '创建位置';
@@ -225,6 +226,27 @@ function back(state) {
 
 async function reconcileMenu(codex, state) {
   const f = top(state);
+  const hosts = codex.listConnections();
+  if (f.connectionId !== 'local' && !hosts.some(host => host.id === f.connectionId)) {
+    while (state.stack.length > 1 && top(state).connectionId !== 'local') state.stack.pop();
+    const parent = top(state);
+    const body = await open(codex, state, 'remote', {
+      connectionId: 'local', host: state.stack[0].host, mode: f.mode, project: null, thread: null,
+      createAtHost: parent.screen === 'remote' && parent.createAtHost,
+    }, parent.screen === 'remote');
+    return '原连接已不在 Codex 的远程连接列表中，请重新选择。\n\n' + body;
+  }
+  if (f.screen === 'remote') {
+    const count = hosts.filter(host => host.id !== 'local').length;
+    const page = Math.min(f.page, Math.max(1, Math.ceil(count / PAGE_SIZE)));
+    const next = { ...f, page, options: [] };
+    next.body = await describe(codex, state, next);
+    if (page !== f.page || JSON.stringify(next.options) !== JSON.stringify(f.options)) {
+      state.stack[state.stack.length - 1] = next;
+      return '远程连接列表已更新，请使用下面的编号。\n\n' + next.body;
+    }
+    return;
+  }
   if (f.screen !== 'projects' && !f.project) return;
   const projects = await codex.workspace(f);
   const byKey = new Map(projects.map(p => [p.key, p]));
