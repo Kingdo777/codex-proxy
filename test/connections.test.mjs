@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { PassThrough, Writable } from 'node:stream';
 import test from 'node:test';
 import { CodexConnections } from '../src/connections.mjs';
@@ -22,12 +23,18 @@ function fixture(t) {
 function stub(label) {
   const calls=[];
   return {
-    calls, projects:[], threads:[],
+    calls, projects:[], threads:[], archived:new Set(),
     async listProjects() { return this.projects; },
     async listThreads() { return [...this.threads]; },
+    async archivedThreadIds(ids) { return new Set(ids.filter(id => this.archived.has(id))); },
     async getThread(id) { return {id,cwd:this.threads.find(t=>t.id===id)?.cwd || '/tmp'}; },
     async listModels() { return [{ id:label }]; },
-    async createProject(params) { calls.push(['project',params]); return params; },
+    async createProject(params) {
+      calls.push(['project',params]);
+      const project={id:'p',name:params.name,roots:[params.path]};
+      this.projects.push(project);
+      return project;
+    },
     async createThread(params) { calls.push(['thread',params]); return {id:'overlapping-id',...params,title:'New'}; },
     async sendTurn(...params) { calls.push(['send',...params]); return label; },
     async steerTurn(...params) { calls.push(['steer',...params]); return label; },
@@ -51,7 +58,9 @@ test('configured servers use isolated clients, tokens and persisted empty thread
     assert.equal(connections.forConnection('dev'),client);
     await client.createProject({name:'Project',path:'/opt/remote'});
     await client.createThread({cwd:'/opt/remote',projectId:'p'});
-    await connections.forConnection().createThread({cwd:'/opt/local'});
+    local.projects.push({id:'local-project',name:'Local',roots:['/opt/local']});
+    await assert.rejects(connections.forConnection().createThread({cwd:'/opt/local'}), /先创建或选择项目/);
+    await connections.forConnection().createThread({projectId:'local-project',cwd:'/opt/local'});
     assert.deepEqual(await client.listModels(),[{id:'remote'}]);
     assert.equal(await client.sendTurn('overlapping-id','prompt'), 'remote');
     assert.equal(await client.steerTurn('overlapping-id','update'), 'remote');
@@ -64,6 +73,9 @@ test('configured servers use isolated clients, tokens and persisted empty thread
     assert.deepEqual(await client.listThreads(),dev.threads);
     assert.equal(store.listCreatedThreads('dev').length,0);
     assert.equal(store.listCreatedThreads('local').length,1);
+    local.archived.add('overlapping-id');
+    assert.deepEqual(await reopened.forConnection('local').listThreads(),[]);
+    assert.equal(store.listCreatedThreads('local').length,0);
     await reopened.close();
   } finally { await connections.close(); store.close(); }
 });
@@ -103,7 +115,7 @@ test('steer waits for the original turn when a restored Windows conversation nee
 
 // Stub only the Linux process. This covers wsl.exe's arguments, protocol
 // initialization, and the actual list/create RPCs without requiring Windows.
-function linuxProcess(requests) {
+function linuxProcess(requests, nativeProjects = []) {
   return (exe,args)=>{
     assert.equal(exe,'wsl.exe');
     assert.deepEqual(args.slice(0,4),['--distribution','Ubuntu','--cd','~']);
@@ -115,7 +127,9 @@ function linuxProcess(requests) {
       if (req.id!=null) {
         requests.push(req);
         let result={};
-        if (req.method==='project/list' || req.method==='thread/list') result={data:[],nextCursor:null};
+        if (req.method==='project/list') result={data:nativeProjects,nextCursor:null};
+        if (req.method==='project/read') result={project:nativeProjects.find(p=>p.id===req.params.projectId)};
+        if (req.method==='thread/list') result={data:[],nextCursor:null};
         if (req.method==='permissionProfile/list') result={data:[{id:':danger-full-access',allowed:true}]};
         if (req.method==='thread/start') result={sandbox:{type:'dangerFullAccess'},approvalPolicy:'never',
           thread:{id:'remote-thread',cwd:req.params.cwd,status:{type:'idle'},updatedAt:1}};
@@ -127,7 +141,7 @@ function linuxProcess(requests) {
   };
 }
 
-test('Desktop WSL projects and UNC paths enter the distribution without passing Windows IDs or paths', async t=>{
+test('legacy Desktop registrations enter WSL and stale Windows UNC registrations are never promoted', async t=>{
   const files=fixture(t), local=stub('windows'), requests=[];
   const path=String.raw`\\wsl.localhost\ubuntu\home\dev\work`;
   local.projects=[{id:'only-windows',name:'Imported',roots:[path]},{id:'mixed',name:'Mixed',roots:['C:/local',String.raw`\\wsl$\Ubuntu\work`]}];
@@ -145,14 +159,55 @@ test('Desktop WSL projects and UNC paths enter the distribution without passing 
     await assert.rejects(primary.sendTurn('old-win','text'),/切换/);
     const wsl=router.forConnection('remote-wsl:Ubuntu');
     const projects=await wsl.listProjects();
-    assert.deepEqual(projects.map(p=>p.roots[0]).sort(),['/home/dev/registered','/home/dev/work','/work']);
-    const alias=projects.find(p=>p.name==='Imported');
+    assert.deepEqual(projects.map(p=>p.roots[0]),['/home/dev/registered']);
+    const alias=projects[0];
     const thread=await wsl.createThread({projectId:alias.id,cwd:alias.roots[0]});
     assert.equal(thread.id,'remote-thread');
     const started=requests.find(r=>r.method==='thread/start');
-    assert.equal(started.params.cwd,'/home/dev/work');
+    assert.equal(started.params.cwd,'/home/dev/registered');
     assert.equal(started.params.permissions,':danger-full-access');
     assert.ok(!started.params.projectId);
+    assert.equal(thread.projectId,alias.id);
     assert.equal(local.calls.length,0);
   } finally { await router.close(); }
+});
+
+test('WSL reads live SQLite registrations over stale JSON and verifies selections again before creating a thread', async t=>{
+  const files=fixture(t), local=stub('local'), requests=[];
+  const row=name=>({id:name,hostId:'remote-wsl:Ubuntu',remotePath:'/work/'+name,label:name});
+  const desktopStateFile=files.write('desktop.json',{'remote-projects':[row('stale-json')]});
+  const sqlite=join(files.dir,'desktop.sqlite');
+  const db=new DatabaseSync(sqlite);
+  db.exec('CREATE TABLE settings(scope TEXT,key TEXT,value TEXT,PRIMARY KEY(scope,key))');
+  const write=rows=>db.prepare("INSERT OR REPLACE INTO settings VALUES('global','remote-projects',?)").run(JSON.stringify(rows));
+  write([row('Journal'),row('AUI')]);
+  db.prepare("INSERT INTO settings VALUES('other','remote-projects',?)").run(JSON.stringify([row('different-scope')]));
+  const native=[{id:'linux-aui',name:'AUI',roots:[{path:'/work/AUI'}],recencyAt:null}];
+  const router=new CodexConnections({localClient:local,platform:'win32',configFile:null,desktopStateFile,spawnProcess:linuxProcess(requests,native)});
+  try {
+    const wsl=router.forConnection('remote-wsl:Ubuntu');
+    const active=await wsl.projectCatalog();
+    assert.equal(active.authoritative,true);
+    assert.deepEqual(active.projects.map(p=>p.name),['AUI','Journal']);
+    const journal=active.projects[1];
+    await assert.rejects(wsl.createThread({projectId:journal.id,cwd:'/work/unregistered'}),/工作目录不属于/);
+    await assert.rejects(wsl.createThread({projectId:'desktop-wsl-root:/work/forged'}),/重新选择/);
+    write([]);
+    assert.deepEqual((await wsl.listProjects()).map(p=>p.name),['AUI']);
+    await assert.rejects(wsl.createThread({projectId:journal.id,cwd:journal.roots[0]}),/重新选择/);
+    assert.equal(requests.some(r=>r.method==='thread/start'),false);
+    write([row('Journal')]);
+    assert.equal((await wsl.createThread({projectId:journal.id})).projectId,journal.id);
+    assert.equal((await wsl.createThread({projectId:'linux-aui'})).projectId,'linux-aui');
+    const starts=requests.filter(r=>r.method==='thread/start');
+    assert.deepEqual(starts.map(r=>r.params.projectId),[undefined,'linux-aui']);
+    db.close();
+    renameSync(sqlite,sqlite+'.held');
+    try {
+      assert.deepEqual((await wsl.listProjects()).map(p=>p.name),['AUI']);
+      await assert.rejects(wsl.createThread({projectId:journal.id}),/重新选择/);
+      assert.ok(router.listConnections().some(c=>c.id==='local'));
+    } finally { renameSync(sqlite+'.held',sqlite); }
+    assert.deepEqual((await wsl.listProjects()).map(p=>p.name),['AUI','Journal']);
+  } finally { if (db.isOpen) db.close(); await router.close(); }
 });

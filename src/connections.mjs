@@ -1,9 +1,10 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { homedir } from 'node:os';
 import { dirname, join, posix, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { CodexClient } from './codex.mjs';
 
 const wslPrefix = 'remote-wsl:';
@@ -13,6 +14,22 @@ function wslRoot(value) {
   const match = typeof value === 'string' && value.replaceAll('\\', '/')
     .match(/^\/\/(?:\?\/UNC\/)?(?:wsl\$|wsl\.localhost)\/([^/]+)(\/.*)?$/i);
   return match ? { distro: match[1], path: posix.normalize(match[2] || '/') } : null;
+}
+
+function desktopSettings(file, sqlite) {
+  if (sqlite) {
+    const db = new DatabaseSync(sqlite, { readOnly: true });
+    try {
+      const rows = db.prepare("SELECT key,value FROM settings WHERE scope='global' AND key IN (?,?)")
+        .all('remote-projects', 'remote-connection-analytics-id-by-host-id');
+      return Object.fromEntries(rows.map(row => [row.key, JSON.parse(row.value)]));
+    } finally { db.close(); }
+  }
+  try { return JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, '')); }
+  catch (error) {
+    if (error.code === 'ENOENT') return {};
+    throw error;
+  }
 }
 
 function parseConnections(file) {
@@ -40,7 +57,7 @@ function parseConnections(file) {
 }
 
 class WslClient extends CodexClient {
-  constructor(distro, spawnProcess) {
+  constructor(distro, spawnProcess, desktopProjects) {
     const run = args => spawnProcess('wsl.exe', ['--distribution',distro,'--cd','~','--exec',...args], {
       windowsHide:true, stdio:['pipe','pipe','ignore'],
     });
@@ -52,6 +69,16 @@ class WslClient extends CodexClient {
     });
     this.distro = distro;
     this.run = run;
+    this.desktopProjects = desktopProjects;
+  }
+
+  async projectForThread(projectId) {
+    if (!projectId.startsWith(desktopProjectPrefix)) return super.projectForThread(projectId);
+    const project = this.desktopProjects().find(p => p.id === projectId);
+    if (!project) throw new Error('所选 WSL 项目已从 Codex 桌面移除，请重新选择项目。');
+    // Desktop-only registrations live on the Windows side. Linux accepts their
+    // working directory, while native project IDs belong to its own registry.
+    return { roots: project.roots, nativeId: null };
   }
 
   async prepareTransport() {
@@ -132,8 +159,9 @@ export class CodexConnections {
     this.store = store;
     this.entries = new Map();
     this.views = new Map();
-    this.desktopRoots = new Map();
-    this.uncRoots = new Map();
+    this.desktopStateFile = desktopStateFile;
+    this.desktopSqlite = desktopStateFile && desktopStateFile.replace(/\.json$/i, '') + '.sqlite';
+    this.desktopProjects = new Map();
     this.local = localClient;
     this.spawnProcess = spawnProcess;
     // An explicitly configured shared primary server can be on another machine.
@@ -143,23 +171,39 @@ export class CodexConnections {
     for (const {id,name,endpoint,tokenFile} of parseConnections(configFile)) {
       this.entries.set(id,{id,name,client:createClient({endpoint,tokenFile})});
     }
-    if (this.discoverWsl) this.readDesktopHosts(desktopStateFile);
+    if (this.discoverWsl) this.refreshDesktop();
   }
 
-  readDesktopHosts(file) {
+  refreshDesktop() {
     let data;
-    try { data = JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, '')); }
-    catch { return; } // Desktop is optional and its file can be absent during installation.
+    try {
+      this.usingDesktopSqlite ||= existsSync(this.desktopSqlite);
+      data = desktopSettings(this.desktopStateFile, this.usingDesktopSqlite && this.desktopSqlite);
+    }
+    catch {
+      // Desktop can be absent, upgrading, or temporarily locked. Discard old
+      // registrations until we can verify them again. Native projects still work.
+      this.desktopProjects.clear();
+      this.hasDesktopRegistry = false;
+      return;
+    }
+    const projects = new Map();
     for (const row of Array.isArray(data?.['remote-projects']) ? data['remote-projects'] : []) {
       if (typeof row?.hostId !== 'string' || !row.hostId.startsWith(wslPrefix)) continue;
       const host = this.wsl(row.hostId.slice(wslPrefix.length));
       if (host && typeof row.remotePath === 'string' && posix.isAbsolute(row.remotePath)) {
-        this.desktopRoots.get(host.id).set(posix.normalize(row.remotePath),row.label || posix.basename(row.remotePath));
+        const path = posix.normalize(row.remotePath);
+        if (!projects.has(host.id)) projects.set(host.id, new Map());
+        projects.get(host.id).set(path, {
+          id: desktopProjectPrefix + path, name: row.label || posix.basename(path) || path, roots: [path],
+        });
       }
     }
     for (const id of Object.keys(data?.['remote-connection-analytics-id-by-host-id'] || {})) {
       if (id.startsWith(wslPrefix)) this.wsl(id.slice(wslPrefix.length));
     }
+    this.desktopProjects = projects;
+    this.hasDesktopRegistry = Array.isArray(data?.['remote-projects']);
   }
 
   wsl(distro) {
@@ -168,50 +212,42 @@ export class CodexConnections {
     // Windows resolves distribution names without regard to case.
     const existing = [...this.entries.values()].find(e=>e.id.toLowerCase()===id.toLowerCase());
     if (existing) return existing;
-    const host = {id, name:'WSL · '+distro, distro, client:new WslClient(distro,this.spawnProcess)};
+    const host = {id, name:'WSL · '+distro, distro, client:new WslClient(distro,this.spawnProcess,()=>{
+      this.refreshDesktop();
+      return [...(this.desktopProjects.get(id)?.values() || [])];
+    })};
     this.entries.set(id,host);
-    this.desktopRoots.set(id,new Map());
     return host;
   }
 
-  listConnections() { return [...this.entries.values()].map(({id,name})=>({id,name})); }
-
-  // Desktop can register a Linux project with a Windows UNC spelling. Retain its
-  // name under the distro; use only home-native roots for the primary host.
-  async localProjects() {
-    const native = await this.local.listProjects();
-    const byHost = new Map();
-    const projects = native.flatMap(project=>{
-      const roots = (project.roots || []).filter(path=>{
-        const remote = wslRoot(path);
-        if (!remote) return true;
-        const host = this.wsl(remote.distro);
-        if (host) {
-          if (!byHost.has(host.id)) byHost.set(host.id,new Map());
-          byHost.get(host.id).set(remote.path,project.name);
-        }
-        return false;
-      });
-      return !project.roots?.length || roots.length ? [{...project,roots}] : [];
-    });
-    this.uncRoots = byHost;
-    return projects;
+  listConnections() {
+    if (this.discoverWsl) this.refreshDesktop();
+    return [...this.entries.values()].map(({id,name})=>({id,name}));
   }
 
-  async projects(host) {
-    if (host.id==='local' && this.discoverWsl) return this.localProjects();
-    const native = await host.client.listProjects();
-    if (!host.distro) return native;
-    // Desktop metadata augments the live WSL listing. A host remains usable when
-    // the Windows Codex process is temporarily unavailable.
-    await this.localProjects().catch(()=>{});
-    const existing = new Set(native.flatMap(p=>p.roots.map(path=>posix.normalize(path))));
-    const aliases = [];
-    const roots = new Map([...this.desktopRoots.get(host.id), ...(this.uncRoots.get(host.id) || [])]);
-    for (const [path,name] of roots) {
-      if (!existing.has(path)) aliases.push({id:desktopProjectPrefix+path,name,roots:[path]});
+  async projectCatalog(host) {
+    const catalog = host.client.projectCatalog ? await host.client.projectCatalog()
+      : { projects: await host.client.listProjects(), authoritative: true };
+    if (host.id === 'local' && this.discoverWsl) {
+      // A Windows UNC project is not a registration on the Linux host. Removed
+      // Desktop projects can still have old Windows project and thread records.
+      const projects = catalog.projects.flatMap(project => {
+        const roots = project.roots.filter(path => {
+          const remote = wslRoot(path);
+          if (!remote) return true;
+          this.wsl(remote.distro);
+          return false;
+        });
+        return !project.roots.length || roots.length ? [{ ...project, roots }] : [];
+      });
+      return { ...catalog, projects };
     }
-    return native.concat(aliases);
+    if (!host.distro) return catalog;
+    this.refreshDesktop();
+    const nativeRoots = new Set(catalog.projects.flatMap(p => p.roots.map(path => posix.normalize(path))));
+    const aliases = [...(this.desktopProjects.get(host.id)?.values() || [])]
+      .filter(p => !nativeRoots.has(p.roots[0]));
+    return { projects: catalog.projects.concat(aliases), authoritative: catalog.authoritative || this.hasDesktopRegistry };
   }
 
   forConnection(id = 'local') {
@@ -231,12 +267,16 @@ export class CodexConnections {
       if (remote) throw new Error('此工作目录属于 WSL · '+remote.distro+'，请切换到对应连接后操作。');
     };
     const view = {
-      listProjects: () => this.projects(host),
+      projectCatalog: () => this.projectCatalog(host),
+      listProjects: async () => (await this.projectCatalog(host)).projects,
       listThreads: async () => {
         const threads = [...await client.listThreads()];
         const native = new Set(threads.map(t=>t.id));
-        for (const thread of this.store?.listCreatedThreads(id) || []) {
-          if (native.has(thread.id)) this.store.forgetCreatedThread(id,thread.id);
+        const cached = this.store?.listCreatedThreads(id) || [];
+        const missing = cached.filter(t => !native.has(t.id));
+        const archived = missing.length ? await client.archivedThreadIds(missing.map(t => t.id)) : new Set();
+        for (const thread of cached) {
+          if (native.has(thread.id) || archived.has(thread.id)) this.store.forgetCreatedThread(id,thread.id);
           else threads.push(thread);
         }
         if (!primaryWindows) return threads;
@@ -247,18 +287,12 @@ export class CodexConnections {
       createThread: async options => {
         const params = {...options};
         guard(params.cwd);
-        if (primaryWindows && params.projectId && !params.cwd) {
-          const project = (await this.localProjects()).find(p=>p.id===params.projectId);
-          if (!project?.roots[0]) throw new Error('项目不在本机的工作目录中。请重新选择连接和项目。');
-          params.cwd = project.roots[0];
-        }
-        if (host.distro && params.projectId?.startsWith(desktopProjectPrefix)) {
-          // This alias belongs to Desktop's catalogue, not the Linux project DB.
-          const path = params.projectId.slice(desktopProjectPrefix.length);
-          if (!posix.isAbsolute(path)) throw new Error('WSL 项目路径无效。');
-          delete params.projectId;
-          params.cwd = path;
-        }
+        if (!params.projectId) throw new Error('请先创建或选择项目，再在项目中新建对话。');
+        const { projects } = await this.projectCatalog(host);
+        const selected = projects.find(p => p.id === params.projectId);
+        if (!selected?.roots.length) throw new Error('所选项目已不可用，请重新选择连接和项目。');
+        if (params.cwd != null && !selected.roots.includes(params.cwd)) throw new Error('工作目录不属于所选项目。');
+        params.cwd ??= selected.roots[0];
         const thread = track(await client.createThread(params));
         this.store?.rememberCreatedThread(id,thread);
         return thread;

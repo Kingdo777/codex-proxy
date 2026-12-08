@@ -186,15 +186,18 @@ test('steering during startup targets the accepted turn, and the live draft is s
   }
 });
 
-test('projects and both kinds of new conversation use the selected server filesystem and native identities', async () => {
+test('new conversations require a live native project and one of its registered roots', async () => {
   const { client, requests } = fixture((msg, send) => {
     const finish = result => send({ id: msg.id, result });
     if (['fs/createDirectory', 'thread/name/set', 'thread/settings/update'].includes(msg.method)) finish({});
     if (msg.method === 'permissionProfile/list') finish({ data: [{ id: ':danger-full-access', allowed: true }] });
     if (msg.method === 'project/create') finish({ project: { id: 'p', name: msg.params.name, roots: msg.params.roots } });
-    if (msg.method === 'project/read') finish({ project: { id: 'p', roots: [{ path: '/remote/work/app' }] } });
+    if (msg.method === 'project/read') {
+      if (msg.params.projectId !== 'p') send({ id: msg.id, error: { code: -32602, message: 'project not found' } });
+      else finish({ project: { id: 'p', roots: [{ path: '/remote/work/app' }] } });
+    }
     if (msg.method === 'thread/start') finish({ sandbox: { type: 'dangerFullAccess' }, approvalPolicy: 'never', thread: {
-      id: msg.params.projectId ? 'normal' : 'direct', ...msg.params, status: { type: 'idle' }, updatedAt: 1,
+      id: 'normal', ...msg.params, status: { type: 'idle' }, updatedAt: 1,
     } });
   }, { codexHome: '/remote/codex', platformFamily: 'unix' });
   try {
@@ -207,27 +210,60 @@ test('projects and both kinds of new conversation use the selected server filesy
     const native = await client.createThread({ projectId: 'p' });
     assert.equal(native.projectId, 'p');
     assert.equal(native.cwd, '/remote/work/app');
-    const direct = await client.createThread();
-    assert.equal(direct.projectId, null);
-    assert.equal(direct.standalone, true);
-    assert.match(direct.cwd, /^\/remote\/codex\/codex-proxy-chats\/[0-9a-f-]{36}$/);
-    assert.ok(requests.some(r => r.method === 'fs/createDirectory' && r.params.path === direct.cwd));
-    assert.ok(requests.some(r => r.method === 'thread/name/set' && r.params.threadId === 'direct'));
+    await assert.rejects(client.createThread(), /先创建或选择项目/);
+    await assert.rejects(client.createThread({cwd:'/remote/work/app'}), /先创建或选择项目/);
+    await assert.rejects(client.createThread({projectId:'p', cwd:'/elsewhere'}), /工作目录不属于/);
+    await assert.rejects(client.createThread({projectId:'removed', cwd:'/remote/work/app'}), /project not found/);
+    assert.equal(requests.filter(r => r.method === 'fs/createDirectory').length, 2);
     const starts = requests.filter(r => r.method === 'thread/start');
-    assert.deepEqual(starts.map(r => r.params.permissions), [':danger-full-access', ':danger-full-access']);
+    assert.deepEqual(starts.map(r => r.params.permissions), [':danger-full-access']);
     assert.ok(starts.every(r => r.params.approvalPolicy === 'never' && !r.params.sandbox));
-    for (const threadId of ['normal', 'direct']) {
-      const named = requests.findIndex(r => r.method === 'thread/name/set' && r.params.threadId === threadId);
-      const saved = requests.findIndex(r => r.method === 'thread/settings/update' && r.params.threadId === threadId);
-      const unloaded = requests.findIndex(r => r.method === 'thread/unsubscribe' && r.params.threadId === threadId);
-      assert.ok(named < saved && saved < unloaded);
-      assert.deepEqual(requests[saved].params, { threadId, permissions: ':danger-full-access', approvalPolicy: 'never' });
-    }
+    const named = requests.findIndex(r => r.method === 'thread/name/set');
+    const saved = requests.findIndex(r => r.method === 'thread/settings/update');
+    const unloaded = requests.findIndex(r => r.method === 'thread/unsubscribe');
+    assert.ok(named < saved && saved < unloaded);
+    assert.deepEqual(requests[saved].params, { threadId: 'normal', permissions: ':danger-full-access', approvalPolicy: 'never' });
     assert.equal(requests.some(r => r.method === 'turn/start'), false);
     await assert.rejects(client.createProject({ name: 'App', path: 'relative' }), /绝对/);
   } finally {
     client.close();
   }
+});
+
+test('empty or removed projects and old servers are distinguished without filtering empty active roots', async () => {
+  const project = { id: 'p', name: 'Empty project', roots: [{ path: '/empty' }], recencyAt: null };
+  const states = [[project], [], -32601, -32600, -32602];
+  const { client } = fixture((msg, send) => {
+    assert.equal(msg.method, 'project/list');
+    const state = states.shift();
+    if (Array.isArray(state)) send({id:msg.id, result:{data:state}});
+    else send({id:msg.id, error:{ code:state, message: state === -32600 ?
+      'Invalid request: unknown variant `project/list`, expected one of ...' : 'method not found' }});
+  });
+  try {
+    assert.deepEqual(await client.listProjects(), [{id:'p',name:'Empty project',roots:['/empty']}]);
+    assert.deepEqual(await client.projectCatalog(), {projects:[], authoritative:true});
+    for (let i=0; i<2; i++) assert.deepEqual(await client.projectCatalog(), {projects:[], authoritative:false});
+    await assert.rejects(client.projectCatalog(), /method not found/);
+  } finally { client.close(); }
+});
+
+test('archived empty conversations are checked in protocol-sized batches and never included in the active list', async () => {
+  const ids = Array.from({length:101}, (_, i) => 'candidate-' + i);
+  const { client, requests } = fixture((msg, send) => {
+    assert.equal(msg.method, 'thread/list');
+    const data = msg.params.archived ? [
+      {id: msg.params.includedThreadIds[0]}, {id:'unrelated-archive'},
+    ] : [{id:'visible'}];
+    send({ id:msg.id, result:{data} });
+  });
+  try {
+    assert.deepEqual((await client.listThreads()).map(t=>t.id), ['visible']);
+    assert.deepEqual([...await client.archivedThreadIds(ids)], [ids[0],ids[100]]);
+    const lists = requests.filter(r=>r.method === 'thread/list').map(r=>r.params);
+    assert.deepEqual(lists.map(p=>p.archived),[false,true,true]);
+    assert.deepEqual(lists.slice(1).map(p=>p.includedThreadIds.length),[100,1]);
+  } finally { client.close(); }
 });
 
 test('only a missing profile API uses legacy sandbox fields, and an unavailable settings API leaves no visible empty thread', async () => {
@@ -236,6 +272,7 @@ test('only a missing profile API uses legacy sandbox fields, and an unavailable 
     const reply = result => send({ id: msg.id, result });
     const missing = () => send({ id: msg.id, error: { code: -32601, message: 'method not found' } });
     switch (msg.method) {
+      case 'project/read': return reply({project:{id:'p',roots:[{path:'/work'}]}});
       case 'permissionProfile/list': return send({ id: msg.id,
         error: { code: -32600, message: 'Invalid request: unknown variant `permissionProfile/list`, expected one of ...' } });
       case 'thread/start': return reply({ thread: { id: settingsUnsupported ? 'unconfigured' : 'first', cwd: '/work' },
@@ -246,7 +283,7 @@ test('only a missing profile API uses legacy sandbox fields, and an unavailable 
     }
   });
   try {
-    await client.createThread({ cwd: '/work' });
+    await client.createThread({ projectId: 'p' });
     const start = requests.find(r => r.method === 'thread/start').params;
     assert.equal(start.sandbox, 'danger-full-access');
     assert.equal(start.permissions, undefined);
@@ -254,7 +291,7 @@ test('only a missing profile API uses legacy sandbox fields, and an unavailable 
     assert.deepEqual(requests.find(r => r.method === 'thread/settings/update').params,
       { threadId: 'first', sandboxPolicy: { type: 'dangerFullAccess' }, approvalPolicy: 'never' });
     settingsUnsupported = true;
-    await assert.rejects(client.createThread({ cwd: '/work' }), /升级该连接/);
+    await assert.rejects(client.createThread({ projectId: 'p' }), /升级该连接/);
     assert.equal(requests.filter(r => r.method === 'thread/start').length, 2);
     assert.deepEqual(requests.filter(r => r.method === 'thread/archive').map(r => r.params.threadId), ['unconfigured']);
     assert.equal(requests.some(r => r.method === 'turn/start'), false);
@@ -264,13 +301,14 @@ test('only a missing profile API uses legacy sandbox fields, and an unavailable 
 test('an unavailable or policy-disabled full access profile cannot create a thread or fall back to legacy permissions', async () => {
   let deniedByPolicy = false;
   const { client, requests } = fixture((msg, send) => {
-    if (deniedByPolicy) send({ id: msg.id, error: { code: -32602, message: 'unsupported method: denied by policy' } });
+    if (msg.method === 'project/read') send({id:msg.id,result:{ project:{id:'p',roots:[{path:'/work'}]} }});
+    else if (deniedByPolicy) send({ id: msg.id, error: { code: -32602, message: 'unsupported method: denied by policy' } });
     else send({ id: msg.id, result: { data: [{ id: ':danger-full-access', allowed: false }] } });
   }, { codexHome: '/codex', platformFamily: 'unix' });
   try {
-    await assert.rejects(client.createThread(), /策略不允许/);
+    await assert.rejects(client.createThread({ projectId: 'p' }), /策略不允许/);
     deniedByPolicy = true;
-    await assert.rejects(client.createThread({ cwd: '/work' }), /denied by policy/);
+    await assert.rejects(client.createThread({ projectId: 'p' }), /denied by policy/);
     assert.equal(requests.some(r => r.method === 'thread/start' || r.method === 'fs/createDirectory'), false);
   } finally { client.close(); }
 });
@@ -278,7 +316,8 @@ test('an unavailable or policy-disabled full access profile cannot create a thre
 test('a server-enforced narrower policy is reported without escalation, and a thread already in use is retained', async () => {
   const { client, requests } = fixture((msg, send) => {
     const reply = result => send({ id: msg.id, result });
-    if (msg.method === 'permissionProfile/list') reply({ data: [{ id: ':danger-full-access', allowed: true }] });
+    if (msg.method === 'project/read') reply({ project:{id:'p',roots:[{path:'/work'}]} });
+    else if (msg.method === 'permissionProfile/list') reply({ data: [{ id: ':danger-full-access', allowed: true }] });
     else if (msg.method === 'thread/start') reply({ thread: { id: 'narrow' }, approvalPolicy: 'on-request', sandbox: { type: 'readOnly' } });
     else if (msg.method === 'thread/read') reply({ thread: { id: 'narrow', status: { type: 'idle' }, turns: [
       { id: 'user-turn', status: 'completed', items: [] },
@@ -286,7 +325,7 @@ test('a server-enforced narrower policy is reported without escalation, and a th
     else reply({});
   });
   try {
-    await assert.rejects(client.createThread({ cwd: '/work' }), /未授予[\s\S]*narrow/);
+    await assert.rejects(client.createThread({ projectId: 'p' }), /未授予[\s\S]*narrow/);
     assert.equal(requests.some(r => r.method === 'thread/settings/update' || r.method === 'thread/archive'), false);
   } finally { client.close(); }
 });

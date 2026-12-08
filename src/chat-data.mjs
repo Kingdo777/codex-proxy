@@ -16,32 +16,37 @@ function pathKey(value) {
   return /^(?:[a-z]:|\/\/)/i.test(normalized) ? normalized.toLowerCase() : normalized;
 }
 
-function defaultProjectName(cwd) {
-  return String(cwd ?? '').split(/[\\/]/).filter(Boolean).pop() || cwd || '无工作目录';
+async function readCatalog(codex) {
+  if (codex.projectCatalog) return codex.projectCatalog();
+  return { projects: await codex.listProjects(), authoritative: true };
 }
 
 export async function loadWorkspace(codex) {
-  const [registered, threads] = await Promise.all([codex.listProjects(), codex.listThreads()]);
-  const projects = new Map(registered.map(({ id, name, roots }) => [
-    'project:' + id, { key: 'project:' + id, name, roots: roots ?? [], threads: [] },
+  const [catalog, threads] = await Promise.all([readCatalog(codex), codex.listThreads()]);
+  const projects = new Map(catalog.projects.map(({ id, name, roots }) => [
+    'project:' + id, { key: 'project:' + id, name, roots: roots ?? [], canCreateThread: true, threads: [] },
   ]));
-  if (threads.some(thread => thread.standalone)) {
-    projects.set('standalone', { key: 'standalone', name: '无项目对话', roots: [], threads: [] });
-  }
   const roots = [...projects.values()].flatMap(project => project.roots.map(root => ({
     path: pathKey(root), project,
   }))).filter(entry => entry.path).sort((a, b) => b.path.length - a.path.length);
   for (const thread of threads) {
     const cwd = pathKey(thread.cwd);
-    let project = thread.standalone ? projects.get('standalone') : projects.get('project:' + thread.projectId);
-    if (!project) {
+    let project;
+    if (thread.projectId) {
+      // An explicit membership survives in old histories after the project is
+      // removed. It takes precedence even when a new project reuses the path.
+      project = projects.get('project:' + thread.projectId);
+    } else if (!thread.standalone) {
       project = roots.find(root => cwd === root.path ||
         cwd.startsWith(root.path.endsWith('/') ? root.path : root.path + '/'))?.project;
     }
     if (!project) {
-      const key = 'cwd:' + cwd;
+      const standalone = !thread.projectId && thread.standalone === true;
+      if (catalog.authoritative && !standalone) continue;
+      const key = standalone ? 'standalone' : 'history';
       if (!projects.has(key)) {
-        projects.set(key, { key, name: defaultProjectName(thread.cwd), roots: [thread.cwd], threads: [] });
+        const name = standalone ? '无项目对话' : '历史对话';
+        projects.set(key, { key, name, roots: [], canCreateThread: false, threads: [] });
       }
       project = projects.get(key);
     }

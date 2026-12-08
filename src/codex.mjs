@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { posix, win32 } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -82,8 +82,7 @@ function summarizeTurn(turn) {
 function methodUnavailable(error, method) {
   if (error.code === -32601) return true;
   // Some Codex versions reject unknown requests while decoding their method enum.
-  if (method) return error.code === -32600 && error.message.startsWith('Invalid request: unknown variant `' + method + '`');
-  return /unknown method|method not found|unsupported method/i.test(error.message);
+  return error.code === -32600 && error.message.startsWith('Invalid request: unknown variant `' + method + '`');
 }
 
 function serverRequestResponse(method) {
@@ -403,14 +402,24 @@ export class CodexClient {
     return data;
   }
 
-  async listProjects() {
+  async projectCatalog() {
     try {
       const projects = await this.pages('project/list', { limit: 100 });
-      return projects.map(projectMetadata);
+      return { projects: projects.map(projectMetadata), authoritative: true };
     } catch (error) {
-      if (methodUnavailable(error)) return [];
+      if (methodUnavailable(error, 'project/list')) return { projects: [], authoritative: false };
       throw error;
     }
+  }
+
+  async listProjects() {
+    return (await this.projectCatalog()).projects;
+  }
+
+  async projectForThread(projectId) {
+    const { project } = await this.request('project/read', { projectId });
+    if (project?.id !== projectId) throw new Error('所选项目已不可用，请重新选择项目。');
+    return { roots: project.roots.map(root => root.path), nativeId: project.id };
   }
 
   async createProject({ name, path }) {
@@ -457,23 +466,15 @@ export class CodexClient {
   }
 
   async createThread({ projectId, cwd, model } = {}) {
-    await this.connect();
-    const standalone = !projectId && !cwd;
-    if (standalone) {
-      const { platformFamily, codexHome } = this.serverInfo;
-      if (!codexHome) throw new Error('此 Codex 服务没有报告用于创建独立对话的工作目录。');
-      const paths = platformFamily === 'windows' ? win32 : posix;
-      cwd = paths.join(codexHome, 'codex-proxy-chats', randomUUID());
-    } else if (projectId && !cwd) {
-      const { project } = await this.request('project/read', { projectId });
-      cwd = project.roots[0]?.path;
-      if (!cwd) throw new Error('所选项目没有工作目录。');
-    }
+    if (typeof projectId !== 'string' || !projectId.trim()) throw new Error('请先创建或选择项目，再在项目中新建对话。');
+    const { roots, nativeId } = await this.projectForThread(projectId);
+    if (!roots.length) throw new Error('所选项目没有工作目录。');
+    if (cwd != null && !roots.includes(cwd)) throw new Error('工作目录不属于所选项目，请重新选择项目。');
+    cwd ??= roots[0];
     const access = await this.newThreadAccess(cwd);
-    if (standalone) await this.request('fs/createDirectory', { path: cwd, recursive: true });
     const started = await this.request('thread/start', {
-      cwd, ...(projectId ? { projectId } : {}), ...(model ? { model } : {}),
-      historyMode: 'paginated', threadSource: standalone ? 'codex-proxy-standalone' : 'codex-proxy',
+      cwd, ...(nativeId ? { projectId: nativeId } : {}), ...(model ? { model } : {}),
+      historyMode: 'paginated', threadSource: 'codex-proxy',
       ...access.start,
     });
     const { thread } = started;
@@ -485,7 +486,7 @@ export class CodexClient {
       // would revert to server defaults when the first turn resumes after a restart.
       await this.request('thread/name/set', { threadId: thread.id, name: '新对话' });
       await this.request('thread/settings/update', { threadId: thread.id, ...access.saved });
-      return metadata({ ...thread, name: '新对话' });
+      return metadata({ ...thread, projectId, name: '新对话' });
     } catch (error) {
       const reason = methodUnavailable(error, 'thread/settings/update') ? '此 Codex 服务不支持持久保存新对话的权限，请升级该连接上的 Codex。' : error.message;
       let archived = false;
@@ -504,9 +505,21 @@ export class CodexClient {
 
   async listThreads() {
     const threads = await this.pages('thread/list', {
-      limit: 100, sortKey: 'updated_at', modelProviders: [], currentAccountOnly: true,
+      limit: 100, sortKey: 'updated_at', modelProviders: [], currentAccountOnly: true, archived: false,
     });
     return threads.map(metadata);
+  }
+
+  async archivedThreadIds(ids) {
+    const matches = new Set();
+    for (let i = 0; i < ids.length; i += 100) {
+      const batch = ids.slice(i, i + 100);
+      const archived = await this.pages('thread/list', {
+        limit: 100, archived: true, modelProviders: [], currentAccountOnly: true, includedThreadIds: batch,
+      });
+      for (const thread of archived) if (batch.includes(thread.id)) matches.add(thread.id);
+    }
+    return matches;
   }
 
   async listModels() {

@@ -380,11 +380,12 @@ function renderOverview() {
       if (!data.connected) throw new Error(data.error || '请确认本机 Codex CLI 可用，再点击刷新。');
       projects=Array.isArray(data.projects)?data.projects:[];
       loaded=true; problem='';
+      const projectCount=data.projectCount ?? projects.filter(p=>p.id?.startsWith('project:')).length;
       const threads=projects.flatMap(p=>Array.isArray(p.threads)?p.threads:[]);
-      byId('projects-count').textContent=String(projects.length);
+      byId('projects-count').textContent=String(projectCount);
       byId('chats-count').textContent=String(threads.length);
       byId('active-count').textContent=String(threads.filter(t=>statusInfo(t.status)[1]==='busy').length);
-      byId('overview-status').textContent='已读取 '+projects.length+' 个项目，'+threads.length+' 个对话。';
+      byId('overview-status').textContent='已读取 '+projectCount+' 个项目，'+threads.length+' 个对话。';
     } catch (e) {
       problem=e.message;
       for (const id of ['projects-count','chats-count','active-count']) byId(id).textContent='—';

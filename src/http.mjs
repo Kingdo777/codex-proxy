@@ -109,7 +109,8 @@ export async function overview(codex) {
     id: key, name, path: roots.find(Boolean) || '',
     threads: threads.map(({ id, title, status, updatedAt }) => ({ id, title, status, updatedAt }))
   }));
-  return { connected: true, projects };
+  const projectCount = projects.filter(project => project.id.startsWith('project:')).length;
+  return { connected: true, projects, projectCount };
 }
 
 export function adminServer({ store, codex, callbackOrigin, worker, updater }) {
