@@ -64,7 +64,7 @@ function host(name) {
   return { api, projects, threads, turns, writes };
 }
 
-function fixture() {
+function fixture(getDefaultScene = () => 'pc') {
   const local = host('本地'), remote = host('远程');
   const sessions = new Map();
   const messages = [];
@@ -75,10 +75,10 @@ function fixture() {
     forConnection: id => ({ local, remote }[id].api),
   };
   const handler = createChatHandler({
-    codex,
+    codex, getDefaultScene,
     getSession: id => sessions.get(id),
     saveSession: (id, value) => sessions.set(id, structuredClone(value)),
-    send: (id, text) => messages.push({ id, text }),
+    send: (id, text, scene) => messages.push({ id, text, scene }),
     sendProgress: (id, text) => notices.push({ id, text }),
     runPrompt: operation => operation(),
   });
@@ -86,7 +86,8 @@ function fixture() {
     await handler({ text, sessionId });
     const result = messages.at(-1);
     assert.equal(result.id, sessionId);
-    assert.match(result.text, /\n\n---\n\n\*\*可输入 · [^\r\n]+\*\*\n\n\| 输入 \| 操作 \|\n\| --- \| --- \|\n/);
+    if (result.scene === 'mobile') assert.doesNotMatch(menu(result.text), /\| 输入 \| 操作 \|/);
+    else assert.match(result.text, /\n\n---\n\n\*\*可输入 · [^\r\n]+\*\*\n\n\| 输入 \| 操作 \|\n\| --- \| --- \|\n/);
     return result.text;
   }
   async function sequence(inputs) {
@@ -99,13 +100,29 @@ function fixture() {
 
 const menu = text => text.slice(text.lastIndexOf('\n\n---\n\n'));
 
+test('a conversation scene keeps the selected thread and can follow the desktop default again', async () => {
+  let defaultScene = 'pc';
+  const f = fixture(() => defaultScene);
+  await f.sequence(['2','1','1']);
+  const mobile = await f.sequence(['/scene','2']);
+  assert.match(mobile, /当前显示场景：手机/);
+  assert.doesNotMatch(mobile, /对话状态：|所在主机|本机 Codex/);
+  assert.equal(f.sessions.get('test').stack.at(-1).thread.id, 't');
+  assert.match(await f.send('00', 'second'), /\| 输入 \| 操作 \|/);
+  defaultScene = 'mobile';
+  assert.match(await f.sequence(['/scene','3']), /手机（跟随默认设置）/);
+  defaultScene = 'pc';
+  assert.match(await f.send('1'), /对话状态：/);
+  assert.deepEqual(f.local.writes, []);
+});
+
 test('a single GFM menu table preserves numeric choices, free-text actions and separate return rows', async () => {
   const f = fixture();
   const main = await f.send('00');
   const tableLines = text => menu(text).split('\n\n').at(-1).split('\n');
   const headings = ['| 输入 | 操作 |', '| --- | --- |'];
   const navigation = ['| `0` | 返回上一级 |', '| `00` | 主菜单 |'];
-  assert.deepEqual(tableLines(main), [...headings, '| `1` | 最近对话 |', '| `2` | 选择对话 |', '| `3` | 新对话 |']);
+  assert.deepEqual(tableLines(main), [...headings, '| `1` | 最近对话 |', '| `2` | 选择对话 |', '| `3` | 新对话 |', '| `4` | 显示场景 |']);
   const state = f.sessions.get('test');
   for (const [screen, freeInput] of [
     ['talk', '| 文字 | 继续对话，生成中可追加提示 |'],

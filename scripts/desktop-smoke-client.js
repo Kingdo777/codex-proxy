@@ -77,7 +77,7 @@
         const headings=[...(table?.tHead?.rows[0]?.cells || [])].map(cell=>cell.textContent);
         if (headings.join('|')!=='输入|操作') return false;
         const rows=table.tBodies[0]?.rows;
-        const labels=['最近对话','选择对话','新对话'];
+        const labels=['最近对话','选择对话','新对话','显示场景'];
         return rows?.length===labels.length && labels.every((label,i)=>rows[i].cells.length===2 &&
           rows[i].cells[0].querySelector('code')?.textContent===String(i+1) && rows[i].cells[1].textContent===label);
       }));

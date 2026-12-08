@@ -33,6 +33,9 @@ export class Store {
         id INTEGER PRIMARY KEY CHECK (id=1), url TEXT NOT NULL DEFAULT '',
         appId TEXT NOT NULL DEFAULT '', token TEXT NOT NULL DEFAULT '', secret TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS chat_preferences (
+        id INTEGER PRIMARY KEY CHECK (id=1), defaultScene TEXT NOT NULL CHECK (defaultScene IN ('pc','mobile'))
+      );
       CREATE TABLE IF NOT EXISTS sessions (
         account TEXT NOT NULL, sessionId TEXT NOT NULL, state TEXT NOT NULL,
         PRIMARY KEY (account, sessionId)
@@ -50,7 +53,8 @@ export class Store {
       );
       CREATE TABLE IF NOT EXISTS simulator_messages (
         id INTEGER PRIMARY KEY, sessionId TEXT NOT NULL,
-        role TEXT NOT NULL CHECK (role IN ('user','assistant')), text TEXT NOT NULL, createdAt INTEGER NOT NULL
+        role TEXT NOT NULL CHECK (role IN ('user','assistant')), text TEXT NOT NULL, createdAt INTEGER NOT NULL,
+        scene TEXT NOT NULL DEFAULT 'pc' CHECK (scene IN ('pc','mobile'))
       );
       CREATE TABLE IF NOT EXISTS outbox (
         id INTEGER PRIMARY KEY, account TEXT NOT NULL, sessionId TEXT NOT NULL,
@@ -64,11 +68,22 @@ export class Store {
     if (!this.db.prepare('PRAGMA table_info(outbox)').all().some(column => column.name === 'remainder')) {
       this.db.exec("ALTER TABLE outbox ADD COLUMN remainder TEXT NOT NULL DEFAULT '[]'");
     }
+    if (!this.db.prepare('PRAGMA table_info(simulator_messages)').all().some(column => column.name === 'scene')) {
+      this.db.exec("ALTER TABLE simulator_messages ADD COLUMN scene TEXT NOT NULL DEFAULT 'pc' CHECK (scene IN ('pc','mobile'))");
+    }
     this.db.prepare('INSERT OR IGNORE INTO settings(id,secret) VALUES(1,?)').run(randomBytes(32).toString('hex'));
   }
 
   settings() {
     return this.db.prepare('SELECT url,appId,token,secret FROM settings WHERE id=1').get();
+  }
+
+  defaultScene() {
+    return this.db.prepare('SELECT defaultScene FROM chat_preferences WHERE id=1').get()?.defaultScene ?? 'pc';
+  }
+
+  saveDefaultScene(scene) {
+    this.db.prepare('INSERT INTO chat_preferences(id,defaultScene) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET defaultScene=excluded.defaultScene').run(scene);
   }
 
   saveSettings({ url, appId, token }) {
@@ -90,17 +105,18 @@ export class Store {
     }
   }
 
-  recordSimulatorMessage(sessionId, role, text) {
-    this.db.prepare('INSERT INTO simulator_messages(sessionId,role,text,createdAt) VALUES(?,?,?,?)')
-      .run(sessionId, role, text, Date.now());
+  recordSimulatorMessage(sessionId, role, text, scene = 'pc') {
+    this.db.prepare('INSERT INTO simulator_messages(sessionId,role,text,createdAt,scene) VALUES(?,?,?,?,?)')
+      .run(sessionId, role, text, Date.now(), scene);
   }
 
   simulatorMessages(sessionId, after = 0) {
-    const messages = this.db.prepare(`SELECT id,role,text,createdAt FROM simulator_messages
+    const messages = this.db.prepare(`SELECT id,role,text,createdAt,scene FROM simulator_messages
       WHERE sessionId=? AND id>? ORDER BY id LIMIT 101`).all(sessionId, after);
     const pending = Boolean(this.db.prepare('SELECT 1 FROM inbox WHERE account=? AND sessionId=? LIMIT 1')
       .get(SIMULATOR_ACCOUNT, sessionId));
-    return { messages: messages.slice(0, 100).map(row => ({ ...row })), hasMore: messages.length > 100, pending };
+    return { messages: messages.slice(0, 100).map(({ scene, ...row }) =>
+      row.role === 'assistant' ? { ...row, scene } : row), hasMore: messages.length > 100, pending };
   }
 
   pending(account, limit) {
@@ -170,9 +186,9 @@ export class Store {
     });
   }
 
-  addReply(job, text) {
+  addReply(job, text, scene) {
     if (job.account === SIMULATOR_ACCOUNT) {
-      this.recordSimulatorMessage(job.sessionId, 'assistant', text);
+      this.recordSimulatorMessage(job.sessionId, 'assistant', text, scene ?? this.defaultScene());
     } else {
       this.db.prepare('INSERT INTO outbox(account,sessionId,text) VALUES(?,?,?)').run(job.account, job.sessionId, text);
     }
@@ -192,7 +208,10 @@ export class Store {
   finishJob(job, state, replies) {
     this.transaction(() => {
       this.saveSession(job, state);
-      for (const text of replies) this.addReply(job, text);
+      for (const reply of replies) {
+        if (typeof reply === 'string') this.addReply(job, reply);
+        else this.addReply(job, reply.text, reply.scene);
+      }
       this.db.prepare('DELETE FROM inbox WHERE id=?').run(job.id);
     });
   }
@@ -201,7 +220,7 @@ export class Store {
     // A turn might already have reached Codex before the process stopped.
     for (const job of this.db.prepare('SELECT * FROM inbox WHERE running<>0 ORDER BY id').all()) {
       const state = this.session(job.account, job.sessionId);
-      this.finishJob(job, undefined, [formatReply('**代理已重启**\n\n上一条消息的处理结果待确认。可以进入对话查看记录。', state)]);
+      this.finishJob(job, undefined, [formatReply('**代理已重启**\n\n上一条消息的处理结果待确认。可以进入对话查看记录。', state, this.defaultScene())]);
     }
   }
 

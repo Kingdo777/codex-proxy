@@ -1,6 +1,10 @@
 import { validateHeaderValue } from 'node:http';
 import { accountKey, SIMULATOR_ACCOUNT } from './store.mjs';
-import { createChatHandler, withMenu } from './chat.mjs';
+import { createChatHandler, effectiveScene, withMenu } from './chat.mjs';
+
+function menuReply(body, state, defaultScene) {
+  return {text:withMenu(body, state, defaultScene), scene:effectiveScene(state, defaultScene)};
+}
 
 export function parseSettings(body, previous) {
   if (typeof body.url !== 'string' || typeof body.appId !== 'string') throw new Error('请填写机器人 URL 和 APP ID。');
@@ -83,7 +87,7 @@ export class OfficeWorker {
   }
 
   start() {
-    this.store.recover(withMenu);
+    this.store.recover(menuReply);
     this.timer = setInterval(() => this.tick(), 1000);
     this.tick();
   }
@@ -132,9 +136,14 @@ export class OfficeWorker {
   async runJob(job, waiting) {
     let state;
     const replies = [];
+    const getSession = () => this.store.session(job.account, job.sessionId);
+    const getDefaultScene = () => this.store.defaultScene();
+    const currentState = () => waiting.has(job.id) ? getSession() : state ?? getSession();
+    const replyScene = scene => scene ?? effectiveScene(currentState(), getDefaultScene());
     const handler = createChatHandler({
       codex: this.codex,
-      getSession: () => this.store.session(job.account, job.sessionId),
+      getSession,
+      getDefaultScene,
       saveSession: (_id, updated) => { state = updated; },
       runPrompt: operation => {
         if (waiting.size >= CONCURRENCY) throw new Error('同时生成的对话已满，请稍后再发送。');
@@ -143,13 +152,13 @@ export class OfficeWorker {
         this.schedule();
         return operation();
       },
-      sendProgress: (_id, text) => { this.store.addReply(job, text); this.schedule(); },
-      send: (_id, text) => { replies.push(text); }
+      sendProgress: (_id, text, scene) => { this.store.addReply(job, text, replyScene(scene)); this.schedule(); },
+      send: (_id, text, scene) => { replies.push({text, scene:replyScene(scene)}); }
     });
     try {
       await handler({ sessionId: job.sessionId, text: job.text });
     } catch {
-      replies.push(withMenu('处理消息时遇到错误。', this.store.session(job.account, job.sessionId)));
+      replies.push(menuReply('处理消息时遇到错误。', currentState(), getDefaultScene()));
     }
     this.store.finishJob(job, waiting.has(job.id) ? undefined : state, replies);
   }

@@ -225,6 +225,7 @@ function renderSimulator() {
   function renderMessage(message) {
     const mine=message.role==='user';
     const row=make('article','sim-message'+(mine?' mine':''));
+    row.dataset.scene=message.scene==='mobile'?'mobile':'pc';
     const header=make('div','sim-byline'), timestamp=new Date(message.createdAt);
     const time=make('time');
     if (Number.isFinite(timestamp.getTime())) {

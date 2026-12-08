@@ -1,3 +1,5 @@
+import { codexErrorText } from './codex-error.mjs';
+
 const liveStates = new Map([['active', '进行中'], ['idle', '空闲'], ['systemError', '系统错误']]);
 const turnStates = new Map([['completed', '已完成'], ['interrupted', '已中断'], ['failed', '失败']]);
 const unconfirmed = '记录未确认结束';
@@ -48,7 +50,7 @@ async function recentOnHost(connections, host, needed) {
       for (const thread of batch.threads) {
         if (threadIds.has(thread.id)) continue;
         threadIds.add(thread.id);
-        chats.push({ ...thread, connectionId: host.id, connectionKind:host.kind, host: host.name });
+        chats.push({ ...thread, connectionId: host.id, connectionKind:host.kind, locationName:host.locationName, host: host.name });
         if (chats.length === needed) break;
       }
       cursor = batch.nextCursor;
@@ -62,30 +64,42 @@ async function recentOnHost(connections, host, needed) {
   }
 }
 
-async function fillRecentStatuses(chats, clients) {
-  const pending = chats.filter(chat => liveState(chat) === 'notLoaded' && !chat.lastTurnStatus &&
-    !chat.turns?.at(-1)?.status && clients.get(chat.connectionId)?.lastTurnStatuses);
-  const groups = [...Map.groupBy(pending, chat => chat.connectionId)];
-  // Preserve the merged page order. A slow host cannot occupy every status-read slot.
-  for (let start = 0; start < groups.length; start += 4) {
-    await Promise.allSettled(groups.slice(start, start + 4).map(async ([id, rows]) => {
-      const client = clients.get(id);
-      for (let offset = 0; offset < rows.length; offset += 32) {
-        const batch = rows.slice(offset, offset + 32);
-        const byId = new Map((await client.lastTurnStatuses(batch)).map(row => [row.id, row]));
-        for (const row of batch) {
-          const update = byId.get(row.id);
-          if (update?.lastTurnStatus) {
-            row.lastTurnStatus = update.lastTurnStatus;
-            row.lastTurnCompletedAt = update.lastTurnCompletedAt ?? null;
-          }
+export async function hydrateListErrors(client, threads, includeErrors = true) {
+  if (!client?.lastTurnStatuses) return threads;
+  const pending = threads.filter(t => (liveState(t) === 'notLoaded' && !t.lastTurnStatus && !t.turns?.at(-1)?.status) ||
+    (includeErrors && hasListError(t) && !listError(t)));
+  // The native read asks for one turn header, including its error, with no items.
+  // It is cached and bounded at the connection; legacy hosts need no full-history fallback here.
+  for (let offset = 0; offset < pending.length; offset += 32) {
+    const batch = pending.slice(offset, offset + 32);
+    let byId;
+    try { byId = new Map((await client.lastTurnStatuses(batch)).map(t => [t.id, t])); }
+    catch { continue; }
+    for (const row of batch) {
+      const update = byId.get(row.id);
+      if (update?.lastTurnStatus) {
+        row.lastTurnStatus = update.lastTurnStatus;
+        row.lastTurnCompletedAt = update.lastTurnCompletedAt ?? null;
+        if (includeErrors) {
+          row.lastTurnId = update.lastTurnId ?? null;
+          row.lastTurnError = codexErrorText(update.lastTurnError) || null;
         }
       }
-    }));
+      if (includeErrors && update?.systemErrorMessage && liveState(row) === 'systemError') row.systemErrorMessage = codexErrorText(update.systemErrorMessage);
+    }
+  }
+  return threads;
+}
+
+async function fillRecentStatuses(chats, clients, scene) {
+  const groups = [...Map.groupBy(chats, chat => chat.connectionId)];
+  // Preserve the merged page order. A slow host cannot occupy every status-read slot.
+  for (let start = 0; start < groups.length; start += 4) {
+    await Promise.allSettled(groups.slice(start, start + 4).map(([id, rows]) => hydrateListErrors(clients.get(id), rows, scene === 'mobile')));
   }
 }
 
-export async function loadRecentChats(connections, page = 1, pageSize = 8) {
+export async function loadRecentChats(connections, page = 1, pageSize = 8, scene = 'pc') {
   const end = page * pageSize;
   if (!Number.isSafeInteger(page) || page < 1 || !Number.isSafeInteger(pageSize) || pageSize < 1 ||
       !Number.isSafeInteger(end + 1)) throw new Error('最近对话的页码或每页条数无效。');
@@ -99,7 +113,7 @@ export async function loadRecentChats(connections, page = 1, pageSize = 8) {
   all.sort((a, b) => recency(b) - recency(a) ||
     (a.connectionId < b.connectionId ? -1 : a.connectionId > b.connectionId ? 1 : 0));
   const chats = all.slice(end - pageSize, end);
-  await fillRecentStatuses(chats, new Map(hosts.map((host, i) => [host.id, results[i].client])));
+  await fillRecentStatuses(chats, new Map(hosts.map((host, i) => [host.id, results[i].client])), scene);
   return {
     chats,
     hasMore: all.length > end,
@@ -164,6 +178,42 @@ export function threadStatus(thread) {
   return liveState(thread) === 'notLoaded' ? '未加载' : '未接入';
 }
 
+export function hasListError(thread) {
+  const live = liveState(thread);
+  if (live === 'active') return false;
+  if (live === 'systemError') return true;
+  const latest = thread.turns?.at(-1);
+  const last = latest?.status ?? thread.lastTurnStatus;
+  return last === 'failed' || (last === 'interrupted' && turnStatus(thread, latest) !== unconfirmed);
+}
+
+function turnError(turn) {
+  return codexErrorText(turn?.errorMessage || turn?.error);
+}
+
+function latestError(thread, turn) {
+  const saved = !turn || (turn.id && turn.id === thread.lastTurnId) ? codexErrorText(thread.lastTurnError) : '';
+  return turnError(turn) || saved;
+}
+
+export function listError(thread) {
+  if (!hasListError(thread)) return '';
+  if (liveState(thread) === 'systemError') {
+    const status = typeof thread.status === 'object' ? thread.status : null;
+    const error = codexErrorText(thread.systemErrorMessage || status?.error || thread.error || status);
+    if (error) return error;
+  }
+  const turn = thread.turns?.at(-1);
+  const status = turn?.status ?? thread.lastTurnStatus;
+  if (!['failed','interrupted'].includes(status)) return '';
+  return latestError(thread, turn);
+}
+
+function errorSection(message) {
+  const text = message ? message.split('\n').map(line => markdownLabel(line, Infinity)).join('  \n') : 'Codex 未提供具体错误信息。';
+  return '**错误信息**\n\n' + text;
+}
+
 function turnStatus(thread, turn) {
   const status = turn?.status ?? thread.lastTurnStatus;
   const live = liveState(thread);
@@ -188,15 +238,18 @@ export function contextUsageLine(usage) {
   return '上下文：' + used + ' / ' + tokenCount.format(usage.limit) + ' tokens（' + percent + '%）';
 }
 
-export function statusOf(thread, model) {
+export function statusOf(thread, model, scene = 'pc') {
   const turn = thread.turns?.at(-1);
   const threadState = threadStatus(thread);
   const turnState = turnStatus(thread, turn);
-  const lines = ['**' + titleOf(thread) + '**', '---', '对话状态：' + threadState, contextUsageLine(thread.contextUsage)];
+  const lines = ['**' + titleOf(thread) + '**', '---'];
+  if (scene !== 'mobile') lines.push('对话状态：' + threadState);
+  lines.push(contextUsageLine(thread.contextUsage));
+  if (scene === 'mobile' && hasListError(thread)) lines.push(errorSection(listError(thread)));
   const compaction = compactionStates.get(thread.compactionStatus);
   if (compaction) lines.push('上下文压缩：' + compaction);
-  if (liveStates.has(liveState(thread)) && turnState && turnState !== threadState) lines.push('最近一轮：' + turnState);
-  if (threadState === unconfirmed) lines.push('可在运行这条对话的 Codex 窗口查看进展，或稍后再次查看记录。');
+  if (scene !== 'mobile' && liveStates.has(liveState(thread)) && turnState && turnState !== threadState) lines.push('最近一轮：' + turnState);
+  if (scene !== 'mobile' && threadState === unconfirmed) lines.push('可在运行这条对话的 Codex 窗口查看进展，或稍后再次查看记录。');
   if (thread.model) lines.push('对话模型：' + markdownLabel(thread.model));
   if (model && model !== thread.model) lines.push('下次续聊模型：' + markdownLabel(model));
   if (turn?.userText) lines.push('**任务**\n' + markdownLabel(turn.userText, 450));
@@ -207,14 +260,17 @@ export function statusOf(thread, model) {
   return lines.join('\n\n');
 }
 
-export async function readHistory(codex, id, arg) {
+export async function readHistory(codex, id, arg, scene = 'pc') {
   const page = arg ? Number(arg) : 1;
   if ((arg && !/^[1-9]\d*$/.test(arg)) || !Number.isSafeInteger(page + 1)) {
     throw new Error('发送 **记录** 阅读最近一轮，或 **记录 2** 阅读上一轮。');
   }
   const thread = await codex.getThread(id, { limit: page + 1, includeContextUsage: page === 1 });
   const turns = thread.turns ?? [];
-  if (!turns.length) return { body: '**' + titleOf(thread) + '**\n\n---\n\n暂无对话记录。', older: false, newer: false };
+  if (!turns.length) {
+    const error = scene === 'mobile' && liveState(thread) === 'systemError' ? '\n\n' + errorSection(listError(thread)) : '';
+    return { body: '**' + titleOf(thread) + '**\n\n---\n\n暂无对话记录。' + error, older: false, newer: false };
+  }
   if (page > turns.length) throw new Error('这条对话只有 ' + turns.length + ' 轮记录。');
   const turn = turns[turns.length - page];
   const sections = ['**' + titleOf(thread) + ' · ' + (page === 1 ? '最近一轮' : '倒数第 ' + page + ' 轮') + '**'];
@@ -222,11 +278,16 @@ export async function readHistory(codex, id, arg) {
   if (turn.userText) content.push('**你**\n\n' + closeCodeFence(turn.userText));
   if (turn.liveText || turn.assistantText) content.push((turn.liveTextPartial ? '**Codex · 接入后生成的片段**' : '**Codex**') + '\n\n' + closeCodeFence(turn.liveText || turn.assistantText));
   if (!turn.assistantText && turn.progress) content.push('**进展**\n\n' + closeCodeFence(turn.progress));
+  if (scene === 'mobile') {
+    const failure = turn.status === 'failed' || (turn.status === 'interrupted' &&
+      (Number.isFinite(turn.completedAt) || turnError(turn) || (page === 1 && turnStatus(thread, turn) !== unconfirmed)));
+    if (failure) content.push(errorSection(page === 1 ? latestError(thread, turn) : turnError(turn)));
+  }
   if (content.length) sections.push(content.join('\n\n'));
   const status = page === 1 && turnStatus(thread, turn);
   if (page === 1) {
     const latest = [];
-    if (status) latest.push('本轮状态：' + status);
+    if (status && scene !== 'mobile') latest.push('本轮状态：' + status);
     if (thread.contextUsage) latest.push(contextUsageLine(thread.contextUsage));
     if (latest.length) sections.push(latest.join('\n\n'));
   }

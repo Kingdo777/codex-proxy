@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { posix, win32 } from 'node:path';
 import { createInterface } from 'node:readline';
+import { codexErrorText } from './codex-error.mjs';
 import app from '../package.json' with { type: 'json' };
 
 // Desktop lists interactive threads from the current account's state index.
@@ -62,10 +63,19 @@ for line in reversed(lines):
         print(json.dumps([(info.get('last_token_usage') or {}).get('total_tokens'), info.get('model_context_window')]))
         break`;
 
-function lastTurnFields(turn, empty = false) {
+function turnErrorMessage(turn, observedError) {
+  if (turn?.status !== 'failed' && turn?.status !== 'interrupted') return null;
+  const detail = codexErrorText(turn.error) || codexErrorText(turn.errorMessage);
+  if (!detail || observedError?.startsWith(detail + '\n')) return observedError || null;
+  return detail;
+}
+
+function lastTurnFields(turn, empty = false, observedError = '') {
   return {
+    lastTurnId: turn?.id ?? null,
     lastTurnStatus: turnStates.has(turn?.status) ? turn.status : empty ? 'empty' : null,
     lastTurnCompletedAt: Number.isFinite(turn?.completedAt) ? turn.completedAt : null,
+    lastTurnError: turnErrorMessage(turn, observedError),
   };
 }
 
@@ -114,7 +124,7 @@ function visibleDraft(turn, stream) {
   } : {};
 }
 
-function summarizeTurn(turn) {
+function summarizeTurn(turn, observedError = '') {
   const items = turn.items || [];
   const agentItems = items.filter(item => item.type === 'agentMessage' && item.text);
   const answer = agentItems.findLast(item => item.phase === 'final_answer')
@@ -126,10 +136,12 @@ function summarizeTurn(turn) {
     webSearch: '搜索网页', contextCompaction: '压缩上下文',
   };
   const lastTool = items.findLast(item => Object.hasOwn(activities, item.type));
+  const errorMessage = turnErrorMessage(turn, observedError);
   return {
     id: turn.id,
     status: turn.status,
     ...(Number.isFinite(turn.completedAt) ? { completedAt: turn.completedAt } : {}),
+    ...(errorMessage && { errorMessage }),
     userText: items.filter(item => item.type === 'userMessage').flatMap(item =>
       item.content.filter(part => part.type === 'text').map(part => part.text)).join('\n'),
     assistantText: answer?.text || '',
@@ -206,12 +218,17 @@ class TurnTracker {
     } else if (method === 'error' && !params.willRetry) {
       // Codex can report recoverable item failures. The terminal turn status
       // decides whether the overall request succeeded.
-      this.errorMessage = params.error?.message;
+      this.errorMessage = codexErrorText(params.error?.message) || this.errorMessage;
+      this.publicError = codexErrorText(params.error) || this.publicError;
     } else if (method === 'turn/completed') {
       const turn = params.turn;
       if (turn.status === 'completed') this.resolve(summarizeTurn(turn).assistantText || this.answer);
-      else this.reject(new Error(turn.error?.message || this.errorMessage
-        || (turn.status === 'interrupted' ? '本轮对话已中断。' : 'Codex 未能完成本轮对话。')));
+      else {
+        const error = new Error(codexErrorText(turn.error?.message) || this.errorMessage ||
+          (turn.status === 'interrupted' ? '本轮对话已中断。' : 'Codex 未能完成本轮对话。'));
+        error.publicMessage = turnErrorMessage(turn, this.publicError) || error.message;
+        this.reject(error);
+      }
     }
   }
 
@@ -244,6 +261,8 @@ export class CodexClient {
     this.liveOutput = new Map();
     this.recentTurns = new Map();
     this.statusRequests = new Map();
+    this.turnErrors = new Map();
+    this.systemErrors = new Map();
     this.explicitDefaultNames = new Set();
     this.usage = new Map();
     this.usageReads = new Map();
@@ -256,6 +275,8 @@ export class CodexClient {
     const name = thread.name?.trim();
     const explicit = thread.name === '新对话' && this.explicitDefaultNames.has(thread.id);
     const placeholder = name === '新对话' && thread.threadSource?.startsWith('codex-proxy') && !explicit;
+    const status = thread.status?.type || (typeof thread.status === 'string' ? thread.status : 'notLoaded');
+    if (status === 'active' || status === 'idle') this.systemErrors.delete(thread.id);
     return {
       id: thread.id,
       title: (placeholder && preview) || name || preview || '未命名对话',
@@ -263,10 +284,13 @@ export class CodexClient {
       projectId: thread.projectId || null,
       ...(!thread.projectId && thread.threadSource === 'codex-proxy-standalone' ? { standalone: true } : {}),
       model: thread.model || null,
-      status: thread.status?.type || (typeof thread.status === 'string' ? thread.status : 'notLoaded'),
+      status,
       updatedAt: thread.updatedAt,
       // thread/list omits history and returns turns:[] even for existing work.
-      ...lastTurnFields(thread.turns?.at(-1)),
+      ...lastTurnFields(thread.turns?.at(-1), false, this.observedError(thread.id, thread.turns?.at(-1)?.id)),
+      ...(status === 'systemError' && { systemErrorMessage:codexErrorText(thread.status?.error || thread.error ||
+        (typeof thread.status === 'object' ? thread.status : null)) ||
+        this.systemErrors.get(thread.id) || null }),
     };
   }
 
@@ -364,6 +388,7 @@ export class CodexClient {
     this.usageReads.clear();
     this.observers.clear();
     this.liveOutput.clear();
+    this.systemErrors.clear();
     for (const pending of this.statusRequests.values()) pending.outdated = true;
     this.recentTurns.clear();
     this.turnListUnavailable = false;
@@ -404,6 +429,10 @@ export class CodexClient {
 
   peekContextUsage(threadId) {
     return this.usage.get(threadId)?.value ?? null;
+  }
+
+  observedError(threadId, turnId) {
+    return turnId ? this.turnErrors.get(JSON.stringify([threadId, turnId])) : '';
   }
 
   rememberUsage(threadId, value, turnId, updatedAt) {
@@ -496,12 +525,35 @@ export class CodexClient {
   trackStream(method, params) {
     const { threadId, turnId, item, itemId, delta } = params;
     if (!threadId) return;
+    if (method === 'error' || method === 'turn/completed') {
+      const id = turnId || params.turn?.id;
+      if (id) {
+        const key = JSON.stringify([threadId, id]);
+        if (method === 'turn/completed' && params.turn.status === 'completed') this.turnErrors.delete(key);
+        else if (!params.willRetry) {
+          const message = codexErrorText(method === 'error' ? params.error : params.turn.error);
+          if (message && !this.turnErrors.get(key)?.startsWith(message + '\n')) {
+            this.turnErrors.set(key, message);
+            if (this.turnErrors.size > 512) this.turnErrors.delete(this.turnErrors.keys().next().value);
+            this.recentTurns.delete(threadId);
+          }
+        }
+      }
+    }
+    if (method === 'turn/started') this.systemErrors.delete(threadId);
     if (method === 'turn/started' || method === 'turn/completed' || method === 'thread/status/changed') {
       this.recentTurns.delete(threadId);
       const pending = this.statusRequests.get(threadId);
       if (pending) pending.outdated = true;
     }
     if (method === 'thread/status/changed') {
+      if (params.status.type === 'systemError') {
+        const message = codexErrorText(params.status.error || params.status);
+        if (message) {
+          this.systemErrors.set(threadId, message);
+          if (this.systemErrors.size > 512) this.systemErrors.delete(this.systemErrors.keys().next().value);
+        }
+      } else this.systemErrors.delete(threadId);
       if (params.status.type === 'active' && this.viewed.has(threadId)) this.observe(threadId);
       if (params.status.type !== 'active') this.endObservation(threadId);
       return;
@@ -720,7 +772,8 @@ export class CodexClient {
     }, 5000).then(page => {
       if (pending.outdated) return;
       const empty = Array.isArray(page.data) && page.data.length === 0 && !page.nextCursor;
-      this.rememberLastTurn(thread, lastTurnFields(page.data?.[0], empty));
+      const turn = page.data?.[0];
+      this.rememberLastTurn(thread, lastTurnFields(turn, empty, this.observedError(thread.id, turn?.id)));
     }).catch(error => {
       if (pending.outdated) return;
       if (methodUnavailable(error, 'thread/turns/list')) this.turnListUnavailable = true;
@@ -885,7 +938,7 @@ export class CodexClient {
       hasMoreTurns = read.thread.turns.length > limit;
       turns = read.thread.turns.slice(-limit);
     }
-    const summaries = turns.map(summarizeTurn);
+    const summaries = turns.map(turn => summarizeTurn(turn, this.observedError(threadId, turn.id)));
     const last = summaries.at(-1);
     if (last?.status === 'inProgress') Object.assign(last, visibleDraft(turns.at(-1), this.liveOutput.get(threadId)));
     const item = this.metadata(thread);

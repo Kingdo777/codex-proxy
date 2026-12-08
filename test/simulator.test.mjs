@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -111,6 +112,98 @@ async function enterExistingChat(replyTo, title) {
     reply = await replyTo(optionNumber(reply, label));
   }
 }
+
+test('office and simulator switch from PC tables to mobile numbered choices and expose the selected failure', async t => {
+  const reason = '模型不可用。' + '测试连接未启用请求的模型，模型服务未返回生成结果。'.repeat(8) + '请重新选择启用的模型。';
+  const hosts = [
+    { id:'local', kind:'local', name:'本机 Codex' },
+    { id:'remote-wsl:ubuntu', kind:'wsl', name:'WSL · Ubuntu' },
+    { id:'remote-ssh-discovered:build', kind:'ssh', name:'SSH · 构建机' },
+  ];
+  const rows = [
+    { id:'work', title:'核对进度', status:'active' },
+    { id:'done', title:'更新文档', status:'notLoaded', lastTurnStatus:'completed' },
+    { id:'fail', title:'运行检查', status:'notLoaded' },
+  ];
+  const clients = new Map(hosts.map((host, i) => {
+    const thread = { ...rows[i], projectId:'p', cwd:'/example', recencyAt:3-i };
+    return [host.id, {
+      listProjects: async () => [{id:'p', name:'协作项目', roots:['/example']}],
+      listThreads: async () => [thread],
+      listRecentThreads: async () => ({threads:[thread], nextCursor:null}),
+      lastTurnStatuses: async entries => entries.map(entry => entry.id === 'fail'
+        ? {...entry, lastTurnStatus:'failed', lastTurnError:reason} : entry),
+      getThread: async id => {
+        if (id === 'done') {
+          assert.equal(host.kind, 'wsl');
+          return {...thread, turns:[{ id:'result', status:'completed', assistantText:'| 项目 | 结果 |\n| --- | --- |\n| 文档 | 完成 |' }]};
+        }
+        assert.equal(id, 'fail');
+        assert.equal(host.kind, 'ssh');
+        return { ...thread, turns:[{id:'last', status:'failed', errorMessage:reason}] };
+      },
+    }];
+  }));
+  const { app } = await fixture(t, { codex:{listConnections:() => hosts, forConnection:id => clients.get(id)} });
+  const delivered = [];
+  const platform = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    delivered.push(JSON.parse(Buffer.concat(chunks)));
+    res.writeHead(204).end();
+  });
+  const url = await listen(platform);
+  t.after(() => closeServer(platform));
+  const configured = await request(app.origin + '/api/settings', 'PUT', { url, appId:'office-test', token:'test' });
+  assert.equal(configured.status, 200);
+  const { callbackUrl } = await configured.json();
+  const office = async text => {
+    const before = delivered.length;
+    await send(callbackUrl, 'office-list', text);
+    const reply = await waitFor(() => delivered[before], 'outgoing office Markdown');
+    assert.equal(reply.sessionId, 'office-list');
+    assert.equal(reply.format, 'markdown');
+    return reply.text;
+  };
+  let cursor = 0;
+  const simulator = async text => {
+    await send(app.api, 'sim-list', text);
+    const row = await waitFor(async () => (await history(app, 'sim-list', cursor)).messages.find(m => m.role === 'assistant'), 'simulated Markdown');
+    cursor = row.id;
+    return row.text;
+  };
+  for (const replyTo of [office, simulator]) {
+    const desktop = await replyTo('1');
+    assert.match(desktop, /^\| 编号 \| 标题 \| 所在主机 \| 状态 \|$/m);
+    assert.match(desktop, /^\| `1` \| 核对进度 \| 本机 Codex（本地） \| 进行中 \|$/m);
+    assert.match(desktop, /^\| `2` \| 更新文档 \| WSL · Ubuntu \| 最近一轮已完成 \|$/m);
+    const scenes = await replyTo('/scene');
+    assert.equal(optionNumber(scenes, '手机'), '2');
+    await replyTo('2');
+    await replyTo('00');
+    const recent = await replyTo('1');
+    for (const [i,row] of rows.entries()) assert.ok(recent.includes('`' + (i+1) + '` ' + row.title));
+    assert.doesNotMatch(recent, /\||本机|Ubuntu|构建机|进行中|最近一轮已完成|⏳|✅|❌/);
+    assert.match(recent, /`3` 运行检查\s*\n错误：模型不可用/);
+    assert.ok(!recent.includes(reason));
+    const detail = await replyTo('3');
+    assert.match(detail, /查看进展/);
+    const status = await replyTo('1');
+    assert.ok(status.includes(reason), 'opening the failed row should preserve its complete error');
+    await replyTo('00');
+    await replyTo('1');
+    const document = await replyTo('2');
+    assert.match(document, /\| 项目 \| 结果 \|\n\| --- \| --- \|\n\| 文档 \| 完成 \|/);
+    assert.doesNotMatch(document.slice(document.lastIndexOf('\n\n---\n\n')), /\|/);
+    await replyTo('00');
+    const projects = await replyTo('2');
+    assert.match(projects, /`1` 协作项目/);
+    assert.doesNotMatch(projects, /^\|/m);
+  }
+  const messages = (await history(app,'sim-list')).messages.filter(row => row.role === 'assistant');
+  assert.equal(messages[0].scene, 'pc');
+  assert.equal(messages.at(-1).scene, 'mobile');
+});
 
 test('simulated edits and progress use Codex without office credentials and stay isolated from same-named callbacks', async t => {
   const id = ' 群组 & 频道/01 ';

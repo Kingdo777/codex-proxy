@@ -10,6 +10,8 @@ const files = new Map([
   ['/chat/', ['index.html', 'text/html']],
   ['/settings/robot', ['index.html', 'text/html']],
   ['/settings/robot/', ['index.html', 'text/html']],
+  ['/settings/scene', ['index.html', 'text/html']],
+  ['/settings/scene/', ['index.html', 'text/html']],
   ['/settings/updates', ['index.html', 'text/html']],
   ['/settings/updates/', ['index.html', 'text/html']],
   ['/app.js', ['app.js', 'text/javascript']],
@@ -168,6 +170,15 @@ export function adminServer({ store, codex, callbackOrigin, worker, updater }) {
         throw new HttpError(400, 'after 必须是非负整数。');
       }
       return json(res, 200, store.simulatorMessages(sessionId, after));
+    }
+    if (path === '/api/settings/scene') {
+      only(req, res, 'GET', 'PUT');
+      if (req.method === 'PUT') {
+        const { scene } = await readBody(req);
+        if (scene !== 'pc' && scene !== 'mobile') throw new HttpError(400, '场景请选择 PC 或手机。');
+        store.saveDefaultScene(scene);
+      }
+      return json(res, 200, { scene:store.defaultScene() });
     }
     if (path === '/api/settings') {
       only(req, res, 'GET', 'PUT');

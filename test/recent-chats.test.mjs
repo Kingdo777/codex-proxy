@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { loadRecentChats, projectStatus, threadStatus, titleOf } from '../src/chat-data.mjs';
+import { hasListError, listError, loadRecentChats, projectStatus, readHistory, statusOf, threadStatus, titleOf } from '../src/chat-data.mjs';
 
 function host(id, rows, pageLimit = 100) {
   const calls = [];
@@ -136,6 +136,70 @@ test('recent status lookups limit concurrent hosts and respect the native batch 
   assert.ok(chats.every(t=>t.lastTurnStatus==='completed'));
   assert.ok(peak>1 && peak<=4);
   assert.equal(Math.max(...batchSizes),32);
+});
+
+test('mobile reads only unresolved page rows and confirmed errors missing their cause, scoped to each host', async () => {
+  const first = host('a', [
+    {id:'same',updatedAt:9,status:{type:'systemError'}},
+    {id:'known',updatedAt:7,status:'notLoaded',lastTurnStatus:'failed',lastTurnError:'Known detail'},
+    {id:'finished',updatedAt:5,status:'idle',lastTurnStatus:'completed'},
+    {id:'off-page',updatedAt:1,status:'systemError'},
+  ]);
+  first.locationName = 'Location A';
+  const second = host('b', [
+    {id:'same',updatedAt:8,status:'notLoaded',lastTurnStatus:'failed'},
+    {id:'working',updatedAt:6,status:'active',lastTurnStatus:'failed',lastTurnError:'Earlier turn error'},
+  ]);
+  const calls = [];
+  for (const client of [first,second]) client.lastTurnStatuses = async batch => {
+    calls.push([client.id,...batch.map(row=>row.id)]);
+    return batch.map(row=>({...row,lastTurnStatus:'failed',lastTurnError:'Failure on ' + client.id}));
+  };
+  const all = registry(first,second);
+  all.listConnections = () => [first,second].map(({id,name,locationName})=>({id,name,locationName}));
+  await loadRecentChats(all, 1, 5);
+  assert.deepEqual(calls, []);
+  const { chats } = await loadRecentChats(all, 1, 5, 'mobile');
+  assert.deepEqual(calls.sort(), [['a','same'],['b','same']]);
+  assert.deepEqual(chats.map(row=>[hasListError(row),listError(row)]), [
+    [true,'Failure on a'],[true,'Failure on b'],[true,'Known detail'],[false,''],[false,''],
+  ]);
+  assert.equal(chats[0].locationName, 'Location A');
+  assert.equal(hasListError({status:'notLoaded',lastTurnStatus:'interrupted'}), false);
+  assert.equal(hasListError({status:'notLoaded',lastTurnStatus:'interrupted',lastTurnCompletedAt:20}), true);
+  for (const lastTurnStatus of ['inProgress','completed','empty',null]) {
+    assert.equal(hasListError({status:'notLoaded',lastTurnStatus}), false);
+  }
+});
+
+test('mobile details and history show the full readable error for its own turn and omit routine statuses', async () => {
+  const lastSentence = 'Details end here.';
+  const reason = 'Remote failure | detail\n' + 'a'.repeat(800) + lastSentence;
+  const thread = {title:'Example',status:'systemError',systemErrorMessage:'Thread failed',turns:[
+    {id:'one',status:'failed',errorMessage:'Earlier reason'},
+    {id:'two',status:'failed',errorMessage:reason},
+  ]};
+  const api = {getThread:async()=>thread};
+  assert.match(statusOf(thread), /对话状态：系统错误/);
+  assert.doesNotMatch(statusOf(thread), /错误信息|Thread failed/);
+  assert.match(statusOf(thread,null,'mobile'), /Thread failed/);
+  assert.doesNotMatch(statusOf(thread,null,'mobile'), /对话状态：|最近一轮：/);
+  const latest = (await readHistory(api,'id',1,'mobile')).body;
+  assert.ok(latest.includes(lastSentence));
+  assert.ok(latest.includes('Remote failure \\| detail'));
+  assert.doesNotMatch(latest, /本轮状态：|Earlier reason/);
+  const older = (await readHistory(api,'id',2,'mobile')).body;
+  assert.match(older, /Earlier reason/);
+  assert.doesNotMatch(older, /Remote failure|Thread failed/);
+  assert.doesNotMatch((await readHistory(api,'id',2)).body, /错误信息|Earlier reason/);
+  delete thread.systemErrorMessage;
+  delete thread.turns[1].errorMessage;
+  thread.lastTurnId = 'one';
+  thread.lastTurnError = 'Earlier reason';
+  assert.equal(listError(thread), '');
+  assert.match((await readHistory(api,'id',1,'mobile')).body, /未提供具体错误信息/);
+  thread.turns = [];
+  assert.match((await readHistory(api,'id',1,'mobile')).body, /暂无对话记录[\s\S]*未提供具体错误信息/);
 });
 
 test('project progress provides selectable chats, escaped one-line progress, and fallback statuses without emitting a second table', async () => {

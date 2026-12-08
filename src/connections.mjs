@@ -12,18 +12,18 @@ const discoveredSshPrefix = 'remote-ssh-discovered:';
 const desktopProjectPrefix = 'desktop-wsl-root:';
 const remoteProjectPrefix = 'desktop-remote-root:';
 
-function primaryName(endpoint) {
-  if (!endpoint) return '本机 Codex';
+function primaryNames(endpoint) {
+  if (!endpoint) return { name:'本机 Codex', locationName:'本地' };
   try {
     const url = new URL(endpoint);
     if (['ws:', 'wss:'].includes(url.protocol) && url.hostname) {
       const host = url.hostname.replace(/\.$/, '');
       const loopback = host === 'localhost' || host.endsWith('.localhost') || /^127(?:\.\d+){3}$/.test(host) ||
         host === '[::1]' || /^\[::ffff:7f[\da-f]{2}:[\da-f]{1,4}\]$/.test(host);
-      return loopback ? '本机 · Codex 服务' : '远程 · ' + host;
+      return loopback ? { name:'本机 · Codex 服务', locationName:'本地' } : { name:'远程 · ' + host, locationName:host };
     }
   } catch { /* The transport reports invalid configuration when the user opens it. */ }
-  return '默认 Codex 服务';
+  return { name:'默认 Codex 服务', locationName:'默认 Codex 服务' };
 }
 
 function wslRoot(value) {
@@ -109,7 +109,7 @@ export class CodexConnections {
     this.primaryWindows = platform === 'win32' && !localClient.endpoint;
     // Only the ordinary local app-server shares this process's filesystem.
     localClient.localRollouts = !localClient.endpoint;
-    this.entries.set('local', { id:'local', name:primaryName(localClient.endpoint),
+    this.entries.set('local', { id:'local', ...primaryNames(localClient.endpoint),
       kind:localClient.endpoint ? 'endpoint' : 'local', client:localClient });
     this.refresh();
   }
@@ -124,11 +124,12 @@ export class CodexConnections {
     this.entries.delete(host.id);
   }
 
-  ssh(id, name, config) {
+  ssh(id, name, locationName, config) {
     const previous = this.entries.get(id);
     const signature = JSON.stringify(config);
     if (previous?.signature === signature) {
       previous.name = name;
+      previous.locationName = locationName;
       return previous;
     }
     if (previous) this.removeHost(previous);
@@ -139,7 +140,7 @@ export class CodexConnections {
       client = new LinuxClient(run, remoteProjectPrefix, () => this.registeredProjects(id),
         '无法通过 SSH 连接远程 Codex。请确认该主机在线、此电脑已信任主机密钥并可免交互登录，且远程 SSH 环境中可以运行 codex。');
     }
-    const host = {id, name, signature, revision:++this.nextRevision, client, kind:config ? 'ssh' : 'remote',
+    const host = {id, name, locationName, signature, revision:++this.nextRevision, client, kind:config ? 'ssh' : 'remote',
       ...(!client && {unavailableReason})};
     this.entries.set(id,host);
     return host;
@@ -164,12 +165,13 @@ export class CodexConnections {
     }
     const desktopHost = (id, autoOnly = false) => {
       if (typeof id !== 'string' || !id.trim() || /[\x00-\x1f]/.test(id) || id === 'local') return null;
+      const row = hostById.get(id);
+      const customName = typeof row?.displayName === 'string' && row.displayName.trim() ? row.displayName : null;
       if (id.startsWith(wslPrefix)) {
-        const host = this.platform === 'win32' ? this.wsl(id) : null;
+        const host = this.platform === 'win32' ? this.wsl(id, customName) : null;
         if (host) desktopIds.add(host.id);
         return host;
       }
-      const row = hostById.get(id);
       let config, target;
       try {
         // These are the current and legacy fields persisted by Codex Desktop.
@@ -183,13 +185,14 @@ export class CodexConnections {
             ...(!alias && row?.identity && {identity:row.identity}) };
         }
         if (!config && autoOnly) return null;
-        const label = row?.displayName || (alias ? 'SSH · ' + alias : 'Codex 桌面远程主机');
-        const host = this.ssh(id, label, config || null);
+        const label = customName || (alias ? 'SSH · ' + alias : 'Codex 桌面远程主机');
+        const locationName = customName || (alias ? target : target?.split('@').at(-1)) || '远程';
+        const host = this.ssh(id, label, locationName, config || null);
         if (host) desktopIds.add(host.id);
         return host;
       } catch {
         if (autoOnly) return null;
-        const host = this.ssh(id, row?.displayName || 'Codex 桌面远程主机', null);
+        const host = this.ssh(id, customName || 'Codex 桌面远程主机', customName || '远程', null);
         if (host) desktopIds.add(host.id);
         return host;
       }
@@ -216,27 +219,31 @@ export class CodexConnections {
     this.hasDesktopRegistry = Array.isArray(data?.['remote-projects']);
   }
 
-  wsl(id) {
+  wsl(id, customName) {
     let distro;
     try { distro = decodeURIComponent(id.slice(wslPrefix.length)); } catch { return null; }
     if (!distro || /[\\/\x00-\x1f]/.test(distro) || distro.startsWith('-')) return null;
     const existing = this.entries.get(id);
-    if (existing) return existing;
+    const locationName = customName || distro;
+    if (existing) {
+      existing.locationName = locationName;
+      return existing;
+    }
     const args = {probe:['sh','-c',socketProbe], stdio:['codex','app-server'], proxy:['codex','app-server','proxy']};
     const run = op => this.spawnProcess('wsl.exe', ['--distribution',distro,'--cd','~','--exec',...args[op]], {
       windowsHide:true, stdio:['pipe','pipe','ignore'],
     });
     const client = new LinuxClient(run, desktopProjectPrefix, () => this.registeredProjects(id),
       '无法连接 WSL ' + distro + ' 的 Codex。请确认发行版可用、其中已安装 Codex CLI 且已登录。');
-    const host = {id, name:'WSL · '+distro, kind:'wsl', revision:++this.nextRevision, distro, client};
+    const host = {id, name:'WSL · '+distro, locationName, kind:'wsl', revision:++this.nextRevision, distro, client};
     this.entries.set(id,host);
     return host;
   }
 
   listConnections() {
     this.refresh();
-    return [...this.entries.values()].map(({id,name,kind,revision,unavailableReason})=>({
-      id, name, kind, ...(revision && {revision}), ...(unavailableReason && {unavailableReason}),
+    return [...this.entries.values()].map(({id,name,locationName,kind,revision,unavailableReason})=>({
+      id, name, locationName, kind, ...(revision && {revision}), ...(unavailableReason && {unavailableReason}),
     }));
   }
 

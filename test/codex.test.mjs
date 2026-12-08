@@ -77,7 +77,9 @@ test('a busy thread is released without sending a turn, and failed turns surface
     if (message.method === 'turn/start') {
       send({ id: message.id, result: { turn: { id: 'failed', status: 'inProgress' } } });
       send({ method: 'turn/completed', params: {
-        threadId: 'existing', turn: { id: 'failed', status: 'failed', error: { message: 'model unavailable' } },
+        threadId: 'existing', turn: { id: 'failed', status: 'failed', error: {
+          message: 'model unavailable', additionalDetails:'Select another model',
+        } },
       } });
     }
   });
@@ -85,7 +87,9 @@ test('a busy thread is released without sending a turn, and failed turns surface
     await assert.rejects(client.sendTurn('existing', 'continue'), /正在运行/);
     assert.equal(requests.filter(x => x.method === 'turn/start').length, 0);
     active = false;
-    await assert.rejects(client.sendTurn('existing', 'again'), /model unavailable/);
+    await assert.rejects(client.sendTurn('existing', 'again'), {
+      message:'model unavailable', publicMessage:'model unavailable\nSelect another model',
+    });
   } finally {
     client.close();
   }
@@ -124,6 +128,74 @@ test('read history supports native paginated threads and legacy threads', async 
   } finally {
     client.close();
   }
+});
+
+test('paginated and legacy failures preserve public details without forwarding diagnostic fields or credentials', async () => {
+  const turn = {id:'failed',status:'failed',items:[],error:{message:'Service unavailable',additionalDetails:
+    'Try again with the correct model. Authorization: Bearer abcdef\nStack trace:\nprivate internal paths',
+    stack:'private stack',codexErrorInfo:{detail:'private diagnostics'}}};
+  const {client,requests} = fixture((msg,send)=>{
+    let result;
+    if (msg.method === 'thread/read') result = {thread:{id:msg.params.threadId,historyMode:msg.params.threadId,
+      status:{type:'systemError'},turns:msg.params.includeTurns ? [turn] : []}};
+    else if (msg.method === 'thread/turns/list') result = {data:[turn]};
+    else assert.fail('unexpected method: ' + msg.method);
+    send({id:msg.id,result});
+  });
+  try {
+    const expected = 'Service unavailable\nTry again with the correct model. Authorization: Bearer [redacted]';
+    const [header] = await client.lastTurnStatuses([{id:'paginated',status:'systemError'}]);
+    assert.equal(header.lastTurnError, expected);
+    assert.equal(header.lastTurnId,'failed');
+    assert.equal(requests.find(r=>r.method==='thread/turns/list').params.itemsView,'notLoaded');
+    for (const id of ['paginated','legacy']) {
+      const detail = await client.getThread(id,{observe:false,includeContextUsage:false});
+      assert.equal(detail.turns[0].errorMessage, expected);
+      assert.equal(detail.lastTurnError, expected);
+      assert.doesNotMatch(JSON.stringify(detail), /abcdef|private/);
+    }
+    assert.equal(requests.some(r=>r.method==='thread/resume'),false);
+  } finally { client.close(); }
+});
+
+test('error notifications stay tied to their thread and turn and unscoped errors expire on disconnect', async () => {
+  let turns = [{id:'first',status:'failed',items:[]},{id:'second',status:'failed',items:[]}];
+  let status = {type:'systemError'};
+  const {client} = fixture((msg,send)=>{
+    assert.ok(['thread/read','thread/turns/list'].includes(msg.method));
+    const result = msg.method === 'thread/read' ? {thread:{id:msg.params.threadId,historyMode:'paginated',status}} :
+      {data:[...turns].reverse()};
+    send({id:msg.id,result});
+  });
+  const notify = (threadId,turnId,message,willRetry=false) => client.receive({
+    method:'error',params:{threadId,turnId,willRetry,error:{message,additionalDetails:'Explanation'}},
+  });
+  try {
+    notify('a','first','First failure');
+    notify('b','second','Another host thread');
+    notify('a','second','Temporary retry',true);
+    notify('a','second','Final failure');
+    client.receive({method:'turn/completed',params:{threadId:'a',turn:{...turns[1],error:{message:'Final failure'}}}});
+    assert.deepEqual((await client.getThread('a')).turns.map(t=>t.errorMessage),[
+      'First failure\nExplanation','Final failure\nExplanation',
+    ]);
+    const other = await client.getThread('b');
+    assert.equal(other.turns[0].errorMessage,undefined);
+    assert.equal(other.lastTurnError,'Another host thread\nExplanation');
+    client.receive({method:'thread/status/changed',params:{threadId:'a',status:{type:'systemError',detail:'Transport reported a reason'}}});
+    assert.equal((await client.getThread('a')).systemErrorMessage,'Transport reported a reason');
+    client.close();
+    // view-independent persisted-turn identity can still recover a notification;
+    // a thread-level status without a turn ID cannot span a disconnected session.
+    const disconnected = client.metadata({id:'a',status,turns:[turns[0]]});
+    assert.equal(disconnected.lastTurnError,'First failure\nExplanation');
+    assert.equal(disconnected.systemErrorMessage,null);
+    turns = [{id:'new',status:'completed',items:[]}];
+    status = {type:'idle'};
+    const item = client.metadata({id:'a',status,turns});
+    assert.equal(item.lastTurnError,null);
+    assert.equal(item.systemErrorMessage,undefined);
+  } finally { client.close(); }
 });
 
 test('unloaded rows use bounded history-only probes; older rows and a selected page get their turn', async () => {

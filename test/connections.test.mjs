@@ -99,7 +99,7 @@ test('retired proxy records and files cannot add a host or route its old chats t
   const router=new CodexConnections({localClient:local,desktopStateFile:files.write('desktop.json',{}),
     store:{listSshConnections:()=>assert.fail('Legacy proxy settings were read')}});
   try {
-    assert.deepEqual(router.listConnections(),[{id:'local',name:'本机 Codex',kind:'local'}]);
+    assert.deepEqual(router.listConnections(),[{id:'local',name:'本机 Codex',locationName:'本地',kind:'local'}]);
     for (const id of ['legacy','ssh:old-id']) {
       assert.throws(()=>router.forConnection(id),/找不到/);
       assert.deepEqual(router.registeredProjects(id),[]);
@@ -125,18 +125,18 @@ test('empty chat caches remain isolated by host when local records are recovered
 });
 
 test('default endpoints show the destination hostname or loopback label without their private URL components', async () => {
-  for (const [endpoint, name] of [
-    ['wss://user:password@devbox.example:8000/private?key=secret#fragment','远程 · devbox.example'],
-    ['wss://127.example.test','远程 · 127.example.test'],
-    ['ws://localhost.:1234/path','本机 · Codex 服务'],
-    ['ws://127.0.0.23:1234','本机 · Codex 服务'],
-    ['ws://[::1]:1234','本机 · Codex 服务'],
-    ['ws://[::ffff:127.0.0.5]:1234','本机 · Codex 服务'],
-    ['invalid private value','默认 Codex 服务'],
+  for (const [endpoint, name, locationName] of [
+    ['wss://user:password@devbox.example:8000/private?key=secret#fragment','远程 · devbox.example','devbox.example'],
+    ['wss://127.example.test','远程 · 127.example.test','127.example.test'],
+    ['ws://localhost.:1234/path','本机 · Codex 服务','本地'],
+    ['ws://127.0.0.23:1234','本机 · Codex 服务','本地'],
+    ['ws://[::1]:1234','本机 · Codex 服务','本地'],
+    ['ws://[::ffff:127.0.0.5]:1234','本机 · Codex 服务','本地'],
+    ['invalid private value','默认 Codex 服务','默认 Codex 服务'],
   ]) {
     const client = Object.assign(stub('primary'),{endpoint});
     const router = new CodexConnections({localClient:client,desktopStateFile:null});
-    try { assert.deepEqual(router.listConnections(),[{id:'local',name,kind:'endpoint'}]); }
+    try { assert.deepEqual(router.listConnections(),[{id:'local',name,locationName,kind:'endpoint'}]); }
     finally { await router.close(); }
   }
 });
@@ -375,7 +375,7 @@ test('live Desktop SQLite updates add, retarget and remove SSH hosts without exp
     const row={hostId:'managed-id',source:'codex-managed',displayName:'Linux Lab',alias:null,hostname:'dev@lab',sshPort:2222,identity:'/private/keys/demo'};
     write([row]);
     let host=router.listConnections().find(h=>h.id===row.hostId);
-    assert.deepEqual(Object.keys(host).sort(),['id','kind','name','revision']);
+    assert.deepEqual(Object.keys(host).sort(),['id','kind','locationName','name','revision']);
     assert.equal(host.kind,'ssh');
     assert.equal(host.name,'Linux Lab');
     assert.equal(typeof host.revision,'number');
@@ -398,7 +398,7 @@ test('live Desktop SQLite updates add, retarget and remove SSH hosts without exp
     }
     await assert.rejects(remote.listProjects(),/移除或改变/);
     write([]);
-    assert.deepEqual(router.listConnections(),[{id:'local',name:'本机 Codex',kind:'local'}]);
+    assert.deepEqual(router.listConnections(),[{id:'local',name:'本机 Codex',locationName:'本地',kind:'local'}]);
     assert.throws(()=>router.forConnection(row.hostId),/找不到/);
     assert.throws(()=>router.forConnection(id),/找不到/);
     assert.equal(local.calls.length,0);
@@ -465,6 +465,37 @@ test('WSL keeps the encoded Desktop host ID, decodes its CLI argument and drops 
     assert.deepEqual(router.registeredProjects(id),[]);
     assert.throws(()=>router.forConnection(id),/找不到/);
   } finally { await router.close(); }
+});
+
+test('short host locations keep explicit Desktop names verbatim and otherwise use the distribution, alias, or hostname', async t => {
+  const files=fixture(t);
+  const wsl='remote-wsl:My%20Ubuntu', ssh='remote-ssh-discovered:lab', onlyHost='managed-host', opaque='remote-control:missing';
+  const state={'codex-managed-remote-connections':[
+    {hostId:wsl,displayName:'WSL · Ubuntu 研发'},
+    {hostId:ssh,displayName:'SSH · 工作机',alias:'lab',hostname:'operator@private.example'},
+    {hostId:onlyHost,hostname:'operator@build.example',identity:'/private/key',sshPort:2222},
+    {hostId:opaque},
+  ]};
+  const file=files.write('desktop.json',state);
+  const router=new CodexConnections({localClient:stub('local'),platform:'win32',desktopStateFile:file,
+    spawnProcess:()=>assert.fail('listing locations must not connect to a host')});
+  const byId=()=>new Map(router.listConnections().map(host=>[host.id,host]));
+  try {
+    const initial=byId();
+    assert.equal(initial.get(wsl).name,'WSL · My Ubuntu');
+    assert.equal(initial.get(wsl).locationName,'WSL · Ubuntu 研发');
+    assert.equal(initial.get(ssh).locationName,'SSH · 工作机');
+    assert.equal(initial.get(onlyHost).locationName,'build.example');
+    assert.equal(initial.get(opaque).locationName,'远程');
+    for (const record of state['codex-managed-remote-connections']) delete record.displayName;
+    files.write('desktop.json',state);
+    const fallback=byId();
+    assert.equal(fallback.get(wsl).locationName,'My Ubuntu');
+    assert.equal(fallback.get(ssh).name,'SSH · lab');
+    assert.equal(fallback.get(ssh).locationName,'lab');
+    assert.equal(fallback.get(wsl).revision,initial.get(wsl).revision);
+    assert.equal(fallback.get(ssh).revision,initial.get(ssh).revision);
+  } finally {await router.close();}
 });
 
 for (const format of ['SQLite','JSON']) {
