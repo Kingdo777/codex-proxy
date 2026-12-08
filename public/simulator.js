@@ -1,6 +1,7 @@
 'use strict';
 
 function renderSimulator() {
+  document.body.classList.add('simulator-page');
   const legacyKey = 'codex-proxy.simulator.sessions.v1';
   const recordPrefix = 'codex-proxy.simulator.session.v2/';
   const selectedKey = 'codex-proxy.simulator.selected.v2';

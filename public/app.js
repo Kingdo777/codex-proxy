@@ -4,6 +4,7 @@ const main = document.getElementById('main');
 const byId = id => document.getElementById(id);
 const settingsPage = /^\/settings(?:\/|$)/.test(location.pathname);
 const updatesPage = /^\/settings\/updates\/?$/.test(location.pathname);
+const connectionsPage = /^\/settings\/connections\/?$/.test(location.pathname);
 const chatPage = /^\/chat\/?$/.test(location.pathname);
 const iconPaths = {
   overview: 'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z',
@@ -296,7 +297,7 @@ function projectBlock(project, threads, open) {
   title.append(make('strong','',project.name || project.path || '未命名项目'),make('small','',project.path || ''));
   const chevron = make('i','chevron');
   chevron.dataset.icon = 'chevron';
-  summary.append(icon,title,make('span','count',threads.length+' 个对话'),chevron);
+  summary.append(icon,title,make('span','count',project.threadsKnown === false ? '对话数未知' : threads.length+' 个对话'),chevron);
   const list = make('ul','thread-list');
   let shown = 0;
   function addRows() {
@@ -309,7 +310,7 @@ function projectBlock(project, threads, open) {
       more.onclick=addRows;
       row.append(more); list.append(row);
     }
-    if (!threads.length) list.append(make('li','hint','此项目暂无对话。'));
+    if (!threads.length) list.append(make('li','hint', project.threadsKnown === false ? '主机连接恢复后可读取对话。' : '此项目暂无对话。'));
   }
   addRows();
   details.append(summary,list);
@@ -317,17 +318,18 @@ function projectBlock(project, threads, open) {
 }
 
 function renderOverview() {
-  main.innerHTML = `<div class="page-head"><div><h1>工作台概览</h1><p>查看本地 Codex 项目、对话与任务进展。</p></div><button id="refresh" class="button" type="button"><i data-icon="refresh"></i>刷新</button></div>
+  main.innerHTML = `<div class="page-head"><div><h1>工作台概览</h1><p>查看本机和远程主机上的 Codex 项目、对话与任务进展。</p></div><button id="refresh" class="button" type="button"><i data-icon="refresh"></i>刷新</button></div>
     <section class="hero hero-wide"><div class="hero-content"><span id="robot-status" class="hero-status"><i class="dot"></i><span>正在读取配置</span></span><h2>办公聊天通道</h2><p>在办公软件里选择项目、切换模型，继续你的 Codex 对话。</p><a class="hero-link" href="/settings/robot">配置机器人<i data-icon="arrow"></i></a></div><canvas class="art" role="img" aria-label="办公软件与 Codex 通过本地代理双向通信"></canvas></section>
     <div class="metrics">
       <div class="metric"><span class="metric-label">项目总数</span><strong id="projects-count" class="metric-value">—</strong><span class="metric-icon"><i data-icon="folder"></i></span></div>
-      <div class="metric"><span class="metric-label">全部对话</span><strong id="chats-count" class="metric-value">—</strong><span class="metric-icon chat"><i data-icon="chat"></i></span></div>
+      <div class="metric"><span class="metric-label">未归档对话</span><strong id="chats-count" class="metric-value">—</strong><span class="metric-icon chat"><i data-icon="chat"></i></span></div>
       <div class="metric" title="仅统计当前代理所连接的 Codex 实例中正在运行的对话"><span class="metric-label">本实例进行中</span><strong id="active-count" class="metric-value">—</strong><span class="metric-icon pulse"><i data-icon="pulse"></i></span></div>
     </div>
     <section aria-labelledby="project-heading"><div class="section-head"><h2 id="project-heading">项目与对话</h2><label class="search"><i data-icon="search"></i><input type="search" id="project-filter" aria-label="搜索项目或对话" placeholder="搜索项目或对话"></label></div><div class="card project-card" id="projects"></div><div id="overview-status" class="sr-only" role="status"></div></section>`;
   initPaint();
   const projectsBox = byId('projects'), filter = byId('project-filter'), refresh = byId('refresh');
-  let projects = [], problem = '', loaded = false;
+  let hosts = [], problem = '';
+  const expanded = new Map();
   function empty(heading, subtitle, icon) {
     const box=make('div','empty'), symbol=make('i');
     symbol.dataset.icon=icon;
@@ -339,21 +341,34 @@ function renderOverview() {
     projectsBox.replaceChildren();
     if (problem) {
       empty('无法读取 Codex 对话',problem,'monitor');
-    } else if (!loaded) {
-      empty('正在读取项目…','正在连接本地 Codex。','folder');
+    } else if (!hosts.length) {
+      empty('正在读取主机列表…','','folder');
     } else {
       const results = document.createDocumentFragment();
       let count = 0;
-      for (const project of projects) {
-        const threads = Array.isArray(project.threads) ? project.threads : [];
-        const projectMatches = [project.name,project.path].some(s => s && s.toLocaleLowerCase().includes(q));
-        const matches = !q || projectMatches ? threads : threads.filter(t => t.title?.toLocaleLowerCase().includes(q));
-        if (!q || projectMatches || matches.length) {
-          results.append(projectBlock(project,matches,Boolean(q) || count===0));
-          count++;
+      for (const host of hosts) {
+        const section = make('section','overview-host');
+        section.append(make('h3','host-heading',host.name));
+        const data = host.result;
+        const hostMatches = host.name.toLocaleLowerCase().includes(q);
+        if (!data || data.error || !data.projects.length) {
+          const note = !data ? '正在连接…' : data.error || '此主机暂无项目。';
+          section.append(make('p','host-note',note));
         }
+        let visible = 0;
+        for (const project of data?.projects || []) {
+          const projectMatches = hostMatches || [project.name,project.path].some(s => s && s.toLocaleLowerCase().includes(q));
+          const matches = projectMatches ? project.threads : project.threads.filter(t => t.title?.toLocaleLowerCase().includes(q));
+          if (!projectMatches && !matches.length) continue;
+          const key = JSON.stringify([host.id,project.id]);
+          const block = projectBlock(project,matches,Boolean(q) || (expanded.get(key) ?? count === 0));
+          block.ontoggle = () => { if (!q && block.isConnected) expanded.set(key,block.open); };
+          section.append(block);
+          visible++; count++;
+        }
+        if (visible || !q || hostMatches) results.append(section);
       }
-      if (count) projectsBox.append(results);
+      if (results.childElementCount) projectsBox.append(results);
       else if (q) empty('没有匹配的项目或对话','尝试其他项目名称、路径或对话标题。','search');
       else empty('还没有项目对话','在本地 Codex 中开始对话后，刷新即可在这里查看。','folder');
     }
@@ -376,16 +391,25 @@ function renderOverview() {
     byId('overview-status').textContent='正在刷新工作台';
     const robot = loadRobotStatus();
     try {
-      const data=await api('/api/overview');
-      if (!data.connected) throw new Error(data.error || '请确认本机 Codex CLI 可用，再点击刷新。');
-      projects=Array.isArray(data.projects)?data.projects:[];
-      loaded=true; problem='';
-      const projectCount=data.projectCount ?? projects.filter(p=>p.id?.startsWith('project:')).length;
-      const threads=projects.flatMap(p=>Array.isArray(p.threads)?p.threads:[]);
-      byId('projects-count').textContent=String(projectCount);
-      byId('chats-count').textContent=String(threads.length);
-      byId('active-count').textContent=String(threads.filter(t=>statusInfo(t.status)[1]==='busy').length);
-      byId('overview-status').textContent='已读取 '+projectCount+' 个项目，'+threads.length+' 个对话。';
+      hosts=(await api('/api/connections')).connections;
+      problem='';
+      const updateCounts = () => {
+        const known = hosts.flatMap(h=>h.result ? [h.result] : []);
+        const total = known.reduce((sum,h)=>sum+h.projectCount,0);
+        const threads = known.flatMap(h=>h.projects.flatMap(p=>p.threads));
+        const hasLive = known.some(h=>h.connected);
+        byId('projects-count').textContent=total || hasLive ? String(total) : '—';
+        byId('chats-count').textContent=hasLive ? String(threads.length) : '—';
+        byId('active-count').textContent=hasLive ? String(threads.filter(t=>statusInfo(t.status)[1]==='busy').length) : '—';
+        byId('overview-status').textContent='已连接 '+known.filter(h=>h.connected).length+' / '+hosts.length+' 台主机，已读取 '+threads.length+' 个未归档对话。';
+        renderProjects();
+      };
+      updateCounts();
+      await Promise.all(hosts.map(async host => {
+        try { host.result = await api('/api/overview?connection='+encodeURIComponent(host.id)); }
+        catch (e) { host.result={connected:false,projectCount:0,projects:[],error:e.message}; }
+        updateCounts();
+      }));
     } catch (e) {
       problem=e.message;
       for (const id of ['projects-count','chats-count','active-count']) byId(id).textContent='—';
@@ -399,6 +423,77 @@ function renderOverview() {
   refresh.addEventListener('click',reload);
   renderProjects();
   reload();
+}
+
+function renderConnections() {
+  main.innerHTML = `<div class="page-head"><div><h1>远程连接</h1><p>从这台电脑通过 SSH 访问 Linux 服务器上的 Codex 项目和对话。</p></div></div>
+    <div class="settings-grid"><form id="ssh-form" class="card card-pad">
+      <div class="card-heading"><span class="card-icon"><i data-icon="link"></i></span><h2>连接 Linux 主机</h2></div>
+      <div class="form-fields">
+        <div class="field"><label for="ssh-target">SSH 目标</label><input id="ssh-target" required placeholder="devbox 或 user@server" spellcheck="false" autocapitalize="off">
+          <small>使用另一台电脑连接服务器时的 Linux 用户。请先在这台电脑的终端确认 SSH 可以免交互登录，远端已安装 Codex。</small></div>
+        <div class="field"><label for="ssh-port">SSH 端口（可选）</label><input id="ssh-port" type="number" min="1" max="65535" placeholder="使用 OpenSSH 配置，通常为 22"></div>
+        <div class="field"><label for="ssh-name">连接名称（可选）</label><input id="ssh-name" maxlength="120" placeholder="例如：开发服务器"></div>
+        <div class="field"><label for="ssh-path">已有项目目录（可选）</label><input id="ssh-path" placeholder="/home/user/project" spellcheck="false" autocapitalize="off">
+          <small>如果项目目录只登记在另一台电脑的 Codex 里，填写它在 Linux 上的绝对路径。留空会读取服务器已登记的项目。</small></div>
+      </div><div class="card-footer"><span id="ssh-status" role="status" class="form-feedback"></span><button type="submit" class="button primary">保存并连接</button></div></form>
+      <section class="card card-pad"><div class="card-heading"><h2>已登记的主机</h2></div><div id="ssh-hosts"></div></section></div>`;
+  initPaint();
+  const form = byId('ssh-form'), list = byId('ssh-hosts'), status = byId('ssh-status');
+  const target = byId('ssh-target'), port = byId('ssh-port'), name = byId('ssh-name'), path = byId('ssh-path');
+  const send = (url, method, body) => api(url, {method, headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+  function feedback(message, error = false) {
+    status.textContent = message;
+    status.classList.toggle('error', error);
+  }
+  async function refresh() {
+    const data = await api('/api/connections');
+    list.replaceChildren();
+    for (const host of data.connections) {
+      const row = make('div','host-row'), info = make('div','host-info');
+      info.append(make('strong','',host.name));
+      if (host.target) info.append(make('small','hint',host.target+(host.port?' · 端口 '+host.port:'')));
+      row.append(info);
+      if (host.target) {
+        const edit = make('button','text-button','选用'), remove = make('button','text-button','移除');
+        edit.type = remove.type = 'button';
+        edit.onclick = () => { target.value=host.target; port.value=host.port ?? ''; name.value=host.name; path.value=''; path.focus(); };
+        remove.onclick = async () => {
+          remove.disabled=true;
+          try {
+            await send('/api/connections','DELETE',{id:host.id});
+            await refresh(); feedback('已移除此 SSH 连接。');
+          } catch (error) { remove.disabled=false; feedback(error.message,true); }
+        };
+        row.append(edit,remove);
+      }
+      list.append(row);
+    }
+  }
+  form.onsubmit = async event => {
+    event.preventDefault();
+    const submit = form.querySelector('[type="submit"]');
+    const root = path.value.trim();
+    if (root && !root.startsWith('/')) { feedback('请输入以 / 开头的 Linux 绝对路径。',true); path.focus(); return; }
+    submit.disabled=true;
+    let saved=false;
+    feedback('正在保存 SSH 连接…');
+    try {
+      const host = await send('/api/connections','POST',{target:target.value.trim(),name:name.value.trim(),port:port.value ? port.valueAsNumber : null});
+      saved=true; await refresh();
+      feedback('已保存，正在读取远程主机…');
+      if (root) {
+        const project = await send('/api/connections/project','POST',{id:host.id,path:root});
+        feedback('已连接并登记项目「'+project.name+'」。可在工作台或聊天菜单查看。');
+      } else {
+        const result = await api('/api/overview?connection='+encodeURIComponent(host.id));
+        if (!result.connected) throw new Error(result.error);
+        feedback('已连接，读到 '+result.projectCount+' 个项目。'+(result.projectCount?'':'可填写已有项目目录后再次保存。'));
+      }
+    } catch (error) { feedback((saved?'连接设置已保存。':'')+error.message,true); }
+    finally { submit.disabled=false; }
+  };
+  refresh().catch(error=>feedback(error.message,true));
 }
 
 function renderUpdates() {
@@ -451,9 +546,9 @@ function renderUpdates() {
   refresh();
 }
 
-const pageName = updatesPage ? '应用更新' : settingsPage ? '机器人接入' : chatPage ? '聊天模拟器' : '工作台概览';
-byId(updatesPage ? 'updates-link' : settingsPage ? 'settings-link' : chatPage ? 'chat-link' : 'overview-link').setAttribute('aria-current','page');
+const pageName = updatesPage ? '应用更新' : connectionsPage ? '远程连接' : settingsPage ? '机器人接入' : chatPage ? '聊天模拟器' : '工作台概览';
+byId(updatesPage ? 'updates-link' : connectionsPage ? 'connections-link' : settingsPage ? 'settings-link' : chatPage ? 'chat-link' : 'overview-link').setAttribute('aria-current','page');
 byId('crumb-group').textContent = settingsPage ? '设置' : '工作空间';
 byId('crumb-page').textContent = pageName;
 document.title = pageName + ' · Codex Proxy';
-if (updatesPage) renderUpdates(); else if (settingsPage) renderSettings(); else if (chatPage) renderSimulator(); else renderOverview();
+if (updatesPage) renderUpdates(); else if (connectionsPage) renderConnections(); else if (settingsPage) renderSettings(); else if (chatPage) renderSimulator(); else renderOverview();

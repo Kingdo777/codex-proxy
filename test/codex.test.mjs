@@ -254,7 +254,10 @@ test('archived empty conversations are checked in protocol-sized batches and nev
     assert.equal(msg.method, 'thread/list');
     const data = msg.params.archived ? [
       {id: msg.params.includedThreadIds[0]}, {id:'unrelated-archive'},
-    ] : [{id:'visible'}];
+    ] : [{id:'visible',forkedFromId:'earlier'}, {id:'subagent',source:{subAgent:'review'}},
+      {id:'background',threadSource:'ambient_suggestions'}, {id:'transient',ephemeral:true},
+      {id:'run',source:'exec'}, {id:'attached',attachedToThreadId:'owner'}, {id:'child',parentThreadId:'owner'},
+      {id:'archive',path:'C:\\codex\\archived_sessions\\rollout-test.jsonl'}, {id:'flag',archived:true}];
     send({ id:msg.id, result:{data} });
   });
   try {
@@ -262,7 +265,38 @@ test('archived empty conversations are checked in protocol-sized batches and nev
     assert.deepEqual([...await client.archivedThreadIds(ids)], [ids[0],ids[100]]);
     const lists = requests.filter(r=>r.method === 'thread/list').map(r=>r.params);
     assert.deepEqual(lists.map(p=>p.archived),[false,true,true]);
+    assert.ok(lists.every(p=>p.useStateDbOnly && p.currentAccountOnly && p.sourceKinds?.length === 0));
     assert.deepEqual(lists.slice(1).map(p=>p.includedThreadIds.length),[100,1]);
+  } finally { client.close(); }
+});
+
+test('only verified empty proxy chats survive cache recovery; an unavailable host can be retried', async () => {
+  const candidates = ['empty','legacy','archived','deleted','background','started','other','wrong-id'].map(id => ({id,projectId:'desktop-root'}));
+  let offline = false;
+  const {client,requests} = fixture((msg,send) => {
+    const reply = result => send({id:msg.id,result});
+    const error = message => send({id:msg.id,error:{code:-32600,message}});
+    const id = msg.params.threadId;
+    if (msg.method === 'thread/list') return reply({data:[{id:'archived'}]});
+    if (msg.method === 'thread/turns/list') {
+      assert.equal(msg.params.itemsView,'notLoaded');
+      return reply({data:id === 'started' ? [{id:'a'}] : []});
+    }
+    assert.equal(msg.method,'thread/read');
+    if (offline) return error('temporary storage failure');
+    if (id === 'deleted') return error('thread not loaded: deleted');
+    return reply({ thread:{
+      id:id === 'wrong-id' ? 'different' : id, name:'现有空对话', cwd:'/actual',
+      threadSource:id === 'other' ? null : 'codex-proxy', source:id === 'background' ? {subAgent:'review'} : 'vscode',
+      historyMode:id === 'legacy' ? 'rollout' : 'paginated', turns:[], projectId:id === 'legacy' ? 'native' : null,
+    }});
+  });
+  try {
+    const recovered = await client.visibleCreatedThreads(candidates);
+    assert.deepEqual(recovered.map(t=>[t.id,t.projectId,t.cwd]),[['empty','desktop-root','/actual'],['legacy','native','/actual']]);
+    assert.ok(!requests.some(m=>m.method === 'thread/read' && m.params.threadId === 'archived'));
+    offline = true;
+    await assert.rejects(client.visibleCreatedThreads(candidates),/temporary storage failure/);
   } finally { client.close(); }
 });
 

@@ -14,6 +14,7 @@ test('an authoritative catalogue keeps empty projects and cannot recreate a remo
     {id:'empty', name:'空项目', roots:['C:\\Empty']},
   ], [
     {id:'native', projectId:'active', cwd:'C:\\Other'},
+    {id:'native', projectId:'active', cwd:'C:\\Other'},
     {id:'legacy-member', cwd:'c:/WORK/app/src/subdir'},
     {id:'removed-at-reused-root', projectId:'archived', cwd:'C:\\Work\\App'},
     {id:'no-longer-registered', cwd:'C:\\Archived'},

@@ -54,7 +54,7 @@ async function main() {
   const store = new Store(dataDir);
   const connections = new CodexConnections({ localClient: codex, store });
   const worker = new OfficeWorker(store, connections);
-  const admin = adminServer({ store, codex: connections.forConnection('local'), worker, callbackOrigin, updater });
+  const admin = adminServer({ store, codex: connections, worker, callbackOrigin, updater });
   const callback = callbackServer({ store, worker });
   try {
     await listen(admin, adminPort, '127.0.0.1');

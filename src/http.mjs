@@ -2,6 +2,7 @@ import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { accountKey, SIMULATOR_ACCOUNT } from './store.mjs';
 import { parseSettings } from './office.mjs';
+import { validateSshTarget } from './connections.mjs';
 import { loadWorkspace } from './chat.mjs';
 
 const files = new Map([
@@ -10,6 +11,8 @@ const files = new Map([
   ['/chat/', ['index.html', 'text/html']],
   ['/settings/robot', ['index.html', 'text/html']],
   ['/settings/robot/', ['index.html', 'text/html']],
+  ['/settings/connections', ['index.html', 'text/html']],
+  ['/settings/connections/', ['index.html', 'text/html']],
   ['/settings/updates', ['index.html', 'text/html']],
   ['/settings/updates/', ['index.html', 'text/html']],
   ['/app.js', ['app.js', 'text/javascript']],
@@ -113,6 +116,41 @@ export async function overview(codex) {
   return { connected: true, projects, projectCount };
 }
 
+function hosts(codex) {
+  return codex.listConnections?.() ?? [{ id: 'local', name: '本机 Codex' }];
+}
+
+function sshSettings(body) {
+  let target;
+  try { target = validateSshTarget(body.target); }
+  catch { throw new HttpError(400, '请输入这台电脑可用的 SSH 主机别名或 用户名@主机。'); }
+  const name = body.name == null || body.name === '' ? target : body.name;
+  if (typeof name !== 'string' || !name.trim() || name.trim().length > 120 || /[\x00-\x1f\x7f]/.test(name)) {
+    throw new HttpError(400, '连接名称需要 1 至 120 个字符，且只能有一行。');
+  }
+  const port = body.port ?? null;
+  if (port !== null && (!Number.isInteger(port) || port < 1 || port > 65535)) throw new HttpError(400, 'SSH 端口应为 1 至 65535 的整数。');
+  return { target, name: name.trim(), port };
+}
+
+async function hostOverview(codex, host) {
+  try {
+    if (!host.unavailableReason) {
+      const result = await overview(codex.forConnection ? codex.forConnection(host.id) : codex);
+      return { ...result, id: host.id, name: host.name };
+    }
+  } catch { /* Show the other hosts even when this connection is unavailable. */ }
+  const projects = (codex.registeredProjects?.(host.id) ?? []).map(p => ({
+    id: 'project:' + p.id, name: p.name, path: p.roots?.[0] || '', threads: [], threadsKnown: false,
+  }));
+  const error = host.unavailableReason || (host.id.startsWith('ssh:') || host.id.startsWith('remote-ssh')
+    ? '无法读取 SSH 主机。请在本机终端确认同一 SSH 目标可免交互登录，远程环境可以运行 codex，再点击刷新。'
+    : host.id === 'local'
+    ? '无法读取本机项目。请检查 Codex CLI 是否可用。'
+    : '无法读取此主机的对话。请检查远程连接、Codex 服务和登录状态，再点击刷新。');
+  return { id: host.id, name: host.name, connected: false, error, projects, projectCount: projects.length };
+}
+
 export function adminServer({ store, codex, callbackOrigin, worker, updater }) {
   return listener(async (req, res) => {
     const host = req.headers.host;
@@ -159,10 +197,47 @@ export function adminServer({ store, codex, callbackOrigin, worker, updater }) {
       if (!['check', 'install'].includes(action)) throw new HttpError(400, '无法识别更新操作。');
       return json(res, 200, action === 'check' ? await updater.check() : await updater.install());
     }
+    if (path === '/api/connections') {
+      only(req, res, 'GET', 'POST', 'DELETE');
+      if (req.method === 'GET') {
+        const saved = new Map((store?.listSshConnections?.() || []).map(row => [row.id, row]));
+        return json(res, 200, { connections: hosts(codex).map(host =>
+          saved.has(host.id) ? {...host, ...saved.get(host.id)} : host) });
+      }
+      if (req.method === 'POST') {
+        const record = store.saveSshConnection(sshSettings(await readBody(req)));
+        return json(res, 200, record);
+      }
+      const { id } = await readBody(req);
+      if (codex.connectionBusy?.(id)) throw new HttpError(409, '该主机上有本应用发起的任务正在进行，请在完成后移除连接。');
+      if (typeof id !== 'string' || !store.deleteSshConnection(id)) throw new HttpError(404, '未找到已保存的 SSH 连接。');
+      codex.listConnections();
+      return json(res, 200, { removed:true });
+    }
+    if (path === '/api/connections/project') {
+      only(req, res, 'POST');
+      const { id, path: root } = await readBody(req);
+      if (!store.listSshConnections().some(host => host.id === id)) throw new HttpError(404, '此 SSH 连接已移除。');
+      if (typeof root !== 'string' || !root.startsWith('/') || root.length > 4096 || /[\x00-\x1f\x7f]/.test(root)) {
+        throw new HttpError(400, '请输入 Linux 上已有项目的绝对路径。');
+      }
+      try { return json(res, 200, await codex.forConnection(id).registerExistingProject({path:root})); }
+      catch (error) { throw new HttpError(422, error.message); }
+    }
     if (path === '/api/overview') {
       only(req, res, 'GET');
-      try { return json(res, 200, await overview(codex)); }
-      catch { return json(res, 503, { connected: false, projects: [], error: '无法读取 Codex 工作区，请确认本机 Codex 已登录且命令行可用。' }); }
+      const id = new URL(req.url, 'http://localhost').searchParams.get('connection');
+      const connections = hosts(codex);
+      if (id !== null) {
+        const selected = connections.find(h => h.id === id);
+        if (!selected) throw new HttpError(404, '连接已移除，请刷新主机列表。');
+        return json(res, 200, await hostOverview(codex, selected));
+      }
+      const results = await Promise.all(connections.map(host => hostOverview(codex, host)));
+      return json(res, 200, { connected: results.some(h => h.connected),
+        projectCount: results.reduce((total, h) => total + h.projectCount, 0),
+        projects: results.flatMap(h => h.projects.map(p => ({...p, connectionId:h.id, connectionName:h.name}))),
+        connections: results.map(({projects, ...status}) => status) });
     }
     if (path === '/settings' || path === '/settings/') {
       only(req, res, 'GET', 'HEAD');

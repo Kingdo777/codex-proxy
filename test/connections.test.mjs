@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { PassThrough, Writable } from 'node:stream';
 import test from 'node:test';
-import { CodexConnections } from '../src/connections.mjs';
+import { CodexConnections, validateSshTarget } from '../src/connections.mjs';
 import { Store } from '../src/store.mjs';
 
 function fixture(t) {
@@ -115,7 +115,7 @@ test('steer waits for the original turn when a restored Windows conversation nee
 
 // Stub only the Linux process. This covers wsl.exe's arguments, protocol
 // initialization, and the actual list/create RPCs without requiring Windows.
-function linuxProcess(requests, nativeProjects = []) {
+function linuxProcess(requests, nativeProjects = [], respond = () => undefined) {
   return (exe,args)=>{
     assert.equal(exe,'wsl.exe');
     assert.deepEqual(args.slice(0,4),['--distribution','Ubuntu','--cd','~']);
@@ -133,6 +133,7 @@ function linuxProcess(requests, nativeProjects = []) {
         if (req.method==='permissionProfile/list') result={data:[{id:':danger-full-access',allowed:true}]};
         if (req.method==='thread/start') result={sandbox:{type:'dangerFullAccess'},approvalPolicy:'never',
           thread:{id:'remote-thread',cwd:req.params.cwd,status:{type:'idle'},updatedAt:1}};
+        result = respond(req) ?? result;
         queueMicrotask(()=>child.stdout.write(JSON.stringify({id:req.id,result})+'\n'));
       }
       done();
@@ -169,6 +170,111 @@ test('legacy Desktop registrations enter WSL and stale Windows UNC registrations
     assert.ok(!started.params.projectId);
     assert.equal(thread.projectId,alias.id);
     assert.equal(local.calls.length,0);
+  } finally { await router.close(); }
+});
+
+test('SSH targets accept OpenSSH aliases and user@host without accepting shell code or SSH options', () => {
+  for (const target of ['lab','user@lab.example','user_name@192.0.2.4','dev@[2001:db8::1]','::1']) {
+    assert.equal(validateSshTarget(' ' + target + ' '),target);
+  }
+  for (const target of ['-oProxyCommand=bad','user@-G','localhost\ncommand','name;echo','user@host:2222','ssh://server','bad@a@b','user@']) {
+    assert.throws(()=>validateSshTarget(target), /SSH/);
+  }
+});
+
+test('a saved SSH port is passed to OpenSSH independently of target and remote command', async () => {
+  const id='ssh:custom-port', attempts=[];
+  const router=new CodexConnections({platform:'linux',desktopStateFile:null,configFile:null,localClient:stub('local'),
+    store:{listSshConnections:()=>[{id,name:'SSH',target:'user@lab',port:2222}]},spawnProcess:(exe,args)=>{
+      attempts.push({exe,args});const proc=new EventEmitter();proc.kill=()=>{};
+      queueMicrotask(()=>proc.emit('close',255));return proc;
+    }});
+  try {
+    await assert.rejects(router.forConnection(id).listProjects(),/无法通过 SSH/);
+    assert.equal(attempts.length,1);
+    assert.equal(attempts[0].exe,'ssh');
+    assert.deepEqual(attempts[0].args.slice(-5,-1),['-p','2222','--','user@lab']);
+    assert.equal(router.listConnections().some(h=>h.id===id),true);
+  } finally { await router.close(); }
+});
+
+test('new SSH hosts, existing Linux directories and removed hosts are routed without restarting', async t => {
+  const files = fixture(t), store = new Store(files.dir), local = stub('local'), commands=[];
+  const requests=[], registered=[], root="/work/a project; literal's";
+  const linux = linuxProcess(requests,registered,req=>{
+    if (req.method === 'fs/getMetadata') return {isDirectory:req.params.path === root};
+    if (req.method === 'project/create') {
+      const project = {id:'linux-only', name:req.params.name, roots:req.params.roots};
+      registered.push(project);
+      return {project};
+    }
+  });
+  const router = new CodexConnections({localClient:local,store,platform:'win32',configFile:null,
+    desktopStateFile:files.write('desktop.json',{}),spawnProcess:(exe,args,options)=>{
+      assert.equal(exe,'ssh.exe');
+      assert.ok(args.includes('BatchMode=yes') && args.includes('StrictHostKeyChecking=yes'));
+      assert.equal(options.windowsHide,true);
+      const [target,command] = args.slice(args.indexOf('--')+1);
+      assert.equal(target,'dev@lab');
+      assert.ok(!args.some(arg=>arg.includes(root)));
+      commands.push(command);
+      return linux('wsl.exe',['--distribution','Ubuntu','--cd','~','--exec',command.includes('test -S')?'sh':'codex']);
+    }});
+  try {
+    const saved=store.saveSshConnection({target:'dev@lab',name:'Linux Lab'});
+    assert.equal(router.listConnections().at(-1).name,'Linux Lab');
+    const remote=router.forConnection(saved.id);
+    assert.deepEqual(await remote.listProjects(),[]);
+    await assert.rejects(remote.registerExistingProject({path:'/missing'}), /不是目录/);
+    const p=await remote.registerExistingProject({path:root});
+    assert.deepEqual(p,{id:'linux-only',name:"a project; literal's",roots:[root]});
+    assert.deepEqual(await remote.registerExistingProject({path:root,name:'Do not rename'}),p);
+    assert.equal(requests.filter(r=>r.method==='project/create').length,1);
+    assert.equal(requests.some(r=>r.method==='fs/createDirectory'),false);
+    assert.deepEqual(await remote.listProjects(),[p]);
+    assert.deepEqual(await router.forConnection().listProjects(),[]);
+    assert.equal(commands.length,2);
+    assert.equal(commands[1],'exec codex app-server');
+    const renamed=store.saveSshConnection({target:'dev@lab',name:'New label'});
+    assert.equal(renamed.id,saved.id);
+    assert.equal(router.listConnections().at(-1).name,'New label');
+    assert.equal(router.forConnection(saved.id),remote);
+    store.deleteSshConnection(saved.id);
+    assert.throws(()=>router.forConnection(saved.id),/找不到/);
+    assert.equal(local.calls.length,0);
+  } finally {await router.close();store.close();}
+});
+
+test('Desktop SSH registrations and opaque disconnected device projects keep their host identity', async t => {
+  const files=fixture(t), calls=[], native=[], local=stub('Windows');
+  const sshId='remote-ssh-discovered:lab', deviceId='remote-control:opaque';
+  const desktopStateFile=files.write('desktop.json',{
+    'codex-managed-remote-connections':[{hostId:sshId,displayName:'SSH Lab',sshAlias:'lab'}],
+    'remote-projects':[
+      {hostId:sshId,remotePath:'/work/project',label:'SSH project'},
+      {hostId:deviceId,remotePath:'/work/project',label:'Device project'},
+    ],
+  });
+  const linux=linuxProcess(calls,native);
+  const router=new CodexConnections({platform:'linux',localClient:local,desktopStateFile,configFile:null,spawnProcess:(exe,args)=>{
+    assert.equal(exe,'ssh');
+    assert.equal(args.at(-2),'lab');
+    return linux('wsl.exe',['--distribution','Ubuntu','--cd','~','--exec',args.at(-1).includes('test -S')?'sh':'codex']);
+  }});
+  try {
+    assert.ok(router.listConnections().find(h=>h.id===deviceId).unavailableReason);
+    assert.equal(router.registeredProjects(deviceId)[0].name,'Device project');
+    assert.throws(()=>router.forConnection(deviceId), /没有.*SSH/);
+    assert.equal(calls.length,0);
+    const ssh=router.forConnection(sshId);
+    const [project]=await ssh.listProjects();
+    assert.equal(project.name,'SSH project');
+    await ssh.createThread({projectId:project.id});
+    assert.equal(calls.find(x=>x.method==='thread/start').params.cwd,'/work/project');
+    assert.deepEqual(await router.forConnection('local').listProjects(),[]);
+    files.write('desktop.json',{'remote-projects':[]});
+    assert.deepEqual(router.registeredProjects(deviceId),[]);
+    assert.throws(()=>router.forConnection(sshId),/找不到/);
   } finally { await router.close(); }
 });
 

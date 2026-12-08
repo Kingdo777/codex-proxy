@@ -263,6 +263,30 @@ test('archiving a project invalidates its displayed numbers, its open thread men
   }
 });
 
+test('archived chats leave both the selectable menu and a saved project count without renumbering unaffected projects', async () => {
+  const f = fixture();
+  f.local.threads.push({id:'extra',title:'待归档',cwd:'/projects/sample',updatedAt:10});
+  f.local.projects.push({id:'other',name:'另一个项目',roots:['/other']});
+  const before = await f.sequence(['2','1']);
+  assert.match(before, /`1` 本地项目 · 3 条对话/);
+  const stored = structuredClone(f.sessions.get('test'));
+  await f.sequence(['1','1']);
+  f.local.threads.splice(0,1);
+  f.local.threads.pop();
+  // A second project's newer chat changes the catalogue sort order.
+  f.local.threads.push({id:'other-chat',title:'另一项任务',cwd:'/other',updatedAt:100});
+  assert.match(await f.send('继续归档的任务'), /对话列表已有变动/);
+  assert.deepEqual(f.local.writes, []);
+  const back = await f.send('0');
+  assert.match(back, /`1` 本地项目 · 1 条对话/);
+  assert.match(back, /`2` 另一个项目 · 1 条对话/);
+  f.sessions.set('test',stored);
+  assert.match(await f.send('重显之前的菜单'), /`1` 本地项目 · 1 条对话/);
+  const list = await f.send('1');
+  assert.match(list, /本地第二个任务/);
+  assert.doesNotMatch(list, /待归档|本地任务/);
+});
+
 test('standalone chats and the combined legacy history allow continuation and never offer creation', async () => {
   const f = fixture();
   f.local.api.projectCatalog = async () => ({ authoritative: false, projects: [] });

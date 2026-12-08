@@ -266,6 +266,8 @@ internal sealed class ProxyWindow : Form
             var core = browser.CoreWebView2;
             core.Settings.AreHostObjectsAllowed = false;
             core.Settings.AreDevToolsEnabled = false;
+            core.Settings.IsStatusBarEnabled = false;
+            DesktopApp.Trace("WebView2 status bar enabled="+core.Settings.IsStatusBarEnabled);
             core.NavigationStarting += delegate(object sender, CoreWebView2NavigationStartingEventArgs nav) {
                 Uri dest;
                 if (!Uri.TryCreate(nav.Uri, UriKind.Absolute, out dest) || !Local(dest)) {

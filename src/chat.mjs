@@ -98,6 +98,7 @@ const location = frame => markdownLabel(frame.host);
 const labelFor = frame => [location(frame), frame.project && markdownLabel(frame.project.name),
   markdownLabel(frame.thread?.title || '新对话')].filter(Boolean).join(' / ');
 const invalid = '请使用当前菜单中显示的编号。';
+const projectLabel = p => markdownLabel(p.name) + ' · ' + p.threads.length + ' 条对话';
 
 function frameFor(screen, previous, changes) {
   return {
@@ -138,7 +139,7 @@ async function describe(codex, state, f) {
     case 'projects': {
       f.heading = '选择项目';
       const projects = await codex.workspace(f);
-      const pages = paginate(f, projects.map(p => option('project', markdownLabel(p.name) + ' · ' + p.threads.length + ' 条对话',
+      const pages = paginate(f, projects.map(p => option('project', projectLabel(p),
         { key: p.key, name: p.name, cwd: p.roots.find(Boolean) || '' })));
       if (f.connectionId === 'local' && f.mode === 'view') f.options.push(option('remote', '查看远程项目'));
       return '**' + (f.mode === 'view' ? '只读查看' : '交互模式') + ' · ' + location(f) + '项目' + pages + '**\n\n' +
@@ -223,14 +224,24 @@ async function reconcileMenu(codex, state) {
   const f = top(state);
   if (f.screen !== 'projects' && !f.project) return;
   const projects = await codex.workspace(f);
-  const project = f.project && projects.find(item => item.key === f.project.key);
+  const byKey = new Map(projects.map(p => [p.key, p]));
+  const project = f.project && byKey.get(f.project.key);
   const missingOption = f.screen === 'projects' && f.options.some(o =>
-    o.action === 'project' && !projects.some(item => item.key === o.value.key));
+    o.action === 'project' && !byKey.has(o.value.key));
   if ((f.project && !project) || missingOption) {
     while (state.stack.length > 1 && top(state).project) state.stack.pop();
     const scope = { project: null, thread: null, mode: f.mode, connectionId: f.connectionId, host: f.host };
     const body = await open(codex, state, 'projects', scope, top(state).screen === 'projects');
     return '项目列表已有变动，请从当前列表重新选择。\n\n' + body;
+  }
+  if (f.screen === 'projects') {
+    // Keep the numbers the user already saw; update their names and counts
+    // when returning to a saved page or repeating an invalid selection.
+    for (const choice of f.options.filter(o => o.action === 'project')) {
+      const latest = byKey.get(choice.value.key);
+      choice.value.name = latest.name;
+      choice.label = projectLabel(latest);
+    }
   }
   if (!project) return;
   const threadIds = new Set(project.threads.map(thread => thread.id));

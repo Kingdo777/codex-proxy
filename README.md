@@ -52,7 +52,23 @@ GitHub API 限流或暂时无法连接时，更新器会尝试从本仓库的正
 
 ### 本机和远程项目
 
-创建项目时选择连接，输入目标机器上的绝对目录路径，再选择使用目录名或输入项目名称。进入已有远程项目时，项目、对话和模型均来自选中的 Codex 服务。Windows 可发现 Codex 桌面端已登记的 WSL 项目，使用该发行版自己的 Codex。WSL 项目的路径使用 `/home/…` 等 Linux 写法。
+工作台按主机显示本机、WSL 和远程项目。项目对话数只统计当前账号可见的未归档对话。聊天菜单可以选择远程连接，再查看项目或续聊。连接中断时，概览会标记该主机，其余主机仍可查看。
+
+Windows 上的 WSL 项目由本机 Codex 桌面登记，代理通过相应发行版的 Codex 读取。只在另一台电脑上登记的 SSH 项目，可以在 **设置 → 远程连接** 添加同一台 Linux 主机。填写当前电脑可用的 OpenSSH 别名或 `用户@主机`，使用原来的 Linux 账户和 Codex 登录。端口和密钥可以配置在当前用户的 SSH 配置文件里。首次连接先在终端核验主机指纹，并确认 SSH 能免交互登录，远程命令能找到 `codex`。
+
+保存后即可查看服务器已有的项目。若项目目录只登记在另一台电脑上，可同时填写 Linux 上的已有项目绝对路径，代理会在远端确认目录存在后登记。聊天里的「创建项目」另支持在所选主机上创建新目录。
+
+#### 本机远程连接配置接口
+
+默认管理地址为 `http://127.0.0.1:4317`。使用 JSON 请求体时设置 `Content-Type: application/json`。
+
+| 请求 | 用途 |
+| --- | --- |
+| `GET /api/connections` | 列出当前可用的连接配置。手动保存的 SSH 主机另有 `target` 字段 |
+| `POST /api/connections` | 传入 `{"target":"dev@server","name":"开发机","port":2222}`，保存并返回连接记录及 `id`。名称和端口可省略，省略端口时遵循 OpenSSH 配置。相同目标和端口重复保存会复用原 ID |
+| `POST /api/connections/project` | 传入 `{"id":"上一步返回的 ID","path":"/home/dev/repo"}`，在该主机上登记已有项目 |
+| `GET /api/overview?connection=<URL 编码后的连接 ID>` | 查询此主机的连接状态、项目和对话 |
+| `DELETE /api/connections` | 传入 `{"id":"连接 ID"}`，移除这台电脑上手动保存的 SSH 连接 |
 
 其他远程 App Server 可通过 `CODEX_PROXY_CONNECTIONS_FILE` 指向 JSON 文件注册。连接名会出现在聊天菜单中，`tokenFile` 的相对路径以配置文件所在目录为准。更新配置文件后重启代理。
 

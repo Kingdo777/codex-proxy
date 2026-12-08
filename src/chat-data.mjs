@@ -29,7 +29,11 @@ export async function loadWorkspace(codex) {
   const roots = [...projects.values()].flatMap(project => project.roots.map(root => ({
     path: pathKey(root), project,
   }))).filter(entry => entry.path).sort((a, b) => b.path.length - a.path.length);
+  const seen = new Set();
   for (const thread of threads) {
+    // A live thread can move across a pagination cursor while a host is read.
+    if (seen.has(thread.id)) continue;
+    seen.add(thread.id);
     const cwd = pathKey(thread.cwd);
     let project;
     if (thread.projectId) {

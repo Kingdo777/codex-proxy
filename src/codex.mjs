@@ -5,6 +5,17 @@ import { posix, win32 } from 'node:path';
 import { createInterface } from 'node:readline';
 import app from '../package.json' with { type: 'json' };
 
+// Desktop lists interactive threads from the current account's state index.
+// Its ordinary sidebar excludes ephemeral work and background suggestions.
+const threadList = { limit: 100, modelProviders: [], sourceKinds: [], currentAccountOnly: true, useStateDbOnly: true };
+
+function visibleThread(thread) {
+  return Boolean(thread?.id) && !thread.archived && !thread.archivedAt && !thread.ephemeral &&
+    !thread.parentThreadId && !thread.attachedToThreadId && !thread.source?.subAgent &&
+    thread.source !== 'exec' && thread.threadSource !== 'ambient_suggestions' &&
+    !/(?:^|[\\/])archived_sessions[\\/](?:\d{4}[\\/]\d{2}[\\/]\d{2}[\\/])?rollout-[^\\/]+\.jsonl$/i.test(thread.path || '');
+}
+
 function metadata(thread) {
   const preview = thread.preview?.trim().split('\n')[0].slice(0, 100);
   const name = thread.name?.trim();
@@ -505,9 +516,9 @@ export class CodexClient {
 
   async listThreads() {
     const threads = await this.pages('thread/list', {
-      limit: 100, sortKey: 'updated_at', modelProviders: [], currentAccountOnly: true, archived: false,
+      ...threadList, sortKey: 'updated_at', archived: false,
     });
-    return threads.map(metadata);
+    return threads.filter(visibleThread).map(metadata);
   }
 
   async archivedThreadIds(ids) {
@@ -515,11 +526,37 @@ export class CodexClient {
     for (let i = 0; i < ids.length; i += 100) {
       const batch = ids.slice(i, i + 100);
       const archived = await this.pages('thread/list', {
-        limit: 100, archived: true, modelProviders: [], currentAccountOnly: true, includedThreadIds: batch,
+        ...threadList, archived: true, includedThreadIds: batch,
       });
       for (const thread of archived) if (batch.includes(thread.id)) matches.add(thread.id);
     }
     return matches;
+  }
+
+  async visibleCreatedThreads(candidates) {
+    if (!candidates.length) return [];
+    const archived = await this.archivedThreadIds(candidates.map(t => t.id));
+    const visible = [];
+    for (const cached of candidates) {
+      if (archived.has(cached.id)) continue;
+      try {
+        // A named empty chat survives a restart but is absent from the active
+        // list until its first turn. Only preserve a verifiable empty proxy chat.
+        const { thread } = await this.request('thread/read', { threadId: cached.id });
+        if (!visibleThread(thread) || thread.id !== cached.id ||
+            !['codex-proxy', 'codex-proxy-standalone'].includes(thread.threadSource)) continue;
+        const turns = thread.historyMode === 'paginated'
+          ? (await this.request('thread/turns/list', { threadId: cached.id, limit: 1, itemsView: 'notLoaded' })).data
+          : (await this.request('thread/read', { threadId: cached.id, includeTurns: true })).thread.turns;
+        if (!turns.length) {
+          const item = metadata(thread);
+          visible.push({ ...item, projectId: item.projectId || cached.projectId || null });
+        }
+      } catch (error) {
+        if (error.code !== -32600 || !/^(?:thread not (?:loaded|found)|no rollout found for thread)\b/i.test(error.message)) throw error;
+      }
+    }
+    return visible;
   }
 
   async listModels() {

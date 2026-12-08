@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { chmodSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -41,6 +41,10 @@ export class Store {
         connectionId TEXT NOT NULL, threadId TEXT NOT NULL, metadata TEXT NOT NULL,
         PRIMARY KEY (connectionId,threadId)
       );
+      CREATE TABLE IF NOT EXISTS ssh_connections (
+        id TEXT PRIMARY KEY, target TEXT NOT NULL, name TEXT NOT NULL,
+        port INTEGER NOT NULL DEFAULT 0, UNIQUE(target,port)
+      );
       CREATE TABLE IF NOT EXISTS inbox (
         id INTEGER PRIMARY KEY, account TEXT NOT NULL, sessionId TEXT NOT NULL,
         text TEXT NOT NULL, running INTEGER NOT NULL DEFAULT 0
@@ -66,6 +70,20 @@ export class Store {
 
   settings() {
     return this.db.prepare('SELECT url,appId,token,secret FROM settings WHERE id=1').get();
+  }
+
+  listSshConnections() {
+    return this.db.prepare('SELECT id,name,target,NULLIF(port,0) AS port FROM ssh_connections ORDER BY rowid').all();
+  }
+
+  saveSshConnection({ name, target, port }) {
+    return this.db.prepare(`INSERT INTO ssh_connections(id,name,target,port) VALUES(?,?,?,?)
+      ON CONFLICT(target,port) DO UPDATE SET name=excluded.name RETURNING id,name,target,NULLIF(port,0) AS port`)
+      .get('ssh:' + randomUUID(), name, target, port ?? 0);
+  }
+
+  deleteSshConnection(id) {
+    return this.db.prepare('DELETE FROM ssh_connections WHERE id=?').run(id).changes > 0;
   }
 
   saveSettings({ url, appId, token }) {

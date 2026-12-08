@@ -119,6 +119,7 @@ try {
   assert.ok(trace().includes(' '+owned.pid+' WebView2 controller ready; browser fills client area=True'),
     'The page should fill the whole window client area below the Windows title bar');
   await checkpoint(owned.pid,'version-and-check');
+  assert.ok(trace().includes(' '+owned.pid+' WebView2 status bar enabled=False'));
   await checkpoint(owned.pid,'chat-menu');
   const second=launch(exe);
   await until('duplicate activation',()=>second.exitCode!==null);
