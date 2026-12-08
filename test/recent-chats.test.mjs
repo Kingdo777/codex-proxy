@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { loadRecentChats } from '../src/chat-data.mjs';
+import { loadRecentChats, projectStatus, threadStatus, titleOf } from '../src/chat-data.mjs';
 
 function host(id, rows, pageLimit = 100) {
   const calls = [];
@@ -18,7 +18,7 @@ function host(id, rows, pageLimit = 100) {
 
 function registry(...hosts) {
   return {
-    listConnections: () => hosts.map(({id, name, unavailableReason}) => ({id, name, unavailableReason})),
+    listConnections: () => hosts.map(({id, name, kind, unavailableReason}) => ({id, name, kind, unavailableReason})),
     forConnection: id => hosts.find(h => h.id === id),
   };
 }
@@ -89,4 +89,74 @@ test('a broken cursor or a later network failure preserves confirmed rows and ma
   assert.deepEqual(result.unavailableHosts.map(h => h.id),['a','b']);
   assert.equal(result.hasMore,false);
   await assert.rejects(loadRecentChats(all,Number.MAX_SAFE_INTEGER),/页码/);
+});
+
+test('recent status reads target only unresolved chats on the visible page and preserve host ownership and order', async () => {
+  const unloaded=(id,updatedAt,extra)=>({id,updatedAt,status:{type:'notLoaded'},...extra});
+  const a=host('a',[...Array.from({length:5},(_,i)=>unloaded('earlier-'+i,100-i)),
+    unloaded('same',58),unloaded('known',55,{lastTurnStatus:'empty'}),unloaded('next',50)]);
+  const b=host('b',[unloaded('same',59),unloaded('live',57,{status:'active'})]);
+  const c=host('c',[unloaded('flaky',56)]);
+  const calls=[];
+  a.kind='endpoint'; b.kind='wsl'; c.kind='ssh';
+  for (const client of [a,b,c]) client.lastTurnStatuses = async rows => {
+    calls.push([client.id,rows.map(t=>t.id)]);
+    if (client===c) throw new Error('transient');
+    return rows.map(t=>({id:t.id,connectionId:'wrong-host',title:'unrelated replacement',
+      lastTurnStatus:client===a ? 'failed' : 'completed',lastTurnCompletedAt:56}));
+  };
+  const {chats,hasMore,unavailableHosts}=await loadRecentChats(registry(a,b,c),2,5);
+  assert.deepEqual(calls.sort(),[['a',['same']],['b',['same']],['c',['flaky']]]);
+  assert.deepEqual(chats.map(t=>[t.id,t.connectionId,t.connectionKind,threadStatus(t)]),[
+    ['same','b','wsl','最近一轮已完成'],['same','a','endpoint','最近一轮失败'],
+    ['live','b','wsl','进行中'],['flaky','c','ssh','未加载'],['known','a','endpoint','暂无对话记录'],
+  ]);
+  assert.ok(chats.every(t=>t.title===undefined));
+  assert.equal(chats[0].lastTurnCompletedAt,56);
+  assert.equal(hasMore,true);
+  assert.deepEqual(unavailableHosts,[]);
+});
+
+test('recent status lookups limit concurrent hosts and respect the native batch size', async () => {
+  let active=0, peak=0;
+  const batchSizes=[];
+  const hosts=Array.from({length:6},(_,i)=>{
+    const client=host('host-'+i,Array.from({length:i===0?33:1},(_,n)=>({id:'t'+n,updatedAt:50-n,status:'notLoaded'})));
+    client.lastTurnStatuses=async rows=>{
+      batchSizes.push(rows.length);
+      peak=Math.max(peak,++active);
+      await new Promise(resolve=>setImmediate(resolve));
+      active--;
+      return rows.map(t=>({...t,lastTurnStatus:'completed'}));
+    };
+    return client;
+  });
+  const {chats}=await loadRecentChats(registry(...hosts),1,40);
+  assert.equal(chats.length,38);
+  assert.ok(chats.every(t=>t.lastTurnStatus==='completed'));
+  assert.ok(peak>1 && peak<=4);
+  assert.equal(Math.max(...batchSizes),32);
+});
+
+test('project progress provides selectable chats, escaped one-line progress, and fallback statuses without emitting a second table', async () => {
+  const project={name:'A | B',threads:[
+    {id:'unavailable',title:'Other',status:'notLoaded',lastTurnStatus:'failed'},
+    {id:'working',title:'Old title',status:'active'},
+  ]};
+  const calls=[];
+  const {body,entries}=await projectStatus({getThread:async(id,options)=>{
+    calls.push([id,options]);
+    if(id==='unavailable') throw new Error('offline');
+    return {id,title:'A | B\nC',status:'active',turns:[{status:'inProgress',progress:'Checking <x> | y\n**line**'}]};
+  }},project);
+  assert.deepEqual(calls.map(c=>c[0]),['working','unavailable']);
+  assert.ok(calls.every(([,options])=>options.observe===false && options.includeContextUsage===false));
+  assert.equal(body,'**A \\| B · 项目进展**\n\n共 2 条对话。');
+  assert.deepEqual(entries.map(e=>[e.thread.id,titleOf(e.thread),e.status,e.progress]),[
+    ['working','A \\| B C','进行中','Checking \\<x\\> \\| y \\*\\*line\\*\\*'],['unavailable','Other','最近一轮失败','—'],
+  ]);
+  assert.deepEqual((await projectStatus({}, {name:'Empty',threads:[]})).entries,[]);
+  const capped=await projectStatus({getThread:async()=>({})},{name:'Many',threads:Array.from({length:6},(_,i)=>({id:'t'+i}))});
+  assert.equal(capped.entries.length,5);
+  assert.match(capped.body,/共 6 条对话。当前显示 5 条，发送 0 返回完整列表/);
 });

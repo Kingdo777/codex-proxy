@@ -152,7 +152,10 @@ function renderSimulator() {
       const row=make('tr');
       alignments.forEach((align,i)=>{
         const cell=make(tag);
-        if (tag==='th') cell.scope='col';
+        if (tag==='th') {
+          cell.scope='col';
+          cell.dataset.column=cells[i];
+        }
         if (align) cell.dataset.align=align;
         inline(cell,cells[i] || '');
         row.append(cell);
@@ -189,6 +192,7 @@ function renderSimulator() {
           list=null;
           const alignments=rules.map(rule=>rule.startsWith(':') ? (rule.endsWith(':')?'center':'left') : rule.endsWith(':')?'right':'');
           const wrap=make('div','sim-table-wrap'), table=make('table','sim-table');
+          if (header[0]==='编号' && header.length>=3) table.classList.add('sim-options-table');
           appendTableRow(table.createTHead(),header,alignments,'th');
           i++;
           while (lines[i+1]?.trim() && !startsBlock.test(lines[i+1])) {

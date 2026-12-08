@@ -230,4 +230,16 @@ test('413 keeps an office menu together or resends complete rows with their orig
   assert.equal(rest.pop(), header + '\n| `2` | 继续 |');
   assert.ok(rest.length > 1);
   assert.equal(rest.join(''), '`1`　' + longLabel);
+
+  const dataHeader = '| 编号 | 标题 | 所在主机 | 状态 |\n| --- | --- | --- | --- |';
+  const chats = Array.from({length:8}, (_,i) => '| `' + (i+1) + '` | 设计评审 | SSH · 开发机 | 空闲 |');
+  const data = dataHeader + '\n' + chats.join('\n');
+  const parts = await deliver('**最近对话**\n\n' + data + divider + homeMenu,
+    Buffer.byteLength(dataHeader + '\n' + chats.slice(0, 2).join('\n')));
+  assert.equal(parts.shift(), '**最近对话**');
+  assert.equal(parts.pop(), homeMenu);
+  assert.deepEqual(parts.flatMap(part => {
+    assert.ok(part.startsWith(dataHeader + '\n'));
+    return part.slice(dataHeader.length + 1).split('\n');
+  }), chats);
 });

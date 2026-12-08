@@ -12,6 +12,20 @@ const discoveredSshPrefix = 'remote-ssh-discovered:';
 const desktopProjectPrefix = 'desktop-wsl-root:';
 const remoteProjectPrefix = 'desktop-remote-root:';
 
+function primaryName(endpoint) {
+  if (!endpoint) return '本机 Codex';
+  try {
+    const url = new URL(endpoint);
+    if (['ws:', 'wss:'].includes(url.protocol) && url.hostname) {
+      const host = url.hostname.replace(/\.$/, '');
+      const loopback = host === 'localhost' || host.endsWith('.localhost') || /^127(?:\.\d+){3}$/.test(host) ||
+        host === '[::1]' || /^\[::ffff:7f[\da-f]{2}:[\da-f]{1,4}\]$/.test(host);
+      return loopback ? '本机 · Codex 服务' : '远程 · ' + host;
+    }
+  } catch { /* The transport reports invalid configuration when the user opens it. */ }
+  return '默认 Codex 服务';
+}
+
 function wslRoot(value) {
   const match = typeof value === 'string' && value.replaceAll('\\', '/')
     .match(/^\/\/(?:\?\/UNC\/)?(?:wsl\$|wsl\.localhost)\/([^/]+)(\/.*)?$/i);
@@ -95,7 +109,8 @@ export class CodexConnections {
     this.primaryWindows = platform === 'win32' && !localClient.endpoint;
     // Only the ordinary local app-server shares this process's filesystem.
     localClient.localRollouts = !localClient.endpoint;
-    this.entries.set('local', { id:'local', name:localClient.endpoint ? '默认 Codex 服务' : '本机 Codex', client:localClient });
+    this.entries.set('local', { id:'local', name:primaryName(localClient.endpoint),
+      kind:localClient.endpoint ? 'endpoint' : 'local', client:localClient });
     this.refresh();
   }
 
@@ -124,7 +139,7 @@ export class CodexConnections {
       client = new LinuxClient(run, remoteProjectPrefix, () => this.registeredProjects(id),
         '无法通过 SSH 连接远程 Codex。请确认该主机在线、此电脑已信任主机密钥并可免交互登录，且远程 SSH 环境中可以运行 codex。');
     }
-    const host = {id, name, signature, revision:++this.nextRevision, client, ssh: Boolean(config),
+    const host = {id, name, signature, revision:++this.nextRevision, client, kind:config ? 'ssh' : 'remote',
       ...(!client && {unavailableReason})};
     this.entries.set(id,host);
     return host;
@@ -213,15 +228,15 @@ export class CodexConnections {
     });
     const client = new LinuxClient(run, desktopProjectPrefix, () => this.registeredProjects(id),
       '无法连接 WSL ' + distro + ' 的 Codex。请确认发行版可用、其中已安装 Codex CLI 且已登录。');
-    const host = {id, name:'WSL · '+distro, revision:++this.nextRevision, distro, client};
+    const host = {id, name:'WSL · '+distro, kind:'wsl', revision:++this.nextRevision, distro, client};
     this.entries.set(id,host);
     return host;
   }
 
   listConnections() {
     this.refresh();
-    return [...this.entries.values()].map(({id,name,revision,unavailableReason})=>({
-      id, name, ...(revision && {revision}), ...(unavailableReason && {unavailableReason}),
+    return [...this.entries.values()].map(({id,name,kind,revision,unavailableReason})=>({
+      id, name, kind, ...(revision && {revision}), ...(unavailableReason && {unavailableReason}),
     }));
   }
 
@@ -246,7 +261,7 @@ export class CodexConnections {
       });
       return { ...catalog, projects };
     }
-    if (!host.distro && !host.ssh) return catalog;
+    if (!host.distro && host.kind !== 'ssh') return catalog;
     const registered = [...(this.desktopProjects.get(host.id)?.values() || [])];
     const nativeRoots = new Set(catalog.projects.flatMap(p => p.roots.map(path => posix.normalize(path))));
     const aliases = registered.filter(p => !nativeRoots.has(p.roots[0]));

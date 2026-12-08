@@ -124,11 +124,11 @@ test('pipes, backslashes and Markdown in project labels stay inside the original
   const f = fixture();
   f.local.projects[0].name = 'A | B \\| C *D*\nE';
   const text = await f.send('2');
-  assert.ok(menu(text).split('\n').includes('| `1` | A \\| B ' + '\\'.repeat(3) + '| C \\*D\\* E · 2 条对话 |'));
+  assert.ok(text.split('\n').includes('| `1` | A \\| B ' + '\\'.repeat(3) + '| C \\*D\\* E | 本机 Codex（本地） | 2 |'));
   const state = f.sessions.get('test');
   const frame = state.stack.at(-1);
-  frame.options[0].label = '旧菜单|多列\r\n另起一行';
-  assert.ok(menu(withMenu('正文', state)).split('\n').includes('| `1` | 旧菜单\\|多列 另起一行 |'));
+  frame.options[0].cells[0] = '旧菜单|多列\r\n另起一行';
+  assert.ok(withMenu('正文', state).split('\n').includes('| `1` | 旧菜单\\|多列 另起一行 | 本机 Codex（本地） | 2 |'));
 });
 
 test('read-only numeric navigation, history, precise external status, back, and stable list indexes', async () => {
@@ -138,13 +138,18 @@ test('read-only numeric navigation, history, precise external status, back, and 
   assert.match(main, /`1` \| 最近对话[\s\S]*`2` \| 选择对话[\s\S]*`3` \| 新对话/);
   assert.equal(menu(await f.send('003')), menu(main));
   const projects = await f.send('2');
-  assert.match(projects, /本地项目 · 2 条对话/);
+  assert.match(projects, /本地项目 \| 本机 Codex（本地） \| 2 \|/);
   const chats = await f.send('1');
   assert.match(chats, /`1` \| 本地任务/);
   f.local.threads[1].updatedAt = 30;
   const summary = await f.send('3');
-  assert.match(summary, /本地任务\*\* · 记录未确认结束/);
-  assert.match(summary, /第二个任务\*\* · 空闲/);
+  assert.match(summary, /^\| 编号 \| 标题 \| 所在主机 \| 状态 \| 最近进展 \|$/m);
+  assert.match(summary, /^\| `2` \| 本地任务 \| 本机 Codex（本地） \| 记录未确认结束 \| 运行验证 \|$/m);
+  assert.match(summary, /^\| `1` \| 本地第二个任务 \| 本机 Codex（本地） \| 空闲 \| 运行验证 \|$/m);
+  assert.doesNotMatch(summary, /^\| 编号 \| 标题 \| 所在主机 \| 状态 \|$/m);
+  assert.match(await f.send('1'), /^\*\*本地第二个任务\*\*/);
+  assert.equal(await f.send('0'), summary);
+  assert.equal(await f.send('0'), chats);
   const detail = await f.send('1');
   assert.match(detail, /^\*\*本地任务\*\*\n\n---\n\n对话状态：/);
   assert.match(detail, /记录未确认结束/);
@@ -208,10 +213,13 @@ test('an office project fetches last turns for unread entries on the selected pa
     return threads.map(t=>({...t,lastTurnStatus:'completed'}));
   };
   const first = await f.sequence(['2','1']);
-  assert.match(first,/本地任务 · 最近一轮已完成/);
+  assert.match(first,/本地任务 \| 本机 Codex（本地） \| 最近一轮已完成/);
+  assert.match(menu(first), /^\| `9` \| 下一页 \|$/m);
+  assert.doesNotMatch(menu(first), /本地任务|最近一轮已完成/);
   assert.equal(queries[0].length,7);
   const second = await f.send('9');
   assert.match(second,/最近一轮已完成/);
+  assert.match(menu(second), /^\| `7` \| 上一页 \|$/m);
   assert.equal(queries[1].length,6);
   assert.equal(new Set(queries.flat()).size,13);
 });
@@ -245,13 +253,13 @@ test('remote menus discover new hosts and never send old selections or prompts t
   f.connections.push(remote);
   const changed = await f.send('1');
   assert.match(changed, /远程连接列表已更新/);
-  assert.match(menu(changed), /`1` \| 开发机/);
+  assert.match(changed, /`1` \| 开发机 \| Codex 远程连接/);
   await f.sequence(['1', '1', '1', '3']);
   f.connections.splice(1, 1, { id:'other', name:'另一台主机' });
   const removed = await f.send('继续修改');
   assert.match(removed, /原连接已不在 Codex/);
-  assert.match(menu(removed), /`1` \| 另一台主机/);
-  assert.doesNotMatch(menu(removed), /开发机|\| 文字 \|/);
+  assert.match(removed, /`1` \| 另一台主机 \| Codex 远程连接/);
+  assert.doesNotMatch(removed, /开发机|\| 文字 \|/);
   assert.deepEqual(f.local.writes, []);
   assert.deepEqual(f.remote.writes, []);
 });
@@ -261,7 +269,7 @@ test('recent selections, native renames, and explicit continuation stay bound to
   f.remote.threads[0].updatedAt=24;
   f.local.api.listProjects = f.remote.api.listProjects = async () => { throw new Error('最近对话不应读取项目'); };
   const list = await f.send('1');
-  assert.match(menu(list), /`1` \| 远程任务 · 开发机[\s\S]*`2` \| 本地任务 · 本机/);
+  assert.match(list, /`1` \| 远程任务 \| 远程 · 开发机[\s\S]*`2` \| 本地任务 \| 本机 Codex（本地）/);
   const detail = await f.send('1');
   assert.match(detail, /远程任务/);
   assert.match(menu(detail), /`1` \| 查看进展[\s\S]*`2` \| 阅读对话记录[\s\S]*`3` \| 继续对话[\s\S]*`4` \| 重命名对话/);
@@ -272,15 +280,15 @@ test('recent selections, native renames, and explicit continuation stay bound to
   assert.equal(f.remote.threads[0].title,'远程周报');
   assert.equal(f.local.threads[0].title,'本地任务');
   const back = await f.send('0');
-  assert.match(menu(back), /`1` \| 远程周报 · 开发机[\s\S]*`2` \| 本地任务 · 本机/);
-  assert.doesNotMatch(menu(back),/远程任务/);
+  assert.match(back, /`1` \| 远程周报 \| 远程 · 开发机[\s\S]*`2` \| 本地任务 \| 本机 Codex（本地）/);
+  assert.doesNotMatch(back,/远程任务/);
   const talk = await f.sequence(['1','3']);
   assert.match(menu(talk), /`3` \| 选择模型[\s\S]*`4` \| 重命名对话[\s\S]*\| 文字 \|/);
   await f.sequence(['4','最终周报']);
   assert.equal(isChatPrompt('写周报',f.sessions.get('test')),true);
   assert.match(await f.send('写周报'), /开发机 \/ 最终周报/);
   assert.match(menu(await f.send('0')), /`3` \| 继续对话/);
-  assert.match(menu(await f.send('0')), /`1` \| 最终周报 · 开发机/);
+  assert.match(await f.send('0'), /`1` \| 最终周报 \| 远程 · 开发机/);
   assert.deepEqual(f.remote.writes,[{rename:'t',title:'远程周报'},{rename:'t',title:'最终周报'},{id:'t',text:'写周报',model:undefined}]);
   assert.deepEqual(f.local.writes,[]);
 });
@@ -288,7 +296,7 @@ test('recent selections, native renames, and explicit continuation stay bound to
 test('archiving a recent chat invalidates its displayed number, pending rename and open prompt without affecting another host', async () => {
   const f = fixture();
   const list = await f.send('1');
-  assert.match(menu(list), /`1` \| 本地任务/);
+  assert.match(list, /`1` \| 本地任务 \| 本机 Codex（本地）/);
   const recent = structuredClone(f.sessions.get('test'));
   await f.sequence(['1','4']);
   const rename = structuredClone(f.sessions.get('test'));
@@ -299,8 +307,8 @@ test('archiving a recent chat invalidates its displayed number, pending rename a
     f.sessions.set('test', snapshot);
     const updated = await f.send(text);
     assert.match(updated,/已不在可见列表/);
-    assert.match(menu(updated), /远程任务 · 开发机/);
-    assert.doesNotMatch(menu(updated), /本地任务 · 本机|\| 文字 \|/);
+    assert.match(updated, /远程任务 \| 远程 · 开发机/);
+    assert.doesNotMatch(updated, /本地任务 \| 本机|\| 文字 \|/);
   }
   assert.deepEqual(f.remote.writes,[]);
   assert.deepEqual(f.local.writes,[]);
@@ -318,10 +326,71 @@ test('renaming a chat from its project supports numeric titles and updates the r
   const confirmed = await f.send('123');
   assert.match(confirmed,/\*\*123\*\*/);
   const list = await f.send('0');
-  assert.match(menu(list),/`1` \| 123 ·/);
-  assert.doesNotMatch(menu(list),/本地任务 ·/);
+  assert.match(list,/`1` \| 123 \| 本机 Codex（本地）/);
+  assert.doesNotMatch(list,/本地任务 \|/);
   assert.match(await f.send('1'),/\*\*123\*\*/);
   assert.deepEqual(f.local.writes,[{rename:'t',title:'123'}]);
+});
+
+test('catalogues render typed columns and keep selectable rows distinct from numbered navigation', async () => {
+  const f = fixture();
+  Object.assign(f.connections[0], {kind:'endpoint', name:'远程 · configured.example'});
+  Object.assign(f.connections[1], {kind:'wsl', name:'WSL · Ubuntu'});
+  Object.assign(f.local.threads[0], {title:'周报 · 计划 | 讨论', lastTurnStatus:'completed'});
+  f.remote.threads[0].status = 'active';
+  const recent = await f.send('1');
+  assert.match(recent, /^\| 编号 \| 标题 \| 所在主机 \| 状态 \|$/m);
+  assert.ok(recent.includes('| `1` | 周报 · 计划 \\| 讨论 | 远程 · configured.example | 最近一轮已完成 |'));
+  assert.ok(recent.includes('| `2` | 远程任务 | WSL · Ubuntu | 进行中 |'));
+  assert.doesNotMatch(menu(recent), /\| `[1-9]\d*`|周报|远程任务/);
+  assert.doesNotMatch(recent, /本机 Codex|WSL · WSL|远程 · 远程/);
+
+  const projects = await f.sequence(['00','2']);
+  assert.match(projects, /^\| 编号 \| 项目 \| 所在主机 \| 对话数 \|$/m);
+  assert.match(menu(projects), /^\| `2` \| 选择远程项目 \|$/m);
+  const remote = await f.send('2');
+  assert.match(remote, /^\| 编号 \| 主机 \| 接入方式 \|$/m);
+  assert.match(remote, /^\| `1` \| WSL · Ubuntu \| WSL \|$/m);
+  const threads = await f.sequence(['1','1']);
+  assert.match(threads, /^\| `1` \| 远程任务 \| WSL · Ubuntu \| 进行中 \|$/m);
+  assert.doesNotMatch(menu(threads), /远程任务|WSL/);
+  assert.match(menu(threads), /^\| `3` \| 查看项目进展 \|$/m);
+  const models = await f.sequence(['1','3','3']);
+  assert.match(models, /^\| 编号 \| 模型 \| 模型 ID \| 默认 \|$/m);
+  assert.match(models, /^\| `1` \| Alpha \| alpha \| 是 \|$/m);
+  assert.doesNotMatch(menu(models), /Alpha/);
+  await f.send('1');
+  assert.equal(f.sessions.get('test').models.remote.t, 'alpha');
+  Object.assign(f.connections[1], {kind:'ssh', name:'SSH · lab'});
+  assert.match(await f.sequence(['00','1']), /^\| `2` \| 远程任务 \| 远程 · lab \| 进行中 \|$/m);
+});
+
+test('old chat choices gain structured cells without guessing titles from labels or reassigning a number', async () => {
+  const f = fixture();
+  const forgetCells = () => {
+    for (const choice of f.sessions.get('test').stack.at(-1).options) {
+      if (!choice.cells) continue;
+      delete choice.cells;
+      choice.label = '旧的展示字符串 · 切勿拆分 | 状态';
+    }
+  };
+  await f.send('1');
+  forgetCells();
+  f.remote.threads[1].updatedAt = 60;
+  f.local.threads[0].title = '真实 | 标题 · 空闲';
+  const recent = await f.send('重显');
+  assert.ok(recent.includes('| `1` | 真实 \\| 标题 · 空闲 | 本机 Codex（本地） | 未加载 |'));
+  assert.doesNotMatch(recent, /旧的展示字符串/);
+  assert.match(await f.send('1'), /^\*\*真实 \\\| 标题 · 空闲\*\*/);
+  await f.sequence(['00','2','1']);
+  forgetCells();
+  f.local.threads[1].updatedAt = 100;
+  const project = await f.send('重显');
+  assert.ok(project.includes('| `1` | 真实 \\| 标题 · 空闲 | 本机 Codex（本地） | 未加载 |'));
+  assert.doesNotMatch(project, /旧的展示字符串/);
+  assert.match(await f.send('2'), /^\*\*本地第二个任务\*\*/);
+  assert.deepEqual(f.remote.writes, []);
+  assert.deepEqual(f.local.writes, []);
 });
 
 test('a new chat requires a project, and project creation validates the directory on the selected host', async () => {
@@ -422,7 +491,9 @@ test('registering an existing directory shows its threads and backing out of a n
   assert.match(fallback, /项目已创建/);
   assert.match(fallback, /发送第一条/);
   f.local.api.listProjects = list;
-  assert.match(menu(await f.send('0')), /`2` \| 刷新对话列表/);
+  const fallbackList = await f.send('0');
+  assert.match(fallbackList, /^\| `1` \| 新对话 \| 本机 Codex（本地） \| 空闲 \|$/m);
+  assert.match(menu(fallbackList), /`2` \| 刷新对话列表/);
   await f.send('2');
   assert.equal(f.local.writes.filter(w => w.create).length, 2);
   assert.equal(f.local.writes.filter(w => w.thread).length, 2);
@@ -512,7 +583,7 @@ test('archived chats leave both the selectable menu and a saved project count wi
   f.local.threads.push({id:'extra',title:'待归档',cwd:'/projects/sample',updatedAt:10});
   f.local.projects.push({id:'other',name:'另一个项目',roots:['/other']});
   const before = await f.send('2');
-  assert.match(before, /`1` \| 本地项目 · 3 条对话/);
+  assert.match(before, /`1` \| 本地项目 \| 本机 Codex（本地） \| 3 \|/);
   const stored = structuredClone(f.sessions.get('test'));
   await f.sequence(['1','1','3']);
   f.local.threads.splice(0,1);
@@ -522,10 +593,10 @@ test('archived chats leave both the selectable menu and a saved project count wi
   assert.match(await f.send('继续归档的任务'), /对话列表已有变动/);
   assert.deepEqual(f.local.writes, []);
   const back = await f.send('0');
-  assert.match(back, /`1` \| 本地项目 · 1 条对话/);
-  assert.match(back, /`2` \| 另一个项目 · 1 条对话/);
+  assert.match(back, /`1` \| 本地项目 \| 本机 Codex（本地） \| 1 \|/);
+  assert.match(back, /`2` \| 另一个项目 \| 本机 Codex（本地） \| 1 \|/);
   f.sessions.set('test',stored);
-  assert.match(await f.send('重显之前的菜单'), /`1` \| 本地项目 · 1 条对话/);
+  assert.match(await f.send('重显之前的菜单'), /`1` \| 本地项目 \| 本机 Codex（本地） \| 1 \|/);
   const list = await f.send('1');
   assert.match(list, /本地第二个任务/);
   assert.doesNotMatch(list, /待归档|本地任务/);

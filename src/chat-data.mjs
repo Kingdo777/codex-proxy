@@ -48,17 +48,40 @@ async function recentOnHost(connections, host, needed) {
       for (const thread of batch.threads) {
         if (threadIds.has(thread.id)) continue;
         threadIds.add(thread.id);
-        chats.push({ ...thread, connectionId: host.id, host: host.name });
+        chats.push({ ...thread, connectionId: host.id, connectionKind:host.kind, host: host.name });
         if (chats.length === needed) break;
       }
       cursor = batch.nextCursor;
       if (cursor && cursors.has(cursor)) return { chats, unavailable: true };
       cursors.add(cursor);
     } while (cursor && chats.length < needed);
-    return { chats, unavailable: false };
+    return { chats, unavailable: false, client };
   } catch {
     // Keep any pages already received if the connection drops on a later one.
     return { chats, unavailable: true };
+  }
+}
+
+async function fillRecentStatuses(chats, clients) {
+  const pending = chats.filter(chat => liveState(chat) === 'notLoaded' && !chat.lastTurnStatus &&
+    !chat.turns?.at(-1)?.status && clients.get(chat.connectionId)?.lastTurnStatuses);
+  const groups = [...Map.groupBy(pending, chat => chat.connectionId)];
+  // Preserve the merged page order. A slow host cannot occupy every status-read slot.
+  for (let start = 0; start < groups.length; start += 4) {
+    await Promise.allSettled(groups.slice(start, start + 4).map(async ([id, rows]) => {
+      const client = clients.get(id);
+      for (let offset = 0; offset < rows.length; offset += 32) {
+        const batch = rows.slice(offset, offset + 32);
+        const byId = new Map((await client.lastTurnStatuses(batch)).map(row => [row.id, row]));
+        for (const row of batch) {
+          const update = byId.get(row.id);
+          if (update?.lastTurnStatus) {
+            row.lastTurnStatus = update.lastTurnStatus;
+            row.lastTurnCompletedAt = update.lastTurnCompletedAt ?? null;
+          }
+        }
+      }
+    }));
   }
 }
 
@@ -66,7 +89,7 @@ export async function loadRecentChats(connections, page = 1, pageSize = 8) {
   const end = page * pageSize;
   if (!Number.isSafeInteger(page) || page < 1 || !Number.isSafeInteger(pageSize) || pageSize < 1 ||
       !Number.isSafeInteger(end + 1)) throw new Error('最近对话的页码或每页条数无效。');
-  const hosts = connections.listConnections ? await connections.listConnections() : [{ id: 'local', name: '本机 Codex' }];
+  const hosts = connections.listConnections ? await connections.listConnections() : [{ id: 'local', name: '本机 Codex', kind: 'local' }];
   // The first end+1 visible rows per host suffice for a global page plus its
   // next-page indicator, regardless of how many results come from one host.
   const results = await Promise.all(hosts.map(host => recentOnHost(connections, host, end + 1)));
@@ -75,8 +98,10 @@ export async function loadRecentChats(connections, page = 1, pageSize = 8) {
   // Stable sort preserves Codex's native order within a host's equal timestamps.
   all.sort((a, b) => recency(b) - recency(a) ||
     (a.connectionId < b.connectionId ? -1 : a.connectionId > b.connectionId ? 1 : 0));
+  const chats = all.slice(end - pageSize, end);
+  await fillRecentStatuses(chats, new Map(hosts.map((host, i) => [host.id, results[i].client])));
   return {
-    chats: all.slice(end - pageSize, end),
+    chats,
     hasMore: all.length > end,
     unavailableHosts: hosts.filter((_, i) => results[i].unavailable).map(({ id, name }) => ({ id, name })),
   };
@@ -216,13 +241,14 @@ export async function projectStatus(codex, project) {
   const details = await Promise.allSettled(shown.map(thread => codex.getThread(thread.id, {
     limit: 1, observe: false, includeContextUsage: false,
   })));
-  const summary = '**' + markdownLabel(project.name) + ' · 项目进展**\n\n共 ' + project.threads.length + ' 条对话。';
-  const rows = shown.map((thread, index) => {
-    const snapshot = details[index].value || thread;
+  let body = '**' + markdownLabel(project.name) + ' · 项目进展**\n\n共 ' + project.threads.length + ' 条对话。';
+  if (shown.length < project.threads.length) body += '当前显示 ' + shown.length + ' 条，发送 0 返回完整列表。';
+  const entries = shown.map((thread, index) => {
+    const snapshot = { ...thread, ...details[index].value, id: thread.id };
     const turn = snapshot.turns?.at(-1);
     const status = threadStatus(snapshot);
-    const detail = turn?.progress || turn?.assistantText || turn?.userText;
-    return '- **' + titleOf(thread) + '** · ' + status + (detail ? '\n  ' + markdownLabel(detail, 180) : '');
+    const detail = turn?.progress || turn?.liveText || turn?.assistantText || turn?.userText;
+    return { thread:snapshot, status, progress:markdownLabel(detail, 180) || '—' };
   });
-  return [summary, rows.join('\n')].filter(Boolean).join('\n\n');
+  return {body, entries};
 }

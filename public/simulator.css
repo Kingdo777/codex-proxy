@@ -49,6 +49,15 @@
 .sim-table :is(th,td):first-child { min-width: 3.4em; }
 .sim-table [data-align="center"] { text-align: center; }
 .sim-table [data-align="right"] { text-align: right; }
+.sim-bubble:has(.sim-options-table) { width: min(100%,46rem); max-width: 100%; }
+.sim-options-table { table-layout: fixed; min-width: 14rem; }
+.sim-options-table th:first-child { width: 3.8em; }
+.sim-options-table th[data-column="所在主机"] { width: 24%; }
+.sim-options-table th[data-column="状态"] { width: 21%; }
+.sim-options-table th:is([data-column="对话数"],[data-column="默认"]) { width: 5.8em; }
+.sim-options-table th[data-column="模型 ID"] { width: 38%; }
+.sim-options-table th[data-column="接入方式"] { width: 36%; }
+.sim-bubble:has(.sim-options-table) > hr:last-of-type ~ .sim-table-wrap { width: fit-content; min-width: min(100%,15em); }
 .sim-notice { border-top: 1px solid #ebd9bc; background: #fcf5e8; color: #775326; padding: 6px 18px; font-size: 12px; overflow-wrap: anywhere; }
 .sim-compose { border-top: 1px solid var(--line); background: white; padding: 13px 20px 15px; }
 .sim-shortcuts { gap: 6px; flex-wrap: wrap; margin-bottom: 9px; }
@@ -71,6 +80,10 @@
   .sim-actions { gap: 3px; }
   .sim-bubble { max-width: 96%; font-size: 13px; padding: 8px 10px; }
   .sim-table th,.sim-table td { padding: 4px 7px; }
+  .sim-options-table { font-size: 12px; }
+  .sim-options-table th,.sim-options-table td { padding: 5px 4px; }
+  .sim-options-table th:first-child { width: 3em; }
+  .sim-options-table th:is([data-column="对话数"],[data-column="默认"]) { width: 4em; }
   .sim-log { padding: 12px; }
   .sim-compose { padding: 9px 10px; }
 }

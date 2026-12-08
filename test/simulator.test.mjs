@@ -97,8 +97,10 @@ async function waitFor(read, description) {
 function optionNumber(reply, label) {
   const footer = reply.slice(reply.lastIndexOf('\n\n---\n\n'));
   assert.match(footer,/^\| 输入 \| 操作 \|$/m);
-  const lines = footer.split('\n').map(line => /^\|\s*`(\d+)`\s*\|\s*(.*?)\s*\|$/.exec(line));
-  const option = lines.find(match => match && match[2].includes(label));
+  const tables = reply.split('\n\n').filter(block => /^\| (?:编号|输入) \| /.test(block));
+  const lines = tables.flatMap(table => table.split('\n').slice(2));
+  const option = lines.map(line => /^\|\s*`(\d+)`\s*\|\s*((?:\\.|[^\\|])*)\|/.exec(line))
+    .find(match => match && match[2].includes(label));
   assert.ok(option, 'Missing menu option: ' + label);
   return option[1];
 }

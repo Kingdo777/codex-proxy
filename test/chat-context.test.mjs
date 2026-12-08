@@ -99,7 +99,7 @@ test('stale selections cannot compact an archived chat or another host with the 
     sessions.set('office', state);
     const fallback = await send(input);
     assert.match(fallback, /已不在可见列表/);
-    assert.match(fallback, /本地任务 · 本机/);
+    assert.match(fallback, /本地任务 \| 本机 Codex（本地） \| 空闲/);
     assert.doesNotMatch(fallback, /远程任务|压缩已完成|已提交上下文压缩/);
   }
   assert.deepEqual([local.calls, remote.calls], [[], []]);

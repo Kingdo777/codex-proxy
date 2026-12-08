@@ -45,23 +45,23 @@ const CONCURRENCY = 6;
 function splitRejectedReply(text) {
   const divider = '\n\n---\n\n';
   const boundary = text.lastIndexOf(divider + '**可输入 · ');
-  const menu = boundary < 0 ? text : text.slice(boundary + divider.length);
-  const match = /^(?:(\*\*可输入 · [^\n]+\*\*)\n\n)?(\| 输入 \| 操作 \|\n\| --- \| --- \|)\n([\s\S]+)$/.exec(menu);
-  if (match) {
-    const [, heading, header, tableBody] = match;
-    const rows = tableBody.split('\n');
-    if (rows.every(row => /^\| .+? \| .* \|$/.test(row))) {
-      if (boundary > 0) return [text.slice(0, boundary), menu];
-      if (rows.length > 1) {
-        const middle = Math.ceil(rows.length / 2);
-        const first = (heading ? heading + '\n\n' : '') + header;
-        return [first + '\n' + rows.slice(0, middle).join('\n'), header + '\n' + rows.slice(middle).join('\n')];
-      }
-      if (heading) return [heading, header + '\n' + rows[0]];
-      // If one numbered option plus the table header exceeds the platform
-      // limit, send it as ordinary Markdown; a further 413 can split its text.
-      return [rows[0].slice(2, -2).replace(' | ', '　')];
+  if (boundary > 0) return [text.slice(0, boundary), text.slice(boundary + divider.length)];
+  const start = text.lastIndexOf('\n\n');
+  const prefix = start < 0 ? '' : text.slice(0, start);
+  const table = start < 0 ? text : text.slice(start + 2);
+  const [columns, separator, ...rows] = table.split('\n');
+  if (/^\| .+ \|$/.test(columns) && /^\|(?: --- \|){2,}$/.test(separator) &&
+      rows.length && rows.every(row => /^\| .+? \| .* \|$/.test(row))) {
+    if (prefix && !/^\*\*可输入 · [^\n]+\*\*$/.test(prefix)) return [prefix, table];
+    const header = columns + '\n' + separator;
+    if (rows.length > 1) {
+      const middle = Math.ceil(rows.length / 2);
+      const first = (prefix ? prefix + '\n\n' : '') + header;
+      return [first + '\n' + rows.slice(0, middle).join('\n'), header + '\n' + rows.slice(middle).join('\n')];
     }
+    if (prefix) return [prefix, table];
+    // A single row may already exceed the limit even without its header.
+    return [rows[0].slice(2, -2).replaceAll(' | ', '　')];
   }
   const chars = Array.from(text);
   if (chars.length < 2) return [];
