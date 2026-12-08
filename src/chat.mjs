@@ -1,4 +1,4 @@
-import { closeCodeFence, contextUsageLine, hasListError, hydrateListErrors, listError, loadRecentChats, loadWorkspace, markdownLabel, projectStatus, readHistory, statusOf, threadStatus, titleOf } from './chat-data.mjs';
+import { closeCodeFence, contextActionLabel, hasListError, hydrateListErrors, listError, loadRecentChats, loadWorkspace, markdownLabel, projectStatus, readHistory, statusOf, threadHeading, threadStatus, titleOf } from './chat-data.mjs';
 export { loadWorkspace } from './chat-data.mjs';
 
 const PAGE_SIZE = 8;
@@ -20,11 +20,10 @@ const home = (host = '本机') => ({
 function restore(stored) {
   if (stored?.menuVersion === MENU_VERSION && stored.stack?.length) {
     const state = structuredClone(stored);
+    state.models ??= {};
     for (const frame of state.stack) {
       if (frame.screen === 'home' && !frame.options.some(choice => choice.action === 'scene')) frame.options.push(sceneOption());
-      if (['detail', 'talk'].includes(frame.screen) && !frame.options.some(choice => choice.action === 'compact')) {
-        frame.options.push(compactOption());
-      }
+      if (isConversation(frame)) setConversationOptions(state, frame);
     }
     return state;
   }
@@ -37,6 +36,7 @@ function restore(stored) {
 const aliases = new Map(Object.entries({
   主菜单: 'home', 菜单: 'home', 帮助: 'home', help: 'home', 返回: 'back', 上一级: 'back', 场景: 'scene', 显示场景: 'scene',
   最近对话: 'recent', 新对话: 'new', 重命名: 'rename', 压缩: 'compact', 压缩上下文: 'compact',
+  '?': 'shortcuts', '？': 'shortcuts', 查看快捷指令: 'shortcuts', 快捷指令: 'shortcuts',
   查看: 'view', 交互: 'interact', 项目: 'projects', 选择项目: 'project', 对话: 'chats',
   选择对话: 'chat', 状态: 'status', 进展: 'status', 记录: 'history', 模型: 'models', 选择模型: 'model',
 }));
@@ -114,7 +114,7 @@ function savedCells(frame, choice) {
   }
 }
 
-export function withMenu(body, state, defaultScene = 'pc') {
+export function withMenu(body, state, defaultScene = 'pc', { showShortcuts = false } = {}) {
   const frame = state?.menuVersion === MENU_VERSION && state.stack?.length ? top(state) : home();
   const mobile = effectiveScene(state, defaultScene) === 'mobile';
   const [rowAction, ...headers] = listTables[frame.screen] || [];
@@ -126,9 +126,9 @@ export function withMenu(body, state, defaultScene = 'pc') {
     if (rowAction && choice.action === rowAction) {
       const cells = choice.cells || savedCells(frame, choice);
       if (mobile) {
-        addInput(number, choice.mobileName || cells[0]);
-        if (choice.errorSummary) rows.push('错误：' + choice.errorSummary);
-        if (frame.screen === 'projectStatus' && cells[3] && cells[3] !== '—') rows.push('进展：' + cells[3]);
+        dataRows.push(number + ' ' + (choice.mobileName || cells[0]));
+        if (choice.errorSummary) dataRows.push('错误：' + choice.errorSummary);
+        if (frame.screen === 'projectStatus' && cells[3] && cells[3] !== '—') dataRows.push('进展：' + cells[3]);
       } else dataRows.push('| ' + [number, ...cells.map(menuCell)].join(' | ') + ' |');
     } else addInput(number, choice.label);
   }
@@ -138,11 +138,13 @@ export function withMenu(body, state, defaultScene = 'pc') {
   if (frame.screen === 'rename') addInput('新名称', '重命名当前对话');
   if (frame.screen !== 'home') { addInput('`0`', '返回上一级'); addInput('`00`', '主菜单'); }
   let content = closeCodeFence(String(body).trimEnd());
-  if (dataRows.length) {
+  if (mobile && dataRows.length) content += '\n\n' + dataRows.join('  \n');
+  else if (dataRows.length) {
     const table = ['| ' + headers.join(' | ') + ' |', '| ' + headers.map(() => '---').join(' | ') + ' |', ...dataRows];
     content += '\n\n' + table.join('\n');
   }
-  return content + '\n\n---\n\n**可输入 · ' + frame.heading + '**\n\n' + rows.join(mobile ? '  \n' : '\n');
+  if (mobile && !showShortcuts) return content + '\n\n---\n\n`?` 查看快捷指令';
+  return content + '\n\n---\n\n**' + (mobile ? '快捷指令' : '可输入') + ' · ' + frame.heading + '**\n\n' + rows.join(mobile ? '  \n' : '\n');
 }
 
 // A menu and its selected action must use the same catalogue snapshot. Writes
@@ -170,6 +172,39 @@ async function visibleThread(client, id) {
   return threads.some(thread => thread.id === id);
 }
 const selectedModel = (state, frame) => state.models[frame.connectionId]?.[frame.thread?.id];
+const isConversation = frame => ['detail', 'talk'].includes(frame.screen);
+
+function setConversationOptions(state, frame) {
+  const current = frame.info?.model;
+  const next = selectedModel(state, frame);
+  const model = ['切换模型', current && markdownLabel(current),
+    next && next !== current && '下轮：' + markdownLabel(next)].filter(Boolean).join(' · ');
+  const models = option('models', model);
+  const compact = option('compact', contextActionLabel(frame.info?.contextUsage, frame.info?.compactionStatus));
+  frame.options = [option('status', '查看进展与已生成内容'), option('history', '阅读对话记录'),
+    frame.screen === 'talk' ? models : option('continue', '继续对话'), option('rename', '重命名对话'), compact];
+  if (frame.screen === 'detail') frame.options.push(models);
+}
+
+function updateConversationInfo(state, source, info) {
+  for (const frame of state.stack) {
+    if (isConversation(frame) && frame.connectionId === source.connectionId && frame.thread?.id === source.thread?.id) {
+      frame.info = { ...frame.info, ...info };
+      setConversationOptions(state, frame);
+    }
+  }
+}
+
+async function describeConversation(codex, state, frame, showProgress = false) {
+  const thread = await getClient(codex, frame).getThread(frame.thread.id, { limit: 1 });
+  const { model, contextUsage, compactionStatus } = thread;
+  frame.info = { model, contextUsage, compactionStatus, status:thread.status?.type ?? thread.status,
+    lastTurnStatus:thread.turns?.at(-1)?.status ?? thread.lastTurnStatus,
+    lastTurnCompletedAt:thread.turns?.at(-1)?.completedAt ?? thread.lastTurnCompletedAt };
+  updateConversationInfo(state, frame, frame.info);
+  if (isConversation(frame)) setConversationOptions(state, frame);
+  return statusOf(thread, { showProgress });
+}
 const location = frame => markdownLabel(frame.host);
 const labelFor = (frame, scene) => [scene !== 'mobile' && location(frame), frame.project && markdownLabel(frame.project.name),
   markdownLabel(frame.thread?.title || '新对话')].filter(Boolean).join(' / ');
@@ -307,20 +342,20 @@ async function describe(codex, state, f) {
     case 'detail':
     case 'talk': {
       f.heading = f.screen === 'talk' ? '对话交互' : '只读对话';
-      f.options.push(option('status', '查看进展与已生成内容'), option('history', '阅读对话记录'));
-      if (f.screen === 'talk') f.options.push(option('models', '选择模型'));
-      else f.options.push(option('continue', '继续对话'));
-      f.options.push(option('rename', '重命名对话'), compactOption());
-      if (f.fresh) return '**新对话 · ' + labelFor(f, codex.scene) + '**\n\n---\n\n' + contextUsageLine(null) + '\n\n发送第一条消息开始对话。';
-      const thread = await client().getThread(f.thread.id, { limit: 1 });
-      return statusOf(thread, selectedModel(state, f), codex.scene);
+      f.contentLayout = 1;
+      if (f.fresh) {
+        setConversationOptions(state, f);
+        return '**' + threadHeading({ ...f.thread, lastTurnStatus:'empty' }) + '**\n\n---\n\n发送第一条消息开始对话。';
+      }
+      return describeConversation(codex, state, f);
     }
     case 'rename':
       f.heading = '重命名对话';
       return '**重命名对话**\n\n当前名称：' + titleOf(f.thread);
     case 'history': {
       f.heading = '对话记录';
-      const entry = await readHistory(client(), f.thread.id, String(f.page), codex.scene);
+      f.contentLayout = 1;
+      const entry = await readHistory(client(), f.thread.id, String(f.page));
       if (entry.older) f.options.push(option('page', '上一轮 · 更早', f.page + 1));
       if (entry.newer) f.options.push(option('page', '下一轮 · 更新', f.page - 1));
       return entry.body;
@@ -387,7 +422,7 @@ async function startProjectChat(codex, state, project) {
   }
   const threads = frameFor('threads', retry, { mode:'view' });
   state.stack[state.stack.length - 1] = await refreshAfterCreate(codex, state, threads, created);
-  return open(codex, state, 'talk', { mode:'interact', thread:{ id:created.id, title:created.title || '新对话' }, fresh:true });
+  return open(codex, state, 'talk', { mode:'interact', thread:{ id:created.id, title:created.title || '新对话' }, info:{ model:created.model }, fresh:true });
 }
 
 async function renameSelected(codex, state, name) {
@@ -400,7 +435,7 @@ async function renameSelected(codex, state, name) {
   for (const frame of state.stack) {
     if (frame.connectionId === f.connectionId && frame.thread?.id === f.thread.id) {
       frame.thread = { ...frame.thread, title };
-      frame.body = '**' + titleOf(frame.thread) + '**\n\n---\n\n对话名称已更新。';
+      frame.body = '**' + threadHeading({ ...frame.info, ...frame.thread }) + '**\n\n---\n\n对话名称已更新。';
     }
     for (const choice of frame.options) {
       const row = choice.value;
@@ -422,7 +457,8 @@ function back(state) {
 
 async function refreshScene(codex, state) {
   const f = top(state);
-  if ((f.renderedScene || 'pc') === codex.scene || ['home', 'createThread'].includes(f.screen)) return;
+  const oldLayout = (isConversation(f) || f.screen === 'history') && !f.contentLayout;
+  if (['home', 'createThread'].includes(f.screen) || ((f.renderedScene || 'pc') === codex.scene && !oldLayout)) return;
   const next = { ...f, options:[] };
   next.body = await describe(codex, state, next);
   state.stack[state.stack.length - 1] = next;
@@ -545,19 +581,20 @@ async function act(codex, state, choice) {
     case 'rename': return open(codex, state, 'rename', { fresh:f.fresh });
     case 'compact': {
       const result = await client().compactThread(f.thread.id);
-      return result.status === 'completed' ? '上下文压缩已完成。发送 `1` 查看当前用量。' :
-        '已提交上下文压缩。发送 `1` 查看压缩状态和当前用量。';
+      updateConversationInfo(state, f, { compactionStatus:result.status, ...(result.status === 'completed' && {contextUsage:null}) });
+      return result.status === 'completed' ? '上下文压缩已完成。' : '已提交上下文压缩。';
     }
     case 'page': return open(codex, state, f.screen, { page:value }, true);
     case 'refresh': return open(codex, state, 'threads', { page: 1 }, true);
     case 'projectStatus': return open(codex, state, 'projectStatus', {}, f.screen === 'projectStatus');
-    case 'status': return statusOf(await client().getThread(f.thread.id, { limit: 1 }), selectedModel(state, f), codex.scene);
+    case 'status': return describeConversation(codex, state, f, true);
     case 'history': return open(codex, state, 'history', { page: value || 1 }, f.screen === 'history');
     case 'models': return open(codex, state, 'models');
     case 'model': {
       const models = state.models[f.connectionId] || {};
       state.models[f.connectionId] = { ...models, [f.thread.id]: value.id };
       state.stack.pop();
+      updateConversationInfo(state, f, {});
       return '已为 **' + labelFor(f, codex.scene) + '** 选择 **' + markdownLabel(value.name) + '**，下次对话时生效。';
     }
     case 'path': return open(codex, state, 'path');
@@ -590,6 +627,7 @@ async function command(codex, state, { command, arg }) {
     if (refreshed) return refreshed;
     const current = top(state);
     if (current.screen === 'recent') return open(codex, state, 'recent', { page:current.page }, true);
+    if (isConversation(current)) return open(codex, state, current.screen, {fresh:current.fresh, info:current.info}, true);
     return await refreshScene(codex, state) || body;
   }
   if (command === 'interact' && !arg && f.screen === 'detail') return act(codex, state, option('continue'));
@@ -623,7 +661,7 @@ async function command(codex, state, { command, arg }) {
     if (f.project) return act(codex, state, option('projectStatus'));
   }
   if (command === 'history' && f.thread && (!arg || /^[1-9]\d*$/.test(arg))) return act(codex, state, option('history', '', Number(arg) || 1));
-  if (command === 'models' && f.screen === 'talk' && !arg) return act(codex, state, option('models'));
+  if (command === 'models' && isConversation(f) && !arg) return act(codex, state, option('models'));
   return invalid;
 }
 
@@ -656,10 +694,10 @@ export function createChatHandler({ codex: connections, getSession, saveSession,
     const stored = await getSession(sessionId);
     const state = restore(stored);
     const codex = menuRequest(connections, state, await getDefaultScene());
-    const deliver = async (sender, body, menu, fallback) => {
+    const deliver = async (sender, body, menu, fallback, options) => {
       const scene = effectiveScene(menu, fallback);
       const message = typeof body === 'function' ? body(scene) : body;
-      await sender(sessionId, withMenu(message, menu, fallback), scene);
+      await sender(sessionId, withMenu(message, menu, fallback, options), scene);
     };
     const primary = codex.listConnections?.().find(conn => conn.id === 'local');
     if (primary) state.stack[0].host = primary.name;
@@ -675,17 +713,25 @@ export function createChatHandler({ codex: connections, getSession, saveSession,
     const f = top(state);
     let parsed = parseMessage(text);
     // POSIX project paths begin with the same slash used by command shortcuts.
-    if (f.screen === 'path' && text.trim().startsWith('/') && !['back', 'home', 'scene'].includes(parsed.command)) {
+    if (f.screen === 'path' && text.trim().startsWith('/') && !['back', 'home', 'scene', 'shortcuts'].includes(parsed.command)) {
       parsed = { prompt: text };
     }
-    if (f.screen === 'rename' && !['back','home'].includes(parsed.command) && text.trim() !== '/scene') parsed = { prompt:text };
+    if (f.screen === 'rename' && !['back','home','shortcuts'].includes(parsed.command) && text.trim() !== '/scene') parsed = { prompt:text };
+    const showShortcuts = parsed.command === 'shortcuts' && !parsed.arg;
     let reply;
     let turnStarted = false;
+    let finalInfo;
     const currentMenu = async () => runPrompt ? await getSession(sessionId) || state : state;
     try {
       const leaving = !parsed.arg && ['home', 'back', 'view', 'recent', 'new', 'projects', 'scene'].includes(parsed.command);
       const refreshed = !leaving && await reconcileMenu(codex, state);
       if (refreshed) reply = refreshed;
+      else if (showShortcuts) {
+        const updated = await refreshScene(codex, state);
+        const current = top(state);
+        if (!updated && isConversation(current) && !current.fresh) current.body = await describeConversation(codex, state, current);
+        reply = current.body?.split('\n', 1)[0] || '**' + current.heading + '**';
+      }
       else if (!leaving && parsed.command === 'number' && (f.renderedScene || 'pc') !== codex.scene &&
           !['home','createThread'].includes(f.screen)) {
         const oldChoice = itemNumber(f, parsed.arg);
@@ -713,7 +759,7 @@ export function createChatHandler({ codex: connections, getSession, saveSession,
         const thread = !tracked && !f.fresh ? await client.getThread(f.thread.id, { limit: 1, includeContextUsage: false }) : null;
         if (tracked || thread?.status === 'active') {
           await client.steerTurn(f.thread.id, parsed.prompt, thread?.turns?.at(-1)?.id);
-          reply = '**已追加提示 · ' + labelFor(f, codex.scene) + '**\n\nCodex 将在当前任务中处理这条补充。';
+          reply = '**已追加提示 · ' + labelFor(f, codex.scene) + '（进行中）**\n\nCodex 将在当前任务中处理这条补充。';
         } else {
           delete f.fresh;
           await saveSession(sessionId, state);
@@ -724,19 +770,20 @@ export function createChatHandler({ codex: connections, getSession, saveSession,
             const progress = (body) => {
               if (sendProgress) pending = pending.then(async () => deliver(sendProgress, body, await currentMenu(), await getDefaultScene())).catch(() => {});
             };
-            progress(scene => '**已开始处理 · ' + labelFor(f, scene) + '**');
+            progress(scene => '**已开始处理 · ' + labelFor(f, scene) + '（进行中）**');
             try {
               const result = await client.sendTurn(f.thread.id, parsed.prompt, {
                 model: selectedModel(state, f),
                 onProgress(detail) {
                   if (!detail || Date.now() - lastUpdate < 45000) return;
                   lastUpdate = Date.now();
-                  progress(scene => '**Codex 进展 · ' + labelFor(f, scene) + '**\n\n' + detail);
+                  progress(scene => '**Codex 进展 · ' + labelFor(f, scene) + '（进行中）**\n\n' + detail);
                 },
               });
               const usage = client.peekContextUsage?.(f.thread.id);
-              return scene => '**Codex 回复 · ' + labelFor(f, scene) + '**\n\n' + closeCodeFence(result || '本轮已结束。') +
-                (usage ? '\n\n---\n\n' + contextUsageLine(usage) : '');
+              finalInfo = { contextUsage:usage ?? null, status:'idle', lastTurnStatus:'completed',
+                ...(selectedModel(state, f) && { model:selectedModel(state, f) }) };
+              return scene => '**Codex 回复 · ' + labelFor(f, scene) + '（已完成）**\n\n' + closeCodeFence(result || '本轮已结束。');
             } finally { await pending; }
           };
           reply = await (runPrompt ? runPrompt(operation) : operation());
@@ -752,9 +799,11 @@ export function createChatHandler({ codex: connections, getSession, saveSession,
     }
     if (!turnStarted) {
       if (reply === invalid) reply = await refreshScene(codex, state).catch(() => null) || top(state).body || invalid;
-      else if (top(state).mode === 'view' && !(f.screen === 'scene' && f !== top(state))) top(state).body = reply;
+      else if (!showShortcuts && top(state).mode === 'view' && !(f.screen === 'scene' && f !== top(state))) top(state).body = reply;
       await saveSession(sessionId, state);
     }
-    await deliver(send, reply, turnStarted ? await currentMenu() : state, turnStarted ? await getDefaultScene() : codex.defaultScene);
+    const menu = turnStarted ? restore(await currentMenu()) : state;
+    if (finalInfo) updateConversationInfo(menu, f, finalInfo);
+    await deliver(send, reply, menu, turnStarted ? await getDefaultScene() : codex.defaultScene, { showShortcuts });
   };
 }

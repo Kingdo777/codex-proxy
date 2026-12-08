@@ -49,8 +49,15 @@ test('scene settings work before robot configuration, keep callback credentials 
   worker.start();
   t.after(async()=>{await worker.stop();await Promise.all([close(receiver),close(callback),close(admin)]);store.close();await rm(dir,{recursive:true,force:true});});
   const original=store.settings();
+  const current=async id=>(await(await fetch(origin+'/api/simulator/messages?includeScene=1&sessionId='+id)).json()).scene;
+  assert.equal(await current('empty'),'pc');
   assert.deepEqual(await (await fetch(api)).json(),{scene:'pc'});
   assert.deepEqual(await (await request(api,'PUT',{scene:'mobile'})).json(),{scene:'mobile'});
+  assert.equal(await current('empty'),'mobile');
+  store.recordSimulatorMessage('empty','assistant','先前的 PC 回复','pc');
+  assert.equal(await current('empty'),'mobile');
+  store.saveSession({account:SIMULATOR_ACCOUNT,sessionId:'pc-override'},{scene:'pc'});
+  assert.equal(await current('pc-override'),'pc');
   for (const scene of [undefined,'PC','other',null,1]) assert.equal((await request(api,'PUT',{scene})).status,400);
   assert.equal((await request(api,'POST',{scene:'pc'})).status,405);
   assert.equal((await fetch(api,{method:'PUT',body:'pc'})).status,415);
@@ -69,7 +76,11 @@ test('scene settings work before robot configuration, keep callback credentials 
   assert.equal(sent.body.sessionId,'office-1');
   assert.equal(sent.body.format,'markdown');
   assert.ok(!sent.body.text.includes('| 输入 | 操作 |'));
-  assert.match(sent.body.text,/最近对话/);
+  assert.match(sent.body.text,/`\?` 查看快捷指令$/);
+  assert.doesNotMatch(sent.body.text,/最近对话/);
+  await request(configured.callbackUrl,'POST',{sessionId:'office-1',text:'？'});
+  await waitFor(()=>calls.length===2);
+  assert.match(calls[1].body.text,/`1` 最近对话/);
   assert.equal(sent.path,'/v1/messages');
   assert.equal(sent.headers['x-app-id'],'fixture-app');
   assert.equal(sent.headers['x-app-token'],'fixture-token');
@@ -119,6 +130,7 @@ test('restart and unhandled errors render and record the session override or the
     assert.equal(recovered.scene,scene);
     assert.match(recovered.text,/代理已重启/);
     assert.equal(recovered.text.includes('| 输入 | 操作 |'),scene==='pc');
+    if (scene==='mobile') assert.match(recovered.text,/`\?` 查看快捷指令$/);
     store.enqueue(SIMULATOR_ACCOUNT,id,'00');
     worker.schedule();
     await waitFor(()=>!store.simulatorMessages(id).pending);
@@ -126,6 +138,7 @@ test('restart and unhandled errors render and record the session override or the
     assert.match(error.text,/处理消息时遇到错误/);
     assert.equal(error.scene,scene);
     assert.equal(error.text.includes('| 输入 | 操作 |'),scene==='pc');
+    if (scene==='mobile') assert.match(error.text,/`\?` 查看快捷指令$/);
   }
 });
 
@@ -154,5 +167,7 @@ test('background simulator replies capture the effective scene at delivery, incl
   assert.equal(final.scene,'mobile');
   assert.match(final.text,/Done/);
   assert.ok(!final.text.includes('| 输入 | 操作 |'));
+  assert.match(final.text,/`\?` 查看快捷指令$/);
+  assert.doesNotMatch(final.text,/阅读对话记录/);
   assert.equal(page().messages.find(m=>m.id===progress.id).scene,'pc');
 });

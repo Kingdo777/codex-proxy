@@ -243,3 +243,44 @@ test('413 keeps an office menu together or resends complete rows with their orig
     return part.slice(dataHeader.length + 1).split('\n');
   }), chats);
 });
+
+test('HTTP 413 delivers the complete mobile shortcut hint or expanded commands as the last part', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'office-mobile-limit-'));
+  const store = new Store(directory), received = [], rejected = [];
+  const platform = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const { sessionId, text, format } = JSON.parse(Buffer.concat(chunks));
+    if (Buffer.byteLength(text) > 240) {
+      rejected.push(sessionId);
+      res.writeHead(413).end();
+      return;
+    }
+    received.push({ sessionId, text, format });
+    res.writeHead(204).end();
+  });
+  const url = await listen(platform);
+  t.after(async () => { await close(platform); store.close(); await rm(directory, {recursive:true,force:true}); });
+  const settings = {url, appId:'demo', token:'test'}, account = accountKey(settings);
+  const worker = new OfficeWorker(store, {});
+  const body = '**构建检查**\n\n---\n\n' + '检查项目与文档🐈。'.repeat(55);
+  for (const showShortcuts of [false,true]) {
+    const sessionId = showShortcuts ? 'expanded' : 'collapsed';
+    const message = withMenu(body, undefined, 'mobile', {showShortcuts});
+    const footer = message.slice(body.length + '\n\n---\n\n'.length);
+    assert.ok(showShortcuts ? footer.includes('**快捷指令 · Codex 主菜单**') && footer.includes('`4` 显示场景') :
+      footer === '`?` 查看快捷指令');
+    store.addReply({account,sessionId}, message);
+    for (let i=0; i<100; i++) {
+      const [reply] = store.dueReplies(account,1);
+      if (!reply) break;
+      await worker.sendReply(settings,reply);
+    }
+    assert.equal(store.dueReplies(account,1).length,0);
+    assert.ok(rejected.includes(sessionId));
+    const parts = received.filter(r => r.sessionId===sessionId);
+    assert.ok(parts.length>2 && parts.every(r => r.format==='markdown'));
+    assert.equal(parts.pop().text,footer);
+    assert.equal(parts.map(part => part.text).join(''),body);
+  }
+});

@@ -11,7 +11,7 @@ function renderSimulator() {
   const sessions = new Map();
   let active;
 
-  main.innerHTML = `<section class="page-head"><div><h1>聊天模拟器</h1><p>和办公软件一样，回复每条消息底部的数字即可操作。</p></div></section>
+  main.innerHTML = `<section class="page-head"><div><h1>聊天模拟器</h1><p>和办公软件一样，发送消息或输入编号操作当前对话。</p></div></section>
     <section class="card sim-panel" aria-label="办公聊天模拟器">
       <header class="sim-header">
         <div class="sim-identity"><span class="logo" aria-hidden="true"><i></i><b></b></span><div><h2>Codex Proxy 助手</h2><span class="sim-state" id="sim-state" role="status"><i class="dot"></i><span></span></span></div></div>
@@ -20,7 +20,7 @@ function renderSimulator() {
       <div class="sim-log" id="sim-log" role="log" aria-label="聊天消息" aria-live="polite" aria-relevant="additions" tabindex="0"></div>
       <div class="sim-notice" id="sim-notice" role="status" hidden></div>
       <form class="sim-compose" id="sim-form">
-        <div class="sim-shortcuts" role="group" aria-label="快捷输入"><button type="button" data-prompt="0">上一级 · 0</button><button type="button" data-prompt="00">主菜单 · 00</button><button type="button" data-prompt="/help">使用帮助</button></div>
+        <div class="sim-shortcuts" role="group" aria-label="快捷指令"><button type="button" data-prompt="0" hidden>上一级 · 0</button><button type="button" data-prompt="00" hidden>主菜单 · 00</button><button type="button" data-prompt="/help" hidden>使用帮助</button><button type="button" data-prompt="?" hidden>查看快捷指令</button></div>
         <div class="sim-composer-box"><textarea id="sim-input" rows="2" aria-label="消息" placeholder="输入菜单编号，或在续聊时发送消息…"></textarea>
         <div class="sim-compose-foot"><small>Enter 发送 · Shift + Enter 换行</small><button class="button primary" id="sim-send" type="submit">发送<i data-icon="arrow"></i></button></div></div>
       </form>
@@ -28,6 +28,7 @@ function renderSimulator() {
   paintIcons();
   const log = byId('sim-log'), input = byId('sim-input'), picker = byId('sim-session');
   const sendButton = byId('sim-send'), state = byId('sim-state'), notice = byId('sim-notice');
+  const shortcutButtons = main.querySelectorAll('[data-prompt]');
 
   function addSession(record) {
     sessions.set(record.id,record);
@@ -67,6 +68,11 @@ function renderSimulator() {
   }
   function syncComposer() {
     const isSending = sending.has(active.id);
+    for (const button of shortcutButtons) {
+      const direct = button.dataset.prompt==='?';
+      button.hidden = !active.scene || direct !== (active.scene==='mobile');
+      button.disabled = direct && isSending;
+    }
     sendButton.disabled = isSending || !input.value.trim();
     sendButton.firstChild.textContent = isSending ? '发送中' : '发送';
     const badge = active.readError ? ['error','连接中断'] : isSending ? ['busy','正在发送'] : active.pending ? ['busy','正在处理消息'] : !active.loaded ? ['loading','正在读取会话'] : ['ready','本地会话'];
@@ -79,7 +85,8 @@ function renderSimulator() {
   function showEmpty(loaded) {
     log.innerHTML = `<div class="sim-empty"><span class="sim-empty-symbol"><i data-icon="chat"></i></span><h3></h3><p></p></div>`;
     log.querySelector('h3').textContent = loaded ? '从主菜单开始' : '正在读取会话';
-    log.querySelector('p').textContent = loaded ? '点「使用帮助」或发送 00，查看主菜单。' : '正在加载此会话的消息记录。';
+    log.querySelector('p').textContent = !loaded ? '正在加载此会话的消息记录。' : active.scene==='mobile'
+      ? '点「查看快捷指令」或发送 ?，查看可用操作。' : '点「使用帮助」或发送 00，查看主菜单。';
     paintIcons(log);
   }
   function openSession(id) {
@@ -248,19 +255,22 @@ function renderSimulator() {
     try {
       do {
         view.readAgain=false;
-        const query=new URLSearchParams({sessionId:view.id,after:String(view.after)});
+        const query=new URLSearchParams({sessionId:view.id,after:String(view.after),includeScene:'1'});
         const data=await api('/api/simulator/messages?'+query,{signal:view.controller.signal});
         if (view!==active) return;
         const atBottom=!view.loaded || log.scrollHeight-log.scrollTop-log.clientHeight<64;
         view.readError='';
         const messages=data.messages.filter(m=>m.id>view.after);
+        const scene=data.scene || messages.findLast(m=>m.role==='assistant')?.scene || view.scene || 'pc';
+        const sceneChanged=scene!==view.scene;
+        view.scene=scene;
         if (messages.length) {
           if (!view.after) log.replaceChildren();
           const fragment=document.createDocumentFragment();
           messages.forEach(m=>fragment.append(renderMessage(m)));
           log.append(fragment);
           view.after=messages[messages.length-1].id;
-        } else if (!view.loaded && !view.after) showEmpty(true);
+        } else if (!view.after && (!view.loaded || sceneChanged)) showEmpty(true);
         view.loaded=true;
         view.pending=data.pending;
         if (atBottom) log.scrollTop=log.scrollHeight;
@@ -284,17 +294,16 @@ function renderSimulator() {
     }
   }
 
-  async function sendMessage(event) {
-    event.preventDefault();
-    const view=active, value=input.value;
+  async function sendMessage(value,clearDraft) {
+    const view=active;
     if (!value.trim() || sending.has(view.id)) return;
     sending.add(view.id);
     sendErrors.delete(view.id);
     syncComposer();
     try {
       await api('/api/simulator/messages',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sessionId:view.id,text:value})});
-      if (active.id===view.id && input.value===value) { input.value=''; drafts.delete(view.id); }
-      else if (active.id!==view.id && drafts.get(view.id)===value) drafts.delete(view.id);
+      if (clearDraft && active.id===view.id && input.value===value) { input.value=''; drafts.delete(view.id); }
+      else if (clearDraft && active.id!==view.id && drafts.get(view.id)===value) drafts.delete(view.id);
       if (active.id===view.id) { active.pending=true; log.scrollTop=log.scrollHeight; }
     } catch (e) {
       sendErrors.set(view.id,'发送未获确认：'+e.message+'。请核对消息记录后重试。');
@@ -317,11 +326,12 @@ function renderSimulator() {
       if (!event.repeat && !sendButton.disabled) byId('sim-form').requestSubmit();
     }
   });
-  byId('sim-form').addEventListener('submit',sendMessage);
+  byId('sim-form').addEventListener('submit',event=>{ event.preventDefault(); sendMessage(input.value,true); });
   byId('sim-new').onclick=()=>{openSession(makeSession()); input.focus();};
   picker.onchange=()=>openSession(picker.value);
-  for (const button of document.querySelectorAll('[data-prompt]')) {
+  for (const button of shortcutButtons) {
     button.onclick=()=>{
+      if (button.dataset.prompt==='?') { sendMessage('?',false); return; }
       input.value = button.dataset.prompt;
       input.setSelectionRange(input.value.length, input.value.length);
       input.dispatchEvent(new Event('input'));

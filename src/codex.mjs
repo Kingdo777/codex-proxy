@@ -1,10 +1,10 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { open } from 'node:fs/promises';
 import { posix, win32 } from 'node:path';
 import { createInterface } from 'node:readline';
 import { codexErrorText } from './codex-error.mjs';
+import { contextUsage, readRolloutContext, rolloutPath } from './rollout-context.mjs';
 import app from '../package.json' with { type: 'json' };
 
 // Desktop lists interactive threads from the current account's state index.
@@ -13,55 +13,6 @@ const threadList = { limit: 100, modelProviders: [], sourceKinds: [], currentAcc
 const turnStates = new Set(['completed', 'failed', 'interrupted', 'inProgress']);
 const statusBudgetMs = 1500;
 const maxStatusRequests = 4;
-const usageTailBytes = 4 * 1024 * 1024;
-
-function contextUsage(used, limit) {
-  if (!Number.isSafeInteger(used) || used < 0) return null;
-  return {used, limit:Number.isSafeInteger(limit) && limit > 0 ? limit : null};
-}
-
-function rolloutPath(thread) {
-  if (!/^[\da-f-]{36}$/i.test(thread.id) || typeof thread.path !== 'string') return null;
-  const path = thread.path.replaceAll('\\', '/');
-  return /^(?:\/|[a-z]:\/)/i.test(path) && !path.split('/').includes('..') &&
-    /\/sessions\/\d{4}\/\d{2}\/\d{2}\/rollout-[^/]+\.jsonl$/i.test(path) &&
-    path.endsWith('-' + thread.id + '.jsonl') ? thread.path : null;
-}
-
-function rolloutUsage(data) {
-  const lines = data.toString('utf8').split('\n');
-  for (let i = lines.length - 1; i >= 0; i--) {
-    if (!lines[i].includes('"token_count"') && !lines[i].includes('"compacted"')) continue;
-    let record;
-    try { record = JSON.parse(lines[i]); } catch { continue; } // A bounded tail can begin mid-record.
-    if (record.type === 'compacted') return null;
-    const info = record.payload?.info;
-    if (record.type === 'event_msg' && record.payload?.type === 'token_count' && info) {
-      return contextUsage(info.last_token_usage?.total_tokens, info.model_context_window);
-    }
-  }
-  return null;
-}
-
-// fs/readFile has no ranges. For large Linux rollouts, extract just the two numbers
-// on the owning host under its configured command sandbox. The path is a separate argv element.
-const remoteUsageReader = `import json, sys
-with open(sys.argv[1], 'rb') as f:
-    f.seek(0, 2)
-    f.seek(max(0, f.tell() - ${usageTailBytes}))
-    lines = f.read(${usageTailBytes}).splitlines()
-for line in reversed(lines):
-    if b'"token_count"' not in line and b'"compacted"' not in line: continue
-    try: row = json.loads(line)
-    except (ValueError, UnicodeError): continue
-    if not isinstance(row, dict): continue
-    if row.get('type') == 'compacted': break
-    if row.get('type') != 'event_msg': continue
-    event = row.get('payload') or {}
-    info = event.get('info')
-    if event.get('type') == 'token_count' and isinstance(info, dict):
-        print(json.dumps([(info.get('last_token_usage') or {}).get('total_tokens'), info.get('model_context_window')]))
-        break`;
 
 function turnErrorMessage(turn, observedError) {
   if (turn?.status !== 'failed' && turn?.status !== 'interrupted') return null;
@@ -435,52 +386,34 @@ export class CodexClient {
     return turnId ? this.turnErrors.get(JSON.stringify([threadId, turnId])) : '';
   }
 
-  rememberUsage(threadId, value, turnId, updatedAt) {
+  rememberUsage(threadId, value, turnId, updatedAt, model) {
+    const previous = this.usage.get(threadId);
+    const observedModel = model ?? (previous?.turnId === turnId ? previous?.model : null);
     this.usage.delete(threadId);
-    this.usage.set(threadId, {value, turnId, updatedAt, at:Date.now()});
+    this.usage.set(threadId, {value, model:observedModel, turnId, updatedAt, at:Date.now()});
     if (this.usage.size > 512) this.usage.delete(this.usage.keys().next().value);
     return value;
-  }
-
-  async readRolloutUsage(path) {
-    if (this.localRollouts) {
-      const file = await open(path, 'r');
-      try {
-        const info = await file.stat();
-        if (!info.isFile()) return null;
-        const buffer = Buffer.alloc(Math.min(info.size, usageTailBytes));
-        const {bytesRead} = await file.read(buffer, 0, buffer.length, Math.max(0, info.size - buffer.length));
-        return rolloutUsage(buffer.subarray(0, bytesRead));
-      } finally { await file.close(); }
-    }
-    const info = await this.request('fs/getMetadata', { path }, 3000);
-    if (!info.isFile || info.isSymlink) return null;
-    if (Number.isSafeInteger(info.sizeBytes) && info.sizeBytes >= 0 && info.sizeBytes <= 512 * 1024) {
-      const { dataBase64 } = await this.request('fs/readFile', { path }, 3000);
-      return rolloutUsage(Buffer.from(dataBase64, 'base64'));
-    }
-    if (this.serverInfo.platformFamily !== 'unix') return null;
-    const result = await this.request('command/exec', {
-      command:['/usr/bin/python3','-I','-c',remoteUsageReader,path], timeoutMs:2500, outputBytesCap:512,
-    }, 3500);
-    if (result.exitCode !== 0 || !result.stdout.trim()) return null;
-    const [used, limit] = JSON.parse(result.stdout);
-    return contextUsage(used, limit);
   }
 
   contextForThread(thread, turn) {
     const cached = this.usage.get(thread.id);
     const active = turn?.status === 'inProgress' || thread.status?.type === 'active';
-    if (cached && ((!active && turn?.id && cached.turnId === turn.id && cached.updatedAt == null) ||
-        ((cached.updatedAt === thread.updatedAt || (turn?.id && cached.turnId === turn.id)) &&
-          Date.now() - cached.at < (active ? 1500 : 15000)))) return cached.value;
+    const sameTurn = turn?.id && cached?.turnId === turn.id;
+    const freshLive = cached?.value && sameTurn && cached.updatedAt == null && (!active || Date.now() - cached.at < 1500);
+    if (cached && (freshLive || ((cached.updatedAt === thread.updatedAt || sameTurn) &&
+        Date.now() - cached.at < (active ? 1500 : 15000))) && (thread.model || cached.model || cached.updatedAt != null)) return cached.value;
     const path = rolloutPath(thread);
     if (!path) return turn?.id && turn.id === cached?.turnId ? cached.value : null;
     if (this.usageReads.has(thread.id)) return this.usageReads.get(thread.id);
     const transport = this.transport;
-    const reading = this.readRolloutUsage(path).catch(() => null).then(value => {
-      if (this.transport !== transport || this.usage.get(thread.id) !== cached) return this.peekContextUsage(thread.id);
-      return this.rememberUsage(thread.id, value, turn?.id, thread.updatedAt);
+    const reading = readRolloutContext(this, path, !thread.model).catch(() => ({})).then(snapshot => {
+      if (this.transport !== transport) return this.peekContextUsage(thread.id);
+      const current = this.usage.get(thread.id);
+      if (current !== cached) {
+        if (snapshot.model && current && current.turnId === turn?.id && !current.model) current.model = snapshot.model;
+        return current?.value ?? null;
+      }
+      return this.rememberUsage(thread.id, freshLive ? cached.value : snapshot.usage ?? null, turn?.id, thread.updatedAt, snapshot.model);
     }).finally(() => {
       if (this.usageReads.get(thread.id) === reading) this.usageReads.delete(thread.id);
     });
@@ -962,8 +895,11 @@ export class CodexClient {
         this.releaseCompaction(threadId, work);
       }
     }
-    return { ...item, ...this.rememberLastTurn(item, fields), turns: summaries, hasMoreTurns,
-      contextUsage:includeContextUsage ? await this.contextForThread(thread, last) : this.peekContextUsage(threadId),
+    const usage = includeContextUsage ? await this.contextForThread(thread, last) : this.peekContextUsage(threadId);
+    const sample = this.usage.get(threadId);
+    const recordedModel = sample && (sample.updatedAt === thread.updatedAt || sample.turnId === last?.id) ? sample.model : null;
+    return { ...item, model:item.model || recordedModel || null, ...this.rememberLastTurn(item, fields), turns: summaries, hasMoreTurns,
+      contextUsage:usage,
       compactionStatus:this.compactionHistory.get(threadId)?.status ?? null };
   }
 

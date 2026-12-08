@@ -48,7 +48,7 @@ const CONCURRENCY = 6;
 
 function splitRejectedReply(text) {
   const divider = '\n\n---\n\n';
-  const boundary = text.lastIndexOf(divider + '**可输入 · ');
+  const boundary = Math.max(...['**可输入 · ', '**快捷指令 · ', '`?` 查看快捷指令'].map(label => text.lastIndexOf(divider + label)));
   if (boundary > 0) return [text.slice(0, boundary), text.slice(boundary + divider.length)];
   const start = text.lastIndexOf('\n\n');
   const prefix = start < 0 ? '' : text.slice(0, start);

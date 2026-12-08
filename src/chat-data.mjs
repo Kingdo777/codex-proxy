@@ -196,22 +196,25 @@ function latestError(thread, turn) {
   return turnError(turn) || saved;
 }
 
+function systemErrorMessage(thread) {
+  if (liveState(thread) !== 'systemError') return '';
+  const status = typeof thread.status === 'object' ? thread.status : null;
+  return codexErrorText(thread.systemErrorMessage || status?.error || thread.error || status);
+}
+
 export function listError(thread) {
   if (!hasListError(thread)) return '';
-  if (liveState(thread) === 'systemError') {
-    const status = typeof thread.status === 'object' ? thread.status : null;
-    const error = codexErrorText(thread.systemErrorMessage || status?.error || thread.error || status);
-    if (error) return error;
-  }
+  const error = systemErrorMessage(thread);
+  if (error) return error;
   const turn = thread.turns?.at(-1);
   const status = turn?.status ?? thread.lastTurnStatus;
   if (!['failed','interrupted'].includes(status)) return '';
   return latestError(thread, turn);
 }
 
-function errorSection(message) {
+function errorSection(message, label = '错误信息') {
   const text = message ? message.split('\n').map(line => markdownLabel(line, Infinity)).join('  \n') : 'Codex 未提供具体错误信息。';
-  return '**错误信息**\n\n' + text;
+  return '**' + label + '**\n\n' + text;
 }
 
 function turnStatus(thread, turn) {
@@ -224,75 +227,87 @@ function turnStatus(thread, turn) {
   return turnStates.get(status);
 }
 
+function headingStatus(thread) {
+  const live = liveState(thread);
+  if (live === 'active' || live === 'systemError') return liveStates.get(live);
+  const last = turnStatus(thread, thread.turns?.at(-1));
+  if (last) return last;
+  if (live === 'idle') return '空闲';
+  return thread.lastTurnStatus === 'empty' ? '暂无记录' : '状态未知';
+}
+
+export function threadHeading(thread) {
+  return titleOf(thread) + '（' + headingStatus(thread) + '）';
+}
+
 const tokenCount = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 });
 const compactionStates = new Map([
-  ['started', '已提交'], ['inProgress', '进行中'], ['completed', '已完成'],
+  ['started', '已提交'], ['inProgress', '压缩中'], ['completed', '已完成'],
   ['failed', '失败'], ['interrupted', '已中断'], ['unknown', '等待 Codex 确认结果'],
 ]);
 
-export function contextUsageLine(usage) {
-  if (!Number.isSafeInteger(usage?.used) || usage.used < 0) return '上下文：Codex 尚未报告用量。';
+function contextUsageText(usage) {
+  if (!Number.isSafeInteger(usage?.used) || usage.used < 0) return '';
   const used = tokenCount.format(usage.used);
-  if (!Number.isSafeInteger(usage.limit) || usage.limit <= 0) return '上下文：' + used + ' tokens（上限未知）';
+  if (!Number.isSafeInteger(usage.limit) || usage.limit <= 0) return used + ' tokens（上限未知）';
   const percent = Math.round(100 * usage.used / usage.limit);
-  return '上下文：' + used + ' / ' + tokenCount.format(usage.limit) + ' tokens（' + percent + '%）';
+  return used + ' / ' + tokenCount.format(usage.limit) + ' tokens（' + percent + '%）';
 }
 
-export function statusOf(thread, model, scene = 'pc') {
+export function contextActionLabel(usage, compactionStatus) {
+  return ['压缩上下文', contextUsageText(usage), compactionStates.get(compactionStatus)].filter(Boolean).join(' · ');
+}
+
+function conversationBody(heading, sections, emptyText) {
+  return '**' + heading + '**\n\n---\n\n' + (sections.length ? sections.join('\n\n') : emptyText);
+}
+
+export function statusOf(thread, { showProgress = false } = {}) {
   const turn = thread.turns?.at(-1);
-  const threadState = threadStatus(thread);
-  const turnState = turnStatus(thread, turn);
-  const lines = ['**' + titleOf(thread) + '**', '---'];
-  if (scene !== 'mobile') lines.push('对话状态：' + threadState);
-  lines.push(contextUsageLine(thread.contextUsage));
-  if (scene === 'mobile' && hasListError(thread)) lines.push(errorSection(listError(thread)));
-  const compaction = compactionStates.get(thread.compactionStatus);
-  if (compaction) lines.push('上下文压缩：' + compaction);
-  if (scene !== 'mobile' && liveStates.has(liveState(thread)) && turnState && turnState !== threadState) lines.push('最近一轮：' + turnState);
-  if (scene !== 'mobile' && threadState === unconfirmed) lines.push('可在运行这条对话的 Codex 窗口查看进展，或稍后再次查看记录。');
-  if (thread.model) lines.push('对话模型：' + markdownLabel(thread.model));
-  if (model && model !== thread.model) lines.push('下次续聊模型：' + markdownLabel(model));
-  if (turn?.userText) lines.push('**任务**\n' + markdownLabel(turn.userText, 450));
-  if (turn?.progress) lines.push('**进展**\n' + markdownLabel(turn.progress, 650));
-  const generated = turn?.liveText || turn?.assistantText;
-  if (generated) lines.push((turn.liveTextPartial ? '**接入后生成的片段**' : '**已生成的内容**') + '\n\n' + generated);
-  if (!turn && threadState !== '暂无对话记录') lines.push('这条对话暂时没有可读取的消息。');
-  return lines.join('\n\n');
+  const sections = [];
+  if (turn?.userText) sections.push((showProgress ? '**任务**' : '**你**') + '\n\n' + closeCodeFence(turn.userText));
+  const response = (showProgress && turn?.liveText) || turn?.assistantText;
+  if (showProgress && turn?.progress && !response?.split('\n\n').includes(turn.progress)) {
+    sections.push('**进展**\n\n' + closeCodeFence(turn.progress));
+  }
+  if (response) {
+    let label = '**Codex**';
+    if (showProgress) label = turn.liveTextPartial ? '**接入后生成的片段**' : '**已生成的内容**';
+    sections.push(label + '\n\n' + closeCodeFence(response));
+  }
+  if (hasListError(thread)) sections.push(errorSection(listError(thread)));
+  return conversationBody(threadHeading(thread), sections, turn ? '本轮暂无消息内容。' : '暂无对话记录。');
 }
 
-export async function readHistory(codex, id, arg, scene = 'pc') {
+export async function readHistory(codex, id, arg) {
   const page = arg ? Number(arg) : 1;
   if ((arg && !/^[1-9]\d*$/.test(arg)) || !Number.isSafeInteger(page + 1)) {
     throw new Error('发送 **记录** 阅读最近一轮，或 **记录 2** 阅读上一轮。');
   }
-  const thread = await codex.getThread(id, { limit: page + 1, includeContextUsage: page === 1 });
+  const thread = await codex.getThread(id, { limit: page + 1, includeContextUsage: false });
   const turns = thread.turns ?? [];
   if (!turns.length) {
-    const error = scene === 'mobile' && liveState(thread) === 'systemError' ? '\n\n' + errorSection(listError(thread)) : '';
-    return { body: '**' + titleOf(thread) + '**\n\n---\n\n暂无对话记录。' + error, older: false, newer: false };
+    const content = ['暂无对话记录。'];
+    if (page === 1 && hasListError(thread)) content.push(errorSection(listError(thread)));
+    return { body: conversationBody(page === 1 ? threadHeading(thread) : titleOf(thread), content), older: false, newer: false };
   }
   if (page > turns.length) throw new Error('这条对话只有 ' + turns.length + ' 轮记录。');
   const turn = turns[turns.length - page];
-  const sections = ['**' + titleOf(thread) + ' · ' + (page === 1 ? '最近一轮' : '倒数第 ' + page + ' 轮') + '**'];
+  const heading = titleOf(thread) + ' · ' + (page === 1
+    ? '最近一轮（' + (turnStatus(thread, turn) || '状态未知') + '）' : '倒数第 ' + page + ' 轮');
   const content = [];
   if (turn.userText) content.push('**你**\n\n' + closeCodeFence(turn.userText));
   if (turn.liveText || turn.assistantText) content.push((turn.liveTextPartial ? '**Codex · 接入后生成的片段**' : '**Codex**') + '\n\n' + closeCodeFence(turn.liveText || turn.assistantText));
-  if (!turn.assistantText && turn.progress) content.push('**进展**\n\n' + closeCodeFence(turn.progress));
-  if (scene === 'mobile') {
-    const failure = turn.status === 'failed' || (turn.status === 'interrupted' &&
-      (Number.isFinite(turn.completedAt) || turnError(turn) || (page === 1 && turnStatus(thread, turn) !== unconfirmed)));
-    if (failure) content.push(errorSection(page === 1 ? latestError(thread, turn) : turnError(turn)));
+  const failure = turn.status === 'failed' || (turn.status === 'interrupted' &&
+    (Number.isFinite(turn.completedAt) || turnError(turn) || (page === 1 && turnStatus(thread, turn) !== unconfirmed)));
+  const systemFailure = page === 1 && liveState(thread) === 'systemError';
+  const turnMessage = failure && (page === 1 ? latestError(thread, turn) : turnError(turn));
+  if (failure && (turnMessage || !systemFailure)) content.push(errorSection(turnMessage));
+  if (systemFailure) {
+    const message = systemErrorMessage(thread);
+    if (!turnMessage || (message && message !== turnMessage)) content.push(errorSection(message, '对话系统错误'));
   }
-  if (content.length) sections.push(content.join('\n\n'));
-  const status = page === 1 && turnStatus(thread, turn);
-  if (page === 1) {
-    const latest = [];
-    if (status && scene !== 'mobile') latest.push('本轮状态：' + status);
-    if (thread.contextUsage) latest.push(contextUsageLine(thread.contextUsage));
-    if (latest.length) sections.push(latest.join('\n\n'));
-  }
-  if (sections.length === 1) sections.push('本轮暂无消息内容。');
-  return { body: sections.join('\n\n---\n\n'), older: page < turns.length || thread.hasMoreTurns, newer: page > 1 };
+  return { body: conversationBody(heading, content, '本轮暂无消息内容。'), older: page < turns.length || thread.hasMoreTurns, newer: page > 1 };
 }
 
 export async function projectStatus(codex, project) {

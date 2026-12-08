@@ -2,11 +2,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createChatHandler } from '../src/chat.mjs';
 
-const usageLine = '上下文：149K / 160K tokens（93%）';
+const usageAction = '压缩上下文 · 149K / 160K tokens（93%）';
 const threadId = 'same-id-on-both-hosts';
 
 function host(title, updatedAt, contextUsage) {
-  const thread = { id: threadId, title, status: 'idle', updatedAt, contextUsage, turns: [
+  const thread = { id: threadId, title, status: 'idle', model: 'gpt-current', updatedAt, contextUsage, turns: [
     { status: 'completed', userText: '早先的任务', assistantText: '早先的回复' },
     { status: 'completed', userText: '最新任务', assistantText: '最新回复' },
   ] };
@@ -63,23 +63,24 @@ function setup() {
 test('numeric and slash compaction target the selected host in details and conversation mode', async () => {
   const { send, local, remote } = setup();
   const detail = await send('1', '1');
-  assert.ok(detail.includes(usageLine));
-  assert.match(detail, /^\| `5` \| 压缩上下文 \|$/m);
+  assert.ok(detail.includes('| `5` | ' + usageAction + ' |'));
+  assert.match(detail, /^\| `6` \| 切换模型 · gpt-current \|$/m);
+  assert.doesNotMatch(detail.split('**可输入')[0], /上下文|模型|对话状态|进展/);
   const submitted = await send('5');
   assert.match(submitted, /已提交上下文压缩/);
   assert.doesNotMatch(submitted, /已完成/);
   for (const [status, label] of [
-    ['started', '已提交'], ['inProgress', '进行中'], ['unknown', '等待 Codex 确认结果'],
+    ['started', '已提交'], ['inProgress', '压缩中'], ['unknown', '等待 Codex 确认结果'],
     ['failed', '失败'], ['interrupted', '已中断'], ['completed', '已完成'],
   ]) {
     local.thread.compactionStatus = status;
-    assert.ok((await send('1')).includes('上下文压缩：' + label));
+    assert.ok((await send('1')).includes(usageAction + ' · ' + label));
   }
   assert.deepEqual(local.calls, [['compact', threadId]]);
 
   const talk = await send('00', '1', '2', '3');
-  assert.match(talk, /^\| `5` \| 压缩上下文 \|$/m);
-  assert.ok(talk.includes('上下文：1K / 4K tokens（25%）'));
+  assert.ok(talk.includes('| `5` | 压缩上下文 · 1K / 4K tokens（25%） |'));
+  assert.match(talk, /^\| `3` \| 切换模型 · gpt-current \|$/m);
   remote.compactResult = new Error('当前对话正在执行任务');
   assert.match(await send('/compact'), /操作未完成[\s\S]*当前对话正在执行任务/);
   remote.compactResult = { status: 'completed' };
@@ -115,31 +116,52 @@ test('restored menus append compaction without changing choices 1 through 4 or t
     frame.options = frame.options.slice(0, 4);
   }
   const talk = await send('1');
-  assert.match(talk, /下次续聊模型：previous-model/);
+  assert.match(talk, /^\| `3` \| 切换模型 · gpt-current · 下轮：previous-model \|$/m);
   const options = screen => sessions.get('office').stack.find(frame => frame.screen === screen).options.map(o => o.action);
   assert.deepEqual(options('talk'), ['status', 'history', 'models', 'rename', 'compact']);
-  assert.deepEqual(options('detail'), ['status', 'history', 'continue', 'rename', 'compact']);
+  assert.deepEqual(options('detail'), ['status', 'history', 'continue', 'rename', 'compact', 'models']);
   assert.match(await send('3'), /\*\*对话模型/);
   assert.match(await send('0', '0', '4'), /\*\*重命名对话\*\*/);
   assert.deepEqual(local.calls, []);
 });
 
-test('history shows current usage only on the latest turn and replies use final native usage from their own host', async () => {
+test('history contains only the turn content and replies attach final usage to their own host’s compact action', async () => {
   const { send, local, remote } = setup();
   const latest = await send('1', '1', '2');
-  assert.ok(latest.includes(usageLine));
+  assert.match(latest, /最近一轮（已完成）/);
+  assert.doesNotMatch(latest, /149K|上下文/);
   assert.equal(await send('/compact'), latest);
   const previous = await send('1');
   assert.match(previous, /早先的回复/);
   assert.doesNotMatch(previous, /上下文：|149K/);
   const unavailable = await send('00', '1', '2', '3', '请继续');
-  assert.doesNotMatch(unavailable, /上下文：/);
+  assert.match(unavailable, /^\| `5` \| 压缩上下文 \|$/m);
   remote.replyUsage = { used: 149000, limit: 160000 };
   const answer = await send('继续下一项');
   assert.ok(answer.includes('开发机 / 远程任务'));
-  assert.ok(answer.includes('~~~js\nconst answer = 42;\n~~~\n\n---\n\n' + usageLine + '\n\n---\n\n**可输入'));
+  assert.ok(answer.includes('~~~js\nconst answer = 42;\n~~~\n\n---\n\n**可输入'));
+  assert.ok(answer.includes('| `5` | ' + usageAction + ' |'));
   assert.deepEqual(remote.calls, [
     ['prompt', threadId, '请继续'], ['usage', threadId], ['prompt', threadId, '继续下一项'], ['usage', threadId],
   ]);
   assert.deepEqual(local.calls, []);
+});
+
+test('mobile shortcuts refresh details without advancing a form or sending a prompt', async () => {
+  const { send, local, remote, sessions } = setup();
+  await send('/scene', '2', '1', '1');
+  local.thread.contextUsage = {used:2000, limit:4000};
+  const expanded = await send('？');
+  assert.match(expanded, /`5` 压缩上下文 · 2K \/ 4K tokens（50%）/);
+  assert.match(expanded, /`6` 切换模型 · gpt-current/);
+  await send('6', '1');
+  assert.match(await send('?'), /`6` 切换模型 · gpt-current · 下轮：m/);
+  await send('4');
+  assert.match(await send('/shortcuts'), /新名称 重命名当前对话/);
+  assert.equal(sessions.get('office').stack.at(-1).screen, 'rename');
+  assert.match(await send('0', '3', '查看快捷指令'), /文字 继续对话/);
+  assert.deepEqual(local.calls, []);
+  assert.match(await send('/say ?'), /`\?` 查看快捷指令$/);
+  assert.deepEqual(local.calls, [['prompt', threadId, '?'], ['usage', threadId]]);
+  assert.deepEqual(remote.calls, []);
 });

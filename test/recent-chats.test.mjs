@@ -172,7 +172,7 @@ test('mobile reads only unresolved page rows and confirmed errors missing their 
   }
 });
 
-test('mobile details and history show the full readable error for its own turn and omit routine statuses', async () => {
+test('conversation details and history place status in the title and show the readable error for the corresponding turn', async () => {
   const lastSentence = 'Details end here.';
   const reason = 'Remote failure | detail\n' + 'a'.repeat(800) + lastSentence;
   const thread = {title:'Example',status:'systemError',systemErrorMessage:'Thread failed',turns:[
@@ -180,26 +180,39 @@ test('mobile details and history show the full readable error for its own turn a
     {id:'two',status:'failed',errorMessage:reason},
   ]};
   const api = {getThread:async()=>thread};
-  assert.match(statusOf(thread), /对话状态：系统错误/);
-  assert.doesNotMatch(statusOf(thread), /错误信息|Thread failed/);
-  assert.match(statusOf(thread,null,'mobile'), /Thread failed/);
-  assert.doesNotMatch(statusOf(thread,null,'mobile'), /对话状态：|最近一轮：/);
-  const latest = (await readHistory(api,'id',1,'mobile')).body;
+  assert.match(statusOf(thread), /^\*\*Example（系统错误）\*\*\n\n---\n\n\*\*错误信息\*\*\n\nThread failed$/);
+  assert.doesNotMatch(statusOf(thread), /对话状态：|最近一轮：/);
+  const latest = (await readHistory(api,'id',1)).body;
   assert.ok(latest.includes(lastSentence));
   assert.ok(latest.includes('Remote failure \\| detail'));
+  assert.match(latest,/\*\*对话系统错误\*\*\n\nThread failed/);
   assert.doesNotMatch(latest, /本轮状态：|Earlier reason/);
-  const older = (await readHistory(api,'id',2,'mobile')).body;
+  const older = (await readHistory(api,'id',2)).body;
   assert.match(older, /Earlier reason/);
   assert.doesNotMatch(older, /Remote failure|Thread failed/);
-  assert.doesNotMatch((await readHistory(api,'id',2)).body, /错误信息|Earlier reason/);
+  assert.match((await readHistory(api,'id',2)).body, /错误信息[\s\S]*Earlier reason/);
   delete thread.systemErrorMessage;
   delete thread.turns[1].errorMessage;
   thread.lastTurnId = 'one';
   thread.lastTurnError = 'Earlier reason';
   assert.equal(listError(thread), '');
-  assert.match((await readHistory(api,'id',1,'mobile')).body, /未提供具体错误信息/);
+  assert.match((await readHistory(api,'id',1)).body, /未提供具体错误信息/);
   thread.turns = [];
-  assert.match((await readHistory(api,'id',1,'mobile')).body, /暂无对话记录[\s\S]*未提供具体错误信息/);
+  assert.match((await readHistory(api,'id',1)).body, /暂无对话记录[\s\S]*未提供具体错误信息/);
+});
+
+test('a later thread error or new activity does not relabel an already completed turn', async () => {
+  const thread = {title:'Example', status:{type:'systemError',detail:'Connection closed'}, turns:[
+    {id:'old',status:'completed',assistantText:'Previous reply'},
+    {id:'last',status:'completed',assistantText:'Finished reply'},
+  ]};
+  const api = {getThread:async()=>thread};
+  const read = async page => (await readHistory(api,'id',page)).body;
+  assert.equal(await read(1), '**Example · 最近一轮（已完成）**\n\n---\n\n**Codex**\n\nFinished reply\n\n**对话系统错误**\n\nConnection closed');
+  assert.doesNotMatch(await read(2), /Connection closed|系统错误|已完成/);
+  thread.status = 'active';
+  assert.match(statusOf(thread), /^\*\*Example（进行中）\*\*/);
+  assert.equal(await read(1), '**Example · 最近一轮（已完成）**\n\n---\n\n**Codex**\n\nFinished reply');
 });
 
 test('project progress provides selectable chats, escaped one-line progress, and fallback statuses without emitting a second table', async () => {

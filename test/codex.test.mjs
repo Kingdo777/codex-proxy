@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { PassThrough, Writable } from 'node:stream';
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { zstdCompressSync } from 'node:zlib';
 import test from 'node:test';
 import { CodexClient } from '../src/codex.mjs';
 
@@ -530,8 +534,8 @@ test('legacy and oversized remote rollouts use bounded host-side reads; failures
     if (msg.method==='command/exec') {
       assert.equal(msg.params.command.at(-1),path);
       assert.equal(msg.params.command.slice(0,-1).some(arg=>arg.includes(path)),false);
-      assert.ok(msg.params.outputBytesCap <= 512 && msg.params.timeoutMs <= 3000);
-      return reply(step ? {exitCode:1,stdout:'',stderr:'unavailable'} : {exitCode:0,stdout:'[100, 1000]'});
+      assert.ok(msg.params.outputBytesCap <= 1024 && msg.params.timeoutMs <= 8000);
+      return reply(step ? {exitCode:1,stdout:'',stderr:'unavailable'} : {exitCode:0,stdout:'{"usage":[100,1000],"model":"recorded"}'});
     }
     assert.fail(msg.method);
   },{platformFamily:'unix'});
@@ -543,6 +547,83 @@ test('legacy and oversized remote rollouts use bounded host-side reads; failures
     assert.equal((await client.getThread(id)).contextUsage,null);
     assert.equal(requests.filter(r=>r.method==='command/exec').length,2);
     assert.ok(!requests.some(r=>r.method==='fs/readFile'));
+  } finally {client.close();}
+});
+
+test('inactive local threads read compressed siblings, long histories, and only post-compaction usage without loading a writer', async t => {
+  const dir=await mkdtemp(join(tmpdir(),'codex-usage-'));
+  const location=join(dir,'sessions','2026','12','01');
+  await mkdir(location,{recursive:true});
+  const id='00000000-0000-4000-a000-000000000017';
+  const plain=join(location,'rollout-date-'+id+'.jsonl'), zipped=plain+'.zst';
+  let path=plain, revision=0, nativeModel=null;
+  const {client,requests}=fixture((msg,send)=>{
+    const result=value=>send({id:msg.id,result:value});
+    if (msg.method==='thread/read') return result({thread:{id,path,historyMode:'paginated',model:nativeModel,updatedAt:revision,status:{type:'notLoaded'}}});
+    if (msg.method==='thread/turns/list') return result({data:[{id:'turn-'+revision,status:'completed',items:[]}]});
+    assert.fail(msg.method);
+  });
+  client.localRollouts=true;
+  t.after(async()=>{client.close();await rm(dir,{recursive:true,force:true});});
+  const sample=n=>JSON.stringify({type:'event_msg',payload:{type:'token_count',info:{
+    last_token_usage:{total_tokens:n},total_token_usage:{total_tokens:99999},model_context_window:700,
+  }}});
+  const model=JSON.stringify({type:'turn_context',payload:{model:'prior-model'}});
+  const large=JSON.stringify({type:'response_item',payload:'a'.repeat(5*1024*1024)});
+  const snapshot=async()=>{revision++;return client.getThread(id,{limit:1,observe:false});};
+  await writeFile(zipped,zstdCompressSync(Buffer.from([model,sample(90),sample(40),large].join('\n'))));
+  let result=await snapshot();
+  assert.deepEqual(result.contextUsage,{used:40,limit:700});
+  assert.equal(result.model,'prior-model');
+  nativeModel='actual-current-model';
+  path=zipped;
+  result=await snapshot();
+  assert.equal(result.contextUsage.used,40);
+  assert.equal(result.model,nativeModel);
+  const cutoff=JSON.stringify({timestamp:'now',type:'compacted',payload:'c'.repeat(200_000)});
+  await writeFile(zipped,zstdCompressSync(Buffer.from([sample(80),cutoff,large].join('\n'))));
+  assert.equal((await snapshot()).contextUsage,null);
+  await writeFile(zipped,zstdCompressSync(Buffer.from([sample(80),cutoff,sample(12)].join('\n'))));
+  assert.deepEqual((await snapshot()).contextUsage,{used:12,limit:700});
+  await writeFile(zipped,'invalid compressed contents');
+  assert.equal((await snapshot()).contextUsage,null);
+  await rm(zipped);
+  await writeFile(plain,[sample(64),large].join('\n'));
+  assert.deepEqual((await snapshot()).contextUsage,{used:64,limit:700});
+  assert.ok(requests.every(r=>['initialize','initialized','thread/read','thread/turns/list'].includes(r.method)));
+});
+
+test('a remote compacted rollout is read only on its owner, including when a host has no decompressor', async () => {
+  const id='00000000-0000-4000-a000-000000000018', path='/srv/codex/sessions/2026/12/01/rollout-date-'+id+'.jsonl';
+  const zipped=zstdCompressSync(Buffer.from(JSON.stringify({type:'event_msg',payload:{type:'token_count',
+    info:{last_token_usage:{total_tokens:88},model_context_window:888}}})));
+  let step=0;
+  const {client,requests}=fixture((msg,send)=>{
+    const result=value=>send({id:msg.id,result:value});
+    if(msg.method==='thread/read') return result({thread:{id,path,historyMode:'paginated',updatedAt:step}});
+    if(msg.method==='thread/turns/list') return result({data:[{id:'t'+step,items:[],status:'completed'}]});
+    if(msg.method==='fs/getMetadata') {
+      if(msg.params.path===path) return send({id:msg.id,error:{code:-32603,message:'No such file or directory (os error 2)'}});
+      assert.equal(msg.params.path,path+'.zst');
+      return result({isFile:true,...(step===0&&{sizeBytes:zipped.length})});
+    }
+    if(msg.method==='command/exec') {
+      assert.equal(msg.params.command.at(-1),path+'.zst');
+      return result({exitCode:0,stdout:JSON.stringify({size:step===1?zipped.length:12_000_000})});
+    }
+    if(msg.method==='fs/readFile') {
+      assert.equal(msg.params.path,path+'.zst');
+      return result({dataBase64:zipped.toString('base64')});
+    }
+    assert.fail(msg.method);
+  },{platformFamily:'unix'});
+  try {
+    assert.deepEqual((await client.getThread(id)).contextUsage,{used:88,limit:888});
+    step++;
+    assert.deepEqual((await client.getThread(id)).contextUsage,{used:88,limit:888});
+    step++;
+    assert.equal((await client.getThread(id)).contextUsage,null);
+    assert.equal(requests.filter(r=>r.method==='fs/readFile').length,2);
   } finally {client.close();}
 });
 

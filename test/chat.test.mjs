@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createChatHandler, isChatPrompt, isProgressQuery, withMenu } from '../src/chat.mjs';
-import { readHistory, statusOf, threadStatus } from '../src/chat-data.mjs';
+import { contextActionLabel, readHistory, statusOf, threadHeading, threadStatus } from '../src/chat-data.mjs';
 
 function host(name) {
   const projects = [{ id: 'p', name: name + '项目', roots: ['/projects/sample'] }];
@@ -112,7 +112,7 @@ test('a conversation scene keeps the selected thread and can follow the desktop 
   defaultScene = 'mobile';
   assert.match(await f.sequence(['/scene','3']), /手机（跟随默认设置）/);
   defaultScene = 'pc';
-  assert.match(await f.send('1'), /对话状态：/);
+  assert.match(await f.send('1'), /^\*\*本地任务（记录未确认结束）\*\*/);
   assert.deepEqual(f.local.writes, []);
 });
 
@@ -164,18 +164,18 @@ test('read-only numeric navigation, history, precise external status, back, and 
   assert.match(summary, /^\| `2` \| 本地任务 \| 本机 Codex（本地） \| 记录未确认结束 \| 运行验证 \|$/m);
   assert.match(summary, /^\| `1` \| 本地第二个任务 \| 本机 Codex（本地） \| 空闲 \| 运行验证 \|$/m);
   assert.doesNotMatch(summary, /^\| 编号 \| 标题 \| 所在主机 \| 状态 \|$/m);
-  assert.match(await f.send('1'), /^\*\*本地第二个任务\*\*/);
+  assert.match(await f.send('1'), /^\*\*本地第二个任务（已中断）\*\*/);
   assert.equal(await f.send('0'), summary);
   assert.equal(await f.send('0'), chats);
   const detail = await f.send('1');
-  assert.match(detail, /^\*\*本地任务\*\*\n\n---\n\n对话状态：/);
-  assert.match(detail, /记录未确认结束/);
+  assert.match(detail, /^\*\*本地任务（记录未确认结束）\*\*\n\n---\n\n\*\*你\*\*\n\n第二问/);
+  assert.doesNotMatch(detail, /对话状态：|对话模型：|\*\*进展\*\*|运行验证/);
   assert.match(menu(detail), /`3` \| 继续对话[\s\S]*`4` \| 重命名对话/);
   assert.equal(await f.send('修改源代码'), detail);
   assert.equal(menu(await f.send('/model 1')), menu(detail));
   const latest = await f.send('2');
-  assert.match(latest, /^\*\*本地任务 · 最近一轮\*\*\n\n---\n\n\*\*你\*\*\n\n第二问/);
-  assert.match(latest, /运行验证\n\n---\n\n本轮状态：记录未确认结束\n\n---\n\n\*\*可输入/);
+  assert.match(latest, /^\*\*本地任务 · 最近一轮（记录未确认结束）\*\*\n\n---\n\n\*\*你\*\*\n\n第二问/);
+  assert.doesNotMatch(latest, /本轮状态：|\*\*进展\*\*|上下文：/);
   const older = await f.send('1');
   assert.match(older, /^\*\*本地任务 · 倒数第 2 轮\*\*\n\n---\n\n\*\*你\*\*\n\n第一问/);
   assert.match(older, /第一轮答复\n\n---\n\n\*\*可输入/);
@@ -191,34 +191,50 @@ test('read-only numeric navigation, history, precise external status, back, and 
 
 test('status names distinguish live observation, confirmed last turns, projected interruption and unread history', async () => {
   const rows = [
-    ['active','failed',null,'进行中'], ['idle','completed',null,'空闲'], ['systemError','completed',null,'系统错误'],
-    ['notLoaded','completed',null,'最近一轮已完成'], ['notLoaded','failed',null,'最近一轮失败'],
-    ['notLoaded','interrupted',123,'最近一轮已中断'], ['notLoaded','interrupted',null,'记录未确认结束'],
-    ['notLoaded','inProgress',null,'记录未确认结束'], ['notLoaded','empty',null,'暂无对话记录'],
-    ['notLoaded',null,null,'未加载'], [null,null,null,'未接入'],
+    ['active','failed',null,'进行中','进行中'], ['idle','completed',null,'空闲','已完成'], ['idle',null,null,'空闲','空闲'],
+    ['systemError','completed',null,'系统错误','系统错误'], ['notLoaded','completed',null,'最近一轮已完成','已完成'],
+    ['notLoaded','failed',null,'最近一轮失败','失败'], ['notLoaded','interrupted',123,'最近一轮已中断','已中断'],
+    ['notLoaded','interrupted',null,'记录未确认结束','记录未确认结束'], ['notLoaded','inProgress',null,'记录未确认结束','记录未确认结束'],
+    ['notLoaded','empty',null,'暂无对话记录','暂无记录'], ['notLoaded',null,null,'未加载','状态未知'], [null,null,null,'未接入','状态未知'],
   ];
-  for (const [status,lastTurnStatus,lastTurnCompletedAt,label] of rows) {
+  for (const [status,lastTurnStatus,lastTurnCompletedAt,label,suffix] of rows) {
     const thread = {status:{type:status},lastTurnStatus,lastTurnCompletedAt,title:'测试'};
     assert.equal(threadStatus(thread),label);
-    assert.match(statusOf(thread),new RegExp('对话状态：'+label));
+    assert.equal(threadHeading(thread), '测试（' + suffix + '）');
+    assert.ok(statusOf(thread).startsWith('**' + threadHeading(thread) + '**\n\n---\n\n'));
   }
   const thread = {status:'notLoaded',title:'外部记录',turns:[{status:'interrupted',completedAt:null}]};
   const api = { getThread:async()=>thread };
-  assert.match((await readHistory(api,'id')).body,/本轮状态：记录未确认结束/);
+  assert.match((await readHistory(api,'id')).body,/最近一轮（记录未确认结束）/);
   thread.turns[0].completedAt=123;
-  assert.match((await readHistory(api,'id')).body,/本轮状态：已中断/);
+  assert.match((await readHistory(api,'id')).body,/最近一轮（已中断）/);
 });
 
-test('history keeps a streaming code block separate from the turn status and handles empty records', async () => {
+test('history puts the latest turn status in the heading, preserves streaming Markdown and handles empty records', async () => {
   const thread = { title: '测试', status: 'active', turns: [] };
   const api = { getThread: async () => thread };
   const read = async page => (await readHistory(api, 'id', page)).body;
-  assert.equal(await read(), '**测试**\n\n---\n\n暂无对话记录。');
+  assert.equal(await read(), '**测试（进行中）**\n\n---\n\n暂无对话记录。');
+  assert.equal(await read('2'), '**测试**\n\n---\n\n暂无对话记录。');
   thread.turns.push({ status: 'completed' }, { status: 'inProgress', liveText: '~~~js\nconst n = 1;' });
-  assert.match(await read(), /~~~js\nconst n = 1;\n~~~\n\n---\n\n本轮状态：进行中$/);
+  assert.equal(await read(), '**测试 · 最近一轮（进行中）**\n\n---\n\n**Codex**\n\n~~~js\nconst n = 1;\n~~~');
   assert.equal(await read('2'), '**测试 · 倒数第 2 轮**\n\n---\n\n本轮暂无消息内容。');
   thread.turns.at(-1).liveText = '';
-  assert.equal(await read(), '**测试 · 最近一轮**\n\n---\n\n本轮状态：进行中');
+  assert.equal(await read(), '**测试 · 最近一轮（进行中）**\n\n---\n\n本轮暂无消息内容。');
+  delete thread.turns.at(-1).status;
+  assert.match(await read(), /^\*\*测试 · 最近一轮（状态未知）\*\*/);
+});
+
+test('opening a chat shows the actual messages, explicit progress adds the draft, and the compact action carries only known usage', () => {
+  const thread = {title:'A | B',status:'active',model:'current',contextUsage:{used:149000,limit:160000},
+    turns:[{status:'inProgress',userText:'**请求**',assistantText:'上条可读消息',progress:'运行验证',liveText:'~~~js\ndraft',liveTextPartial:true}]};
+  assert.equal(statusOf(thread), '**A \\| B（进行中）**\n\n---\n\n**你**\n\n**请求**\n\n**Codex**\n\n上条可读消息');
+  const progress = statusOf(thread,{showProgress:true});
+  assert.match(progress, /\*\*任务\*\*[\s\S]*\*\*进展\*\*\n\n运行验证[\s\S]*接入后生成的片段\*\*\n\n~~~js\ndraft\n~~~$/);
+  assert.doesNotMatch(progress, /对话模型：|对话状态：|上下文：|149K/);
+  assert.equal(contextActionLabel(null), '压缩上下文');
+  assert.equal(contextActionLabel({used:0,limit:null}), '压缩上下文 · 0 tokens（上限未知）');
+  assert.equal(contextActionLabel(thread.contextUsage,'inProgress'), '压缩上下文 · 149K / 160K tokens（93%） · 压缩中');
 });
 
 test('an office project fetches last turns for unread entries on the selected page only', async () => {
@@ -300,7 +316,7 @@ test('recent selections, native renames, and explicit continuation stay bound to
   assert.match(back, /`1` \| 远程周报 \| 远程 · 开发机[\s\S]*`2` \| 本地任务 \| 本机 Codex（本地）/);
   assert.doesNotMatch(back,/远程任务/);
   const talk = await f.sequence(['1','3']);
-  assert.match(menu(talk), /`3` \| 选择模型[\s\S]*`4` \| 重命名对话[\s\S]*\| 文字 \|/);
+  assert.match(menu(talk), /`3` \| 切换模型[\s\S]*`4` \| 重命名对话[\s\S]*\| 文字 \|/);
   await f.sequence(['4','最终周报']);
   assert.equal(isChatPrompt('写周报',f.sessions.get('test')),true);
   assert.match(await f.send('写周报'), /开发机 \/ 最终周报/);
@@ -341,11 +357,11 @@ test('renaming a chat from its project supports numeric titles and updates the r
   assert.equal(f.sessions.get('test').stack.at(-1).screen,'rename');
   f.local.api.renameThread = rename;
   const confirmed = await f.send('123');
-  assert.match(confirmed,/\*\*123\*\*/);
+  assert.match(confirmed,/^\*\*123（记录未确认结束）\*\*\n\n---\n\n对话名称已更新。/);
   const list = await f.send('0');
   assert.match(list,/`1` \| 123 \| 本机 Codex（本地）/);
   assert.doesNotMatch(list,/本地任务 \|/);
-  assert.match(await f.send('1'),/\*\*123\*\*/);
+  assert.match(await f.send('1'),/^\*\*123（记录未确认结束）\*\*/);
   assert.deepEqual(f.local.writes,[{rename:'t',title:'123'}]);
 });
 
@@ -398,14 +414,14 @@ test('old chat choices gain structured cells without guessing titles from labels
   const recent = await f.send('重显');
   assert.ok(recent.includes('| `1` | 真实 \\| 标题 · 空闲 | 本机 Codex（本地） | 未加载 |'));
   assert.doesNotMatch(recent, /旧的展示字符串/);
-  assert.match(await f.send('1'), /^\*\*真实 \\\| 标题 · 空闲\*\*/);
+  assert.match(await f.send('1'), /^\*\*真实 \\\| 标题 · 空闲（记录未确认结束）\*\*/);
   await f.sequence(['00','2','1']);
   forgetCells();
   f.local.threads[1].updatedAt = 100;
   const project = await f.send('重显');
   assert.ok(project.includes('| `1` | 真实 \\| 标题 · 空闲 | 本机 Codex（本地） | 未加载 |'));
   assert.doesNotMatch(project, /旧的展示字符串/);
-  assert.match(await f.send('2'), /^\*\*本地第二个任务\*\*/);
+  assert.match(await f.send('2'), /^\*\*本地第二个任务（已中断）\*\*/);
   assert.deepEqual(f.remote.writes, []);
   assert.deepEqual(f.local.writes, []);
 });

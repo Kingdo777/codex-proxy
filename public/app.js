@@ -144,7 +144,7 @@ function initPaint() {
 }
 
 function renderGuide() {
-  const options = [['1', '最近对话'], ['2', '选择对话'], ['3', '新对话'], ['4', '显示场景'], ['0', '返回上一级'], ['00', '返回主菜单']];
+  const options = [['1', '最近对话'], ['2', '选择对话'], ['3', '新对话'], ['4', '显示场景'], ['0', '返回上一级'], ['00', '返回主菜单'], ['?', '查看当前页的快捷指令']];
   const rows = options.map(([input, action]) => `<tr><td><code>${input}</code></td><td>${action}</td></tr>`).join('');
   return `<section class="card command-guide"><h2>办公聊天菜单</h2>
     <div class="sim-table-wrap"><table class="sim-table"><thead><tr><th scope="col">输入</th><th scope="col">操作</th></tr></thead>
@@ -588,7 +588,7 @@ function renderScene() {
     <form class="card card-pad scene-settings" id="scene-form">
       <fieldset id="scene-options" disabled><legend>默认场景</legend>
         <label><input type="radio" name="scene" value="pc"><span><strong>PC</strong><small>完整显示主机和状态文字，长标题自动换行。</small></span></label>
-        <label><input type="radio" name="scene" value="mobile"><span><strong>手机</strong><small>按编号逐行列出选项，遇到错误时显示原因。</small></span></label>
+        <label><input type="radio" name="scene" value="mobile"><span><strong>手机</strong><small>按编号列出对话，发送 ? 查看当前页的快捷指令。</small></span></label>
       </fieldset>
       <div class="card-footer"><span id="scene-feedback" class="form-feedback" role="status">正在读取默认场景…</span>
         <button type="submit" class="button primary" id="scene-save" disabled><i data-icon="save"></i>保存设置</button></div>

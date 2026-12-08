@@ -2,6 +2,7 @@ import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { accountKey, SIMULATOR_ACCOUNT } from './store.mjs';
 import { parseSettings } from './office.mjs';
+import { effectiveScene } from './chat.mjs';
 import { loadWorkspace, threadStatus } from './chat-data.mjs';
 
 const files = new Map([
@@ -169,7 +170,11 @@ export function adminServer({ store, codex, callbackOrigin, worker, updater }) {
       if (!/^\d+$/.test(cursor) || !Number.isSafeInteger(after)) {
         throw new HttpError(400, 'after 必须是非负整数。');
       }
-      return json(res, 200, store.simulatorMessages(sessionId, after));
+      const page = store.simulatorMessages(sessionId, after);
+      if (query.get('includeScene') === '1') {
+        page.scene = effectiveScene(store.session(SIMULATOR_ACCOUNT, sessionId), store.defaultScene());
+      }
+      return json(res, 200, page);
     }
     if (path === '/api/settings/scene') {
       only(req, res, 'GET', 'PUT');
