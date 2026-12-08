@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { posix, win32 } from 'node:path';
 import { createInterface } from 'node:readline';
 import { codexErrorText } from './codex-error.mjs';
+import { scanCompletions } from './completion-scan.mjs';
 import { contextUsage, readRolloutContext, rolloutPath } from './rollout-context.mjs';
 import app from '../package.json' with { type: 'json' };
 
@@ -34,7 +35,7 @@ function visibleThread(thread) {
   return Boolean(thread?.id) && !thread.archived && !thread.archivedAt && !thread.ephemeral &&
     !thread.parentThreadId && !thread.attachedToThreadId && !thread.source?.subAgent &&
     thread.source !== 'exec' && thread.threadSource !== 'ambient_suggestions' &&
-    !/(?:^|[\\/])archived_sessions[\\/](?:\d{4}[\\/]\d{2}[\\/]\d{2}[\\/])?rollout-[^\\/]+\.jsonl$/i.test(thread.path || '');
+    !/(?:^|[\\/])archived_sessions[\\/](?:\d{4}[\\/]\d{2}[\\/]\d{2}[\\/])?rollout-[^\\/]+\.jsonl(?:\.zst)?$/i.test(thread.path || '');
 }
 
 function projectMetadata(project) {
@@ -788,6 +789,16 @@ export class CodexClient {
       seenCursors.add(cursor);
     } while (cursor && threads.length < limit);
     return { threads, nextCursor: cursor };
+  }
+
+  scanCompletedTurns(window, accept = () => true) {
+    const request = async (method, params) => {
+      await this.connect();
+      window.signal?.throwIfAborted();
+      return this.rpc(method, params, 30_000);
+    };
+    return scanCompletions(request, threadList, raw =>
+      visibleThread(raw) && accept(raw) ? this.metadata(raw) : null, window);
   }
 
   async renameThread(threadId, name) {

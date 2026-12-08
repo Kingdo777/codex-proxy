@@ -148,7 +148,8 @@ function renderGuide() {
   const rows = options.map(([input, action]) => `<tr><td><code>${input}</code></td><td>${action}</td></tr>`).join('');
   return `<section class="card command-guide"><h2>办公聊天菜单</h2>
     <div class="sim-table-wrap"><table class="sim-table"><thead><tr><th scope="col">输入</th><th scope="col">操作</th></tr></thead>
-    <tbody>${rows}</tbody></table></div></section>`;
+    <tbody>${rows}</tbody></table></div>
+    <p class="hint">代理每 5 分钟检查一次，发现新完成且未查看的 Codex 对话时发送提醒。只有一个办公会话时会自动绑定。也可以在要接收提醒的会话中发送「开启提醒」。模拟器需手动开启。发送「查看提醒」查询，或发送「关闭提醒」停止接收。</p></section>`;
 }
 
 function renderSettings() {

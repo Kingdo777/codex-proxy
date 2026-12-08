@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import { runInNewContext } from 'node:vm';
+import { withMenu } from '../src/chat.mjs';
 import { adminServer, callbackServer } from '../src/http.mjs';
 import { OfficeWorker } from '../src/office.mjs';
 import { Store } from '../src/store.mjs';
@@ -52,6 +54,22 @@ async function fixture(t, { codex = {}, deliver, release } = {}) {
 function request(url, method, body) {
   return fetch(url, { method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
 }
+
+test('mobile shortcut expansion follows the last menu across reminder messages and polling pages', async () => {
+  const script = await readFile(new URL('../public/simulator.js', import.meta.url), 'utf8');
+  const expanded = runInNewContext(script + '\nmobileMenuExpanded');
+  const detail = {menuVersion:4, stack:[{screen:'detail', heading:'只读对话', options:[
+    {action:'status', label:'查看进展'}, {action:'history', label:'阅读记录'},
+  ]}]};
+  const menu = (scene, showShortcuts) => ({role:'assistant', scene, text:withMenu('详情', detail, scene, {showShortcuts})});
+  const reminder = {role:'assistant', scene:'mobile', text:'**对话已完成**\n\n---\n\n测试项目'};
+  const user = {role:'user', text:menu('mobile', false).text};
+  assert.equal(expanded([reminder], true), true);
+  assert.equal(expanded([reminder], false), false);
+  assert.equal(expanded([menu('mobile', true), reminder, user], false), true);
+  assert.equal(expanded([menu('mobile', true), reminder, menu('mobile', false), reminder], true), false);
+  assert.equal(expanded([menu('mobile', true), menu('pc', false), reminder], true), false);
+});
 
 test('desktop updates accept only the local admin JSON actions', async t => {
   const calls = [];

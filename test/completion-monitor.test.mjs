@@ -1,0 +1,187 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { OfficeWorker } from '../src/office.mjs';
+import { Store, SIMULATOR_ACCOUNT } from '../src/store.mjs';
+
+const start = 1_800_000_000_000;
+const minute = 60_000;
+const officeSettings = {url:'https://office.invalid',appId:'test-app',token:'fixture'};
+
+function event(threadId, turnId, minutes, fields = {}) {
+  return {threadId,turnId,completedAt:start + minutes * minute,title:threadId,
+    projectId:'p',cwd:'/work',standalone:false,nativeUnread:true,...fields};
+}
+
+function host(id, projectName, events = []) {
+  return {
+    id, name:id, events, windows:[],
+    async scanCompletedTurns({since,until,signal}) {
+      signal.throwIfAborted();
+      this.windows.push([since,until]);
+      if (this.offline) throw new Error('offline');
+      return this.events.filter(e=>e.completedAt>=since && e.completedAt<=until);
+    },
+    async projectCatalog() {
+      return {authoritative:true,projects:[{id:'p',name:projectName,roots:['/work']}]};
+    },
+  };
+}
+
+async function setup(t, hosts) {
+  const directory = await mkdtemp(join(tmpdir(),'completion-monitor-'));
+  const store = new Store(directory);
+  const connections = {
+    listConnections:()=>hosts.map(h=>({id:h.id,name:h.name})),
+    forConnection:id=>hosts.find(h=>h.id===id),
+  };
+  const delivered = [];
+  const worker = new OfficeWorker(store, connections, async (_settings,sessionId,text) => {
+    delivered.push({sessionId,text});
+  });
+  t.after(async()=>{await worker.stop();store.close();await rm(directory,{recursive:true,force:true});});
+  const enable = (account,sessionId,when = start) => store.setCompletionEnabled(account,sessionId,true,when);
+  const inbox = id=>store.simulatorMessages(id).messages.filter(m=>m.role==='assistant');
+  return {store,worker,delivered,enable,inbox};
+}
+
+test('the normal heartbeat polls each host once for all recipients every five minutes', async t => {
+  const local = host('local','Team');
+  const {worker,enable,inbox} = await setup(t,[local]);
+  enable(SIMULATOR_ACCOUNT,'a');
+  enable(SIMULATOR_ACCOUNT,'b');
+  t.mock.timers.enable({apis:['Date','setInterval'],now:start});
+  worker.start();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(local.windows.length,1);
+  local.events.push(event('Latest result','r',4));
+  t.mock.timers.tick(5*minute-1000);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(local.windows.length,1);
+  assert.deepEqual(inbox('a'),[]);
+  t.mock.timers.tick(1000);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(local.windows.length,2);
+  assert.equal(inbox('a').length,1);
+  assert.equal(inbox('b').length,1);
+});
+
+test('each host poll groups newly completed turns, excludes earlier and natively read tasks and never replays a turn ID', async t => {
+  const local = host('local','Study',[
+    event('Already old','past',-1), event('Viewed in Codex','read',3,{nativeUnread:false}),
+    event('Report','one',2), event('Report','two',4,{nativeUnread:null}),
+  ]);
+  const {store,worker,enable,inbox} = await setup(t,[local]);
+  enable(SIMULATOR_ACCOUNT,'chat');
+  store.saveDefaultScene('mobile');
+  await worker.scanCompletions(start+5*minute);
+  const [message] = inbox('chat');
+  assert.equal(inbox('chat').length,1);
+  assert.match(message.text,/Study/);
+  assert.match(message.text,/Report/);
+  assert.doesNotMatch(message.text,/Already old|Viewed in Codex/);
+  assert.equal(message.scene,'mobile');
+
+  await worker.scanCompletions(start+6*minute);
+  assert.equal(inbox('chat').length,1);
+  local.events.push(event('Report','three',7));
+  await worker.scanCompletions(start+8*minute);
+  assert.equal(inbox('chat').length,2);
+  await worker.scanCompletions(start+9*minute);
+  assert.equal(inbox('chat').length,2);
+});
+
+test('a fallback read belongs to the viewing account and session; real office reminders use the existing outbox', async t => {
+  const current = event('Review','same',4,{nativeUnread:null,projectId:null,cwd:'/work/part'});
+  const local = host('local','Local project',[current]);
+  const remote = host('ssh:sample','Remote project',[{...current,title:'Remote review'}]);
+  const {store,worker,enable,inbox,delivered} = await setup(t,[local,remote]);
+  store.saveSettings(officeSettings);
+  const office = store.activeOfficeAccount();
+  enable(office,'same-session');
+  enable(SIMULATOR_ACCOUNT,'same-session');
+  enable(SIMULATOR_ACCOUNT,'another-session');
+  store.markCompletionSeen(SIMULATOR_ACCOUNT,'same-session',{...current,connectionId:'local'});
+  await worker.scanCompletions(start+5*minute);
+  assert.deepEqual([inbox('same-session').length,inbox('another-session').length],[1,2]);
+  assert.match(inbox('same-session')[0].text,/Remote project/);
+  assert.doesNotMatch(inbox('same-session')[0].text,/Local project/);
+  assert.equal(local.windows.length,1);
+  assert.equal(remote.windows.length,1);
+  for (let i = 0; i < 2; i++) {
+    const [reply] = store.dueReplies(office,4);
+    assert.equal(reply.sessionId,'same-session');
+    await worker.sendReply(store.settings(),reply);
+  }
+  assert.equal(delivered.length,2);
+  assert.ok(delivered.some(m=>m.text.includes('Local project') && m.text.includes('Review')));
+  assert.ok(delivered.some(m=>m.text.includes('Remote project') && m.text.includes('Remote review')));
+  assert.deepEqual(store.dueReplies(office,4),[]);
+
+  store.setCompletionEnabled(SIMULATOR_ACCOUNT,'same-session',false);
+  store.saveSettings({...officeSettings,appId:'different-app'});
+  local.events.push(event('New work','next',7));
+  await worker.scanCompletions(start+8*minute);
+  assert.equal(inbox('same-session').length,1);
+  assert.equal(inbox('another-session').length,3);
+  assert.deepEqual(store.dueReplies(office,4),[]);
+  assert.deepEqual(store.dueReplies(store.activeOfficeAccount(),4),[]);
+});
+
+test('a disconnected host catches up from its own successful checkpoint while the healthy host continues', async t => {
+  const local = host('local','Local'), remote = host('ssh:remote','Remote');
+  const {enable,inbox,store,worker} = await setup(t,[local,remote]);
+  enable(SIMULATOR_ACCOUNT,'chat');
+  await worker.scanCompletions(start+5*minute);
+  remote.offline = true;
+  remote.events.push(event('Offline task finished','remote-turn',7));
+  local.events.push(event('Local task finished','local-turn',8));
+  await worker.scanCompletions(start+15*minute);
+  await worker.scanCompletions(start+20*minute);
+  assert.equal(store.completionScanTime('ssh:remote'),start+5*minute);
+  assert.equal(store.completionScanTime('local'),start+20*minute);
+  assert.equal(inbox('chat').length,1);
+  assert.match(inbox('chat')[0].text,/Local task finished/);
+  remote.offline = false;
+  await worker.scanCompletions(start+25*minute);
+  assert.equal(inbox('chat').length,2);
+  assert.match(inbox('chat')[1].text,/Offline task finished/);
+  assert.equal(store.completionScanTime('ssh:remote'),start+25*minute);
+});
+
+test('disabling and re-enabling mid-scan cannot deliver results to the replacement subscription', async t => {
+  const local = host('local','Local'), started = Promise.withResolvers(), reply = Promise.withResolvers();
+  local.scanCompletedTurns = async () => {started.resolve();return reply.promise;};
+  const {worker,store,enable,inbox} = await setup(t,[local]);
+  enable(SIMULATOR_ACCOUNT,'chat');
+  const scan = worker.scanCompletions(start+5*minute);
+  await started.promise;
+  store.setCompletionEnabled(SIMULATOR_ACCOUNT,'chat',false);
+  enable(SIMULATOR_ACCOUNT,'chat',start+3*minute);
+  reply.resolve([event('Already in flight','t',4)]);
+  await scan;
+  assert.deepEqual(inbox('chat'),[]);
+});
+
+test('stopping an in-flight scan cancels the shared host read without delivering or advancing its checkpoint', async t => {
+  const local = host('local','Local'), started = Promise.withResolvers();
+  let reads = 0;
+  local.scanCompletedTurns = ({signal}) => new Promise(resolve=>{
+    reads++;
+    signal.addEventListener('abort',()=>resolve([event('Late response','late',5)]),{once:true});
+    started.resolve();
+  });
+  const {worker,store,enable,inbox} = await setup(t,[local]);
+  enable(SIMULATOR_ACCOUNT,'a');
+  enable(SIMULATOR_ACCOUNT,'b');
+  const first = worker.scanCompletions(start+5*minute);
+  await started.promise;
+  const overlapping = worker.scanCompletions(start+6*minute);
+  await Promise.all([first,overlapping,worker.stop()]);
+  assert.equal(reads,1);
+  assert.equal(store.completionScanTime('local'),null);
+  assert.deepEqual(inbox('a'),[]);
+  assert.deepEqual(inbox('b'),[]);
+});

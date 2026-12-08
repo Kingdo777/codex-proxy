@@ -1,4 +1,4 @@
-import { closeCodeFence, contextDetails, loadRecentChats, loadWorkspace, markdownLabel, projectStatus, readHistory, statusOf, threadHeading, threadStatus, titleOf } from './chat-data.mjs';
+import { closeCodeFence, completedReadPosition, contextDetails, loadRecentChats, loadWorkspace, markdownLabel, projectStatus, readHistory, statusOf, threadHeading, threadStatus, titleOf } from './chat-data.mjs';
 export { loadWorkspace } from './chat-data.mjs';
 
 const PAGE_SIZE = 8;
@@ -39,10 +39,12 @@ const aliases = new Map(Object.entries({
   查看: 'view', 交互: 'interact', 项目: 'projects', 选择项目: 'project', 对话: 'chats',
   选择对话: 'chat', 状态: 'status', 进展: 'status', 记录: 'history', 模型: 'models', 查看模型: 'models', 切换模型: 'models', '查看/切换模型': 'models', 选择模型: 'model',
 }));
+const notificationCommands = new Map([['开启提醒','on'], ['关闭提醒','off'], ['查看提醒',''], ['提醒状态','']]);
 
 export function parseMessage(text) {
   const trimmed = text.trim();
   if (trimmed.startsWith('//')) return { prompt: trimmed.slice(1) };
+  if (notificationCommands.has(trimmed)) return { command:'notify', arg:notificationCommands.get(trimmed) };
   if (trimmed === '00') return { command: 'home', arg: '' };
   if (trimmed === '0') return { command: 'back', arg: '' };
   if (/^\d+$/.test(trimmed)) return { command: 'number', arg: trimmed };
@@ -209,14 +211,24 @@ function updateConversationInfo(state, source, info) {
   }
 }
 
+// A frame can be refreshed just to build a shortcut summary. Keep the receipt
+// with the full reply for this request and apply it only if that reply is sent.
+function renderedTurn(codex, frame, position, body) {
+  codex.readView = position ? { body, turn:{ connectionId:frame.connectionId, threadId:frame.thread.id, ...position } } : null;
+  return body;
+}
+
 async function describeConversation(codex, state, frame, showProgress = false) {
   const thread = await getClient(codex, frame).getThread(frame.thread.id, { limit: 1, includeContextUsage:false });
+  const latest = thread.turns?.at(-1);
   frame.info = { model:thread.model, status:thread.status?.type ?? thread.status,
-    lastTurnStatus:thread.turns?.at(-1)?.status ?? thread.lastTurnStatus,
-    lastTurnCompletedAt:thread.turns?.at(-1)?.completedAt ?? thread.lastTurnCompletedAt };
+    lastTurnStatus:latest?.status ?? thread.lastTurnStatus,
+    lastTurnCompletedAt:latest?.completedAt ?? thread.lastTurnCompletedAt };
   updateConversationInfo(state, frame, frame.info);
   if (isConversation(frame)) setConversationOptions(frame);
-  return statusOf(thread, { showProgress });
+  const showsResult = !['active', 'systemError'].includes(frame.info.status)
+    || latest?.assistantText || (showProgress && (latest?.liveText || latest?.progress));
+  return renderedTurn(codex, frame, showsResult && completedReadPosition(latest), statusOf(thread, { showProgress }));
 }
 
 function contextBody(frame, usage, status) {
@@ -373,7 +385,7 @@ async function describe(codex, state, f) {
       const entry = await readHistory(client(), f.thread.id, String(f.page));
       if (entry.older) f.options.push(option('page', '上一轮 · 更早', f.page + 1));
       if (entry.newer) f.options.push(option('page', '下一轮 · 更新', f.page - 1));
-      return entry.body;
+      return renderedTurn(codex, f, entry.readPosition, entry.body);
     }
     case 'models': {
       f.heading = '查看/切换模型';
@@ -736,11 +748,27 @@ async function restoreSelectedThread(codex, state, stored) {
   return true;
 }
 
-export function createChatHandler({ codex: connections, getSession, saveSession, send, sendProgress, runPrompt, getDefaultScene = () => 'pc' }) {
+async function notificationReply(configure, sessionId, arg) {
+  const mode = arg.toLowerCase();
+  if (!['', 'status', 'on', 'off'].includes(mode)) return '发送「开启提醒」「关闭提醒」或「查看提醒」。';
+  if (!configure) return '此服务尚未提供完成提醒。';
+  const enabled = ['on', 'off'].includes(mode) ? await configure(sessionId, mode === 'on') : await configure(sessionId);
+  return enabled ? '本会话的完成提醒已开启。每 5 分钟检查一次，发现新完成且未查看的 Codex 对话时，会在这里提醒你。' : '本会话的完成提醒已关闭。';
+}
+
+export function createChatHandler({ codex: connections, getSession, saveSession, send, sendProgress, runPrompt,
+  getDefaultScene = () => 'pc', completionNotifications, onTurnRead }) {
   return async ({ sessionId, text }) => {
     const stored = await getSession(sessionId);
     const state = restore(stored);
-    const codex = menuRequest(connections, state, await getDefaultScene());
+    const defaultScene = await getDefaultScene();
+    let parsed = parseMessage(text);
+    if (parsed.command === 'notify') {
+      const reply = await notificationReply(completionNotifications, sessionId, parsed.arg);
+      await send(sessionId, withMenu(reply, state, defaultScene), effectiveScene(state, defaultScene));
+      return;
+    }
+    const codex = menuRequest(connections, state, defaultScene);
     const deliver = async (sender, body, menu, fallback, options) => {
       const scene = effectiveScene(menu, fallback);
       const message = typeof body === 'function' ? body(scene) : body;
@@ -758,7 +786,6 @@ export function createChatHandler({ codex: connections, getSession, saveSession,
       }
     }
     const f = top(state);
-    let parsed = parseMessage(text);
     // POSIX project paths begin with the same slash used by command shortcuts.
     if (f.screen === 'path' && text.trim().startsWith('/') && !['back', 'home', 'scene', 'shortcuts'].includes(parsed.command)) {
       parsed = { prompt: text };
@@ -848,5 +875,7 @@ export function createChatHandler({ codex: connections, getSession, saveSession,
     }
     const menu = turnStarted ? restore(await currentMenu()) : state;
     await deliver(send, reply, menu, turnStarted ? await getDefaultScene() : codex.defaultScene, { showShortcuts });
+    const view = codex.readView;
+    if (!turnStarted && view && view.body === reply) await onTurnRead?.(sessionId, view.turn);
   };
 }

@@ -1,5 +1,19 @@
 'use strict';
 
+function mobileMenuExpanded(messages, previouslyExpanded) {
+  const divider='\n\n---\n\n';
+  for (let i=messages.length-1; i>=0; i--) {
+    const message=messages[i];
+    if (message.role!=='assistant') continue;
+    const start=message.text.lastIndexOf(divider);
+    if (start<0) continue;
+    const footer=message.text.slice(start+divider.length);
+    if (footer.startsWith('**快捷指令 · ')) return message.scene==='mobile';
+    if (footer==='`?` 查看快捷指令' || footer.startsWith('**可输入 · ')) return false;
+  }
+  return previouslyExpanded;
+}
+
 function renderSimulator() {
   document.body.classList.add('simulator-page');
   const legacyKey = 'codex-proxy.simulator.sessions.v1';
@@ -292,11 +306,7 @@ function renderSimulator() {
           view.menuPending=Boolean(data.menuPending || data.hasMore);
           if (!view.menuPending) awaitingMenu.delete(view.id);
         }
-        if (lastReply) {
-          const divider='\n\n---\n\n', at=lastReply.text.lastIndexOf(divider);
-          view.expanded=lastReply.scene==='mobile' && at>=0 &&
-            lastReply.text.slice(at+divider.length).startsWith('**快捷指令 · ');
-        }
+        view.expanded=scene==='mobile' && mobileMenuExpanded(messages, !sceneChanged && view.expanded);
         renderShortcuts(view);
         if (messages.length) {
           if (!view.after) log.replaceChildren();

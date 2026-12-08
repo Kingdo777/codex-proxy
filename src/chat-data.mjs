@@ -1,4 +1,5 @@
 import { codexErrorText } from './codex-error.mjs';
+import { appServerMilliseconds } from './completion-scan.mjs';
 
 const liveStates = new Map([['active', '进行中'], ['idle', '空闲'], ['systemError', '系统错误']]);
 const turnStates = new Map([['completed', '已完成'], ['interrupted', '已中断'], ['failed', '失败']]);
@@ -114,8 +115,12 @@ export async function loadRecentChats(connections, page = 1, pageSize = 8, scene
   };
 }
 
-export async function loadWorkspace(codex, threadOptions) {
-  const [catalog, threads] = await Promise.all([readCatalog(codex), codex.listThreads(threadOptions)]);
+export function loadWorkspace(codex, threadOptions) {
+  return projectsForThreads(codex, codex.listThreads(threadOptions));
+}
+
+export async function projectsForThreads(codex, threadRows) {
+  const [catalog, threads] = await Promise.all([readCatalog(codex), threadRows]);
   const projects = new Map(catalog.projects.map(({ id, name, roots }) => [
     'project:' + id, { key: 'project:' + id, name, roots: roots ?? [], canCreateThread: true, threads: [] },
   ]));
@@ -233,6 +238,12 @@ export function threadHeading(thread) {
   return titleOf(thread) + '（' + headingStatus(thread) + '）';
 }
 
+export function completedReadPosition(turn) {
+  if (turn?.status !== 'completed' || typeof turn.id !== 'string' || !turn.id) return;
+  const completedAt = appServerMilliseconds(turn.completedAt);
+  return { turnId:turn.id, readThrough:true, ...(completedAt !== null && { completedAt }) };
+}
+
 const tokenCount = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 });
 const compactionStates = new Map([
   ['started', '已提交'], ['inProgress', '压缩中'], ['completed', '已完成'],
@@ -301,7 +312,8 @@ export async function readHistory(codex, id, arg) {
     const message = systemErrorMessage(thread);
     if (!turnMessage || (message && message !== turnMessage)) content.push(errorSection(message, '对话系统错误'));
   }
-  return { body: conversationBody(heading, content, '本轮暂无消息内容。'), older: page < turns.length || thread.hasMoreTurns, newer: page > 1 };
+  return { body: conversationBody(heading, content, '本轮暂无消息内容。'), older: page < turns.length || thread.hasMoreTurns, newer: page > 1,
+    readPosition:page === 1 ? completedReadPosition(turn) : undefined };
 }
 
 export async function projectStatus(codex, project) {

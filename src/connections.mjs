@@ -305,6 +305,7 @@ export class CodexConnections {
       projectCatalog: () => this.projectCatalog(host),
       listProjects: async () => (await this.projectCatalog(host)).projects,
       lastTurnStatuses: threads => client.lastTurnStatuses ? client.lastTurnStatuses(threads) : Promise.resolve(threads),
+      scanCompletedTurns: window => client.scanCompletedTurns(window, thread => !primaryWindows || !wslRoot(thread.cwd)),
       listRecentThreads: async options => {
         // Apply the connection boundary before the native cursor advances past a page.
         const page = await client.listRecentThreads(options, thread => !primaryWindows || !wslRoot(thread.cwd));

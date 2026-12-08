@@ -64,7 +64,7 @@ function host(name) {
   return { api, projects, threads, turns, writes };
 }
 
-function fixture(getDefaultScene = () => 'pc') {
+function fixture(getDefaultScene = () => 'pc', callbacks = {}) {
   const local = host('本地'), remote = host('远程');
   const sessions = new Map();
   const messages = [];
@@ -81,6 +81,7 @@ function fixture(getDefaultScene = () => 'pc') {
     send: (id, text, scene) => messages.push({ id, text, scene }),
     sendProgress: (id, text) => notices.push({ id, text }),
     runPrompt: operation => operation(),
+    ...callbacks,
   });
   async function send(text, sessionId = 'test') {
     await handler({ text, sessionId });
@@ -99,6 +100,91 @@ function fixture(getDefaultScene = () => 'pc') {
 }
 
 const menu = text => text.slice(text.lastIndexOf('\n\n---\n\n'));
+
+test('a chat can query, enable and disable its own completion reminders without changing its selected menu or sending a prompt', async () => {
+  const subscriptions = new Map();
+  const f = fixture(()=>'mobile', { completionNotifications(sessionId, enabled) {
+    if (enabled !== undefined) subscriptions.set(sessionId, enabled);
+    return subscriptions.get(sessionId) ?? false;
+  } });
+  assert.match(await f.send('查看提醒'), /本会话的完成提醒已关闭/);
+  await f.sequence(['2', '1', '1', '3']);
+  const selected = structuredClone(f.sessions.get('test'));
+  const list = f.local.api.listThreads;
+  f.local.api.listThreads = () => { throw new Error('主机离线'); };
+  assert.match(await f.send('开启提醒'), /本会话的完成提醒已开启。每 5 分钟检查一次，发现新完成且未查看/);
+  assert.match(await f.send('/notify status'), /已开启/);
+  assert.match(await f.send('/notify', 'other'), /已关闭/);
+  assert.match(await f.send('/notify off'), /已关闭/);
+  assert.match(await f.send('/notify on', 'other'), /已开启/);
+  assert.match(await f.send('关闭提醒', 'other'), /已关闭/);
+  assert.match(await f.send('/notify unknown'), /发送「开启提醒」/);
+  assert.deepEqual(f.sessions.get('test'), selected);
+  assert.deepEqual(f.local.writes, []);
+  assert.equal(isChatPrompt('开启提醒', selected), false);
+  assert.equal(isChatPrompt('/notify on', selected), false);
+  assert.equal(isChatPrompt('/say 开启提醒', selected), true);
+  f.local.api.listThreads = list;
+  await f.send('4');
+  assert.match(await f.send('/notify'), /本会话的完成提醒已关闭/);
+  assert.equal(f.sessions.get('test').stack.at(-1).screen, 'rename');
+  assert.deepEqual(f.local.writes, []);
+});
+
+test('only detailed replies showing the latest completed turn acknowledge its exact connection and identity', async () => {
+  const receipts = [];
+  const f = fixture(()=>'mobile', { onTurnRead:(sessionId, turn) => receipts.push({sessionId, ...turn}) });
+  f.local.turns.at(-1).status = 'completed';
+  Object.assign(f.remote.turns.at(-1), {status:'completed', id:'remote-latest', completedAt:1_780_000_001, assistantText:'远程最新答复'});
+  await f.sequence(['2','1','3']); // The project progress lists summaries of several completed turns.
+  await f.send('/recent');
+  assert.deepEqual(receipts, []);
+  const choice = f.sessions.get('test').stack.at(-1).options.findIndex(c=>c.value?.connectionId==='remote' && c.value?.id==='t') + 1;
+  assert.match(await f.send(String(choice)), /远程最新答复/);
+  const remote = {sessionId:'test', connectionId:'remote', threadId:'t', turnId:'remote-latest', readThrough:true, completedAt:1_780_000_001_000};
+  assert.deepEqual(receipts.splice(0), [remote]);
+  assert.doesNotMatch(await f.send('?'), /远程最新答复/);
+  await f.send('/models');
+  assert.match(await f.send('/history 2'), /第一轮答复/);
+  assert.deepEqual(receipts, []);
+  assert.match(await f.send('/history'), /远程最新答复/);
+  assert.match(await f.send('/status'), /远程最新答复/);
+  assert.deepEqual(receipts.splice(0), [remote, remote]);
+  f.remote.turns.at(-1).status = 'inProgress';
+  await f.send('/status');
+  assert.deepEqual(receipts, []);
+  f.remote.turns.push({id:'without-text', status:'completed'});
+  assert.match(await f.send('/status'), /已完成）\*\*\n\n---\n\n本轮暂无消息内容/);
+  assert.match(await f.send('/history'), /最近一轮（已完成）/);
+  const empty = {sessionId:'test', connectionId:'remote', threadId:'t', turnId:'without-text', readThrough:true};
+  assert.deepEqual(receipts.splice(0), [empty, empty]);
+  f.remote.threads[0].status = 'active';
+  assert.match(await f.send('/status'), /进行中）\*\*\n\n---\n\n本轮暂无消息内容/);
+  assert.deepEqual(receipts, []);
+});
+
+test('automatic progress and final delivery do not count as human views, and a failed handoff leaves a manual view unread', async () => {
+  const receipts = [];
+  const f = fixture(()=>'pc', {
+    onTurnRead:(sessionId, turn)=>receipts.push({sessionId,...turn}),
+  });
+  await f.sequence(['2','1','1','3']);
+  f.local.api.sendTurn = async (threadId, text) => {
+    if (text === '失败') throw new Error('终端失败');
+    // Another client can finish another turn before the reply is handed off.
+    f.local.turns.push({id:'different-turn', status:'completed', assistantText:'其他结果'});
+    return '本轮结果';
+  };
+  assert.match(await f.send('执行'), /本轮结果/);
+  assert.deepEqual(receipts, []);
+  assert.match(await f.send('失败'), /终端失败/);
+  assert.deepEqual(receipts, []);
+
+  const handler = createChatHandler({ codex:f.local.api, getSession:()=>f.sessions.get('test'), saveSession:()=>{},
+    send:async()=>{ throw new Error('回复未投递'); }, onTurnRead:(_id,turn)=>receipts.push(turn) });
+  await assert.rejects(handler({sessionId:'test',text:'/status'}), /回复未投递/);
+  assert.deepEqual(receipts, []);
+});
 
 test('a conversation scene keeps the selected thread and can follow the desktop default again', async () => {
   let defaultScene = 'pc';

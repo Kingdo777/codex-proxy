@@ -1,6 +1,7 @@
 import { validateHeaderValue } from 'node:http';
 import { accountKey, SIMULATOR_ACCOUNT } from './store.mjs';
 import { createChatHandler, effectiveScene, withMenu } from './chat.mjs';
+import { completionInterval, scanHostCompletions } from './completion-reminders.mjs';
 
 function menuReply(body, state, defaultScene) {
   return {text:withMenu(body, state, defaultScene), scene:effectiveScene(state, defaultScene)};
@@ -83,17 +84,24 @@ export class OfficeWorker {
     this.waitingTurns = new Set();
     this.waitingSimulatorTurns = new Set();
     this.deliveries = new Map();
+    this.completionReads = new Map();
     this.stopSignal = new AbortController();
   }
 
   start() {
     this.store.recover(menuReply);
+    this.nextCompletionScan = Date.now();
     this.timer = setInterval(() => this.tick(), 1000);
     this.tick();
   }
 
   tick() {
     if (this.stopSignal.signal.aborted) return;
+    const now = Date.now();
+    if (now >= this.nextCompletionScan) {
+      this.nextCompletionScan = now + completionInterval;
+      void this.scanCompletions(now).catch(() => console.error('暂时无法检查 Codex 完成提醒，将在下次扫描时重试。'));
+    }
     const settings = this.store.settings();
     const account = settings.token ? accountKey(settings) : null;
     // A long-running turn in every slot of one channel must still leave the
@@ -106,6 +114,32 @@ export class OfficeWorker {
       const task = this.sendReply(settings, reply).finally(() => { this.deliveries.delete(reply.id); this.schedule(); });
       this.deliveries.set(reply.id, task);
     }
+  }
+
+  async scanCompletions(until = Date.now()) {
+    const signal = this.stopSignal.signal;
+    if (signal.aborted) return;
+    const targets = this.store.completionTargets();
+    if (!targets.length) return;
+    const listHosts = () => this.codex.listConnections?.() ?? [{id:'local', name:'本机'}];
+    const hosts = await listHosts();
+    if (signal.aborted) return;
+    await Promise.all(hosts.filter(host => !host.unavailableReason).map(host => {
+      if (this.completionReads.has(host.id)) return this.completionReads.get(host.id);
+      const scan = async () => {
+        const client = this.codex.forConnection ? this.codex.forConnection(host.id) : this.codex;
+        if (!client.scanCompletedTurns) return;
+        await scanHostCompletions({store:this.store, client, host, targets, until, signal,
+          isCurrent:async () => (await listHosts()).some(current =>
+            current.id === host.id && current.revision === host.revision && !current.unavailableReason)});
+      };
+      const pending = scan().catch(() => {
+        if (!signal.aborted) console.warn('有 Codex 连接暂时无法检查完成提醒，将在下次扫描时重试。');
+      }).finally(() => this.completionReads.delete(host.id));
+      this.completionReads.set(host.id, pending);
+      return pending;
+    }));
+    if (this.timer && !signal.aborted) this.schedule();
   }
 
   startPending(account, pool, waiting) {
@@ -136,6 +170,7 @@ export class OfficeWorker {
   async runJob(job, waiting) {
     let state;
     const replies = [];
+    const seenTurns = [];
     const getSession = () => this.store.session(job.account, job.sessionId);
     const getDefaultScene = () => this.store.defaultScene();
     const currentState = () => waiting.has(job.id) ? getSession() : state ?? getSession();
@@ -144,6 +179,10 @@ export class OfficeWorker {
       codex: this.codex,
       getSession,
       getDefaultScene,
+      completionNotifications: (_id, enabled) => enabled === undefined
+        ? this.store.completionEnabled(job.account, job.sessionId)
+        : this.store.setCompletionEnabled(job.account, job.sessionId, enabled),
+      onTurnRead: (_id, turn) => { seenTurns.push(turn); },
       saveSession: (_id, updated) => { state = updated; },
       runPrompt: operation => {
         if (waiting.size >= CONCURRENCY) throw new Error('同时生成的对话已满，请稍后再发送。');
@@ -160,7 +199,7 @@ export class OfficeWorker {
     } catch {
       replies.push(menuReply('处理消息时遇到错误。', currentState(), getDefaultScene()));
     }
-    this.store.finishJob(job, waiting.has(job.id) ? undefined : state, replies);
+    this.store.finishJob(job, waiting.has(job.id) ? undefined : state, replies, seenTurns);
   }
 
   async sendReply(settings, reply) {
@@ -193,6 +232,6 @@ export class OfficeWorker {
   async stop() {
     clearInterval(this.timer);
     this.stopSignal.abort();
-    await Promise.allSettled([...this.jobs, ...this.simulatorJobs, ...this.deliveries.values()]);
+    await Promise.allSettled([...this.jobs, ...this.simulatorJobs, ...this.deliveries.values(), ...this.completionReads.values()]);
   }
 }

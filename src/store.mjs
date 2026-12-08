@@ -10,6 +10,22 @@ export function accountKey({ url, appId }) {
   return JSON.stringify([url, appId]);
 }
 
+// A canceled delivery may still have an HTTP request in flight. Never reuse its
+// ID for a new reply, even after the queue becomes empty.
+const createOutbox = `CREATE TABLE IF NOT EXISTS outbox (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL, sessionId TEXT NOT NULL,
+  text TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, nextTry INTEGER NOT NULL DEFAULT 0,
+  remainder TEXT NOT NULL DEFAULT '[]', completionId INTEGER
+)`;
+
+function validCompletion(event) {
+  return [event?.connectionId, event?.threadId, event?.turnId].every(id => typeof id === 'string' && id.length > 0);
+}
+
+function completionOrder(event) {
+  return Number.isSafeInteger(event.orderAtTime) && event.orderAtTime >= 0 ? event.orderAtTime : null;
+}
+
 export class Store {
   constructor(directory) {
     mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -56,22 +72,50 @@ export class Store {
         role TEXT NOT NULL CHECK (role IN ('user','assistant')), text TEXT NOT NULL, createdAt INTEGER NOT NULL,
         scene TEXT NOT NULL DEFAULT 'pc' CHECK (scene IN ('pc','mobile'))
       );
-      CREATE TABLE IF NOT EXISTS outbox (
-        id INTEGER PRIMARY KEY, account TEXT NOT NULL, sessionId TEXT NOT NULL,
-        text TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, nextTry INTEGER NOT NULL DEFAULT 0,
-        remainder TEXT NOT NULL DEFAULT '[]'
+      CREATE TABLE IF NOT EXISTS completion_targets (
+        subscriptionId INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL, sessionId TEXT NOT NULL,
+        enabledAt INTEGER NOT NULL, UNIQUE(account,sessionId)
       );
+      CREATE TABLE IF NOT EXISTS completion_binding_decisions (
+        account TEXT PRIMARY KEY
+      );
+      CREATE TABLE IF NOT EXISTS completion_receipts (
+        id INTEGER PRIMARY KEY, account TEXT NOT NULL, sessionId TEXT NOT NULL, connectionId TEXT NOT NULL,
+        threadId TEXT NOT NULL, turnId TEXT NOT NULL, completedAt INTEGER, orderAtTime INTEGER, deliveryId INTEGER,
+        seen INTEGER NOT NULL DEFAULT 0, readThrough INTEGER NOT NULL DEFAULT 0,
+        UNIQUE(account,sessionId,connectionId,threadId,turnId)
+      );
+      CREATE INDEX IF NOT EXISTS completion_unread_delivery ON completion_receipts(deliveryId) WHERE seen=0;
+      CREATE INDEX IF NOT EXISTS completion_read_through ON completion_receipts(account,sessionId,connectionId,threadId,completedAt)
+        WHERE readThrough=1;
+      CREATE TABLE IF NOT EXISTS completion_scans (
+        connectionId TEXT PRIMARY KEY, scannedAt INTEGER NOT NULL
+      );
+      ${createOutbox};
       CREATE INDEX IF NOT EXISTS inbox_session ON inbox(account,sessionId,id);
       CREATE INDEX IF NOT EXISTS outbox_session ON outbox(account,sessionId,id);
       CREATE INDEX IF NOT EXISTS simulator_session ON simulator_messages(sessionId,id);
     `);
-    if (!this.db.prepare('PRAGMA table_info(outbox)').all().some(column => column.name === 'remainder')) {
-      this.db.exec("ALTER TABLE outbox ADD COLUMN remainder TEXT NOT NULL DEFAULT '[]'");
+    const outboxColumns = this.db.prepare('PRAGMA table_info(outbox)').all().map(column => column.name);
+    if (!outboxColumns.includes('completionId')) {
+      this.transaction(() => this.db.exec(`
+        ALTER TABLE outbox RENAME TO legacy_outbox;
+        ${createOutbox};
+        INSERT INTO outbox(id,account,sessionId,text,attempts,nextTry,remainder)
+          SELECT id,account,sessionId,text,attempts,nextTry,${outboxColumns.includes('remainder') ? 'remainder' : "'[]'"} FROM legacy_outbox;
+        DROP TABLE legacy_outbox;
+        CREATE INDEX outbox_session ON outbox(account,sessionId,id);
+      `));
     }
+    this.db.exec('CREATE INDEX IF NOT EXISTS outbox_completion ON outbox(completionId) WHERE completionId IS NOT NULL');
     if (!this.db.prepare('PRAGMA table_info(simulator_messages)').all().some(column => column.name === 'scene')) {
       this.db.exec("ALTER TABLE simulator_messages ADD COLUMN scene TEXT NOT NULL DEFAULT 'pc' CHECK (scene IN ('pc','mobile'))");
     }
+    if (!this.db.prepare('PRAGMA table_info(completion_receipts)').all().some(column => column.name === 'orderAtTime')) {
+      this.db.exec('ALTER TABLE completion_receipts ADD COLUMN orderAtTime INTEGER');
+    }
     this.db.prepare('INSERT OR IGNORE INTO settings(id,secret) VALUES(1,?)').run(randomBytes(32).toString('hex'));
+    this.transaction(() => this.bindSoleOfficeSession(this.activeOfficeAccount()));
   }
 
   settings() {
@@ -90,19 +134,171 @@ export class Store {
     const before = this.settings();
     const changed = before.url && (before.url !== url || before.appId !== appId);
     const secret = changed ? randomBytes(32).toString('hex') : before.secret;
-    this.db.prepare('UPDATE settings SET url=?,appId=?,token=?,secret=? WHERE id=1').run(url, appId, token, secret);
+    this.transaction(() => {
+      this.db.prepare('UPDATE settings SET url=?,appId=?,token=?,secret=? WHERE id=1').run(url, appId, token, secret);
+      if (changed) {
+        const previous = accountKey(before);
+        this.db.prepare('DELETE FROM completion_targets WHERE account=?').run(previous);
+        this.db.prepare('DELETE FROM outbox WHERE account=? AND completionId IS NOT NULL').run(previous);
+      }
+      this.bindSoleOfficeSession(this.activeOfficeAccount());
+    });
+  }
+
+  activeOfficeAccount() {
+    const settings = this.settings();
+    return settings.token ? accountKey(settings) : null;
+  }
+
+  // Called inside the settings, inbox or startup transaction. Once decided,
+  // later sessions and restarts cannot silently change the chosen recipient.
+  bindSoleOfficeSession(account) {
+    if (!account || this.db.prepare('SELECT 1 FROM completion_binding_decisions WHERE account=?').get(account)) return;
+    if (account !== this.activeOfficeAccount()) return;
+    const candidates = this.db.prepare(`SELECT sessionId FROM sessions WHERE account=?
+      UNION SELECT sessionId FROM inbox WHERE account=?
+      UNION SELECT sessionId FROM outbox WHERE account=? LIMIT 2`).all(account, account, account);
+    if (!candidates.length) return;
+    this.db.prepare('INSERT INTO completion_binding_decisions(account) VALUES(?)').run(account);
+    if (candidates.length === 1) {
+      this.db.prepare('INSERT OR IGNORE INTO completion_targets(account,sessionId,enabledAt) VALUES(?,?,?)')
+        .run(account, candidates[0].sessionId, Date.now());
+    }
+  }
+
+  completionTargets() {
+    return this.db.prepare(`SELECT account,sessionId,enabledAt,subscriptionId FROM completion_targets
+      WHERE account IN (?,?) ORDER BY subscriptionId`).all(SIMULATOR_ACCOUNT, this.activeOfficeAccount());
+  }
+
+  completionEnabled(account, sessionId) {
+    return Boolean(this.db.prepare('SELECT 1 FROM completion_targets WHERE account=? AND sessionId=?').get(account, sessionId));
+  }
+
+  setCompletionEnabled(account, sessionId, enabled, now = Date.now()) {
+    return this.transaction(() => {
+      if (account !== SIMULATOR_ACCOUNT) {
+        if (account !== this.activeOfficeAccount()) return false;
+        this.db.prepare('INSERT OR IGNORE INTO completion_binding_decisions(account) VALUES(?)').run(account);
+      }
+      if (enabled) {
+        if (!Number.isSafeInteger(now) || now < 0) throw new RangeError('完成提醒启用时间无效。');
+        this.db.prepare(`INSERT INTO completion_targets(account,sessionId,enabledAt) VALUES(?,?,?)
+          ON CONFLICT(account,sessionId) DO NOTHING`).run(account,sessionId,now);
+      } else {
+        this.db.prepare('DELETE FROM completion_targets WHERE account=? AND sessionId=?').run(account,sessionId);
+        this.db.prepare('DELETE FROM outbox WHERE account=? AND sessionId=? AND completionId IS NOT NULL').run(account,sessionId);
+      }
+      return enabled;
+    });
+  }
+
+  completionScanTime(connectionId) {
+    return this.db.prepare('SELECT scannedAt FROM completion_scans WHERE connectionId=?').get(connectionId)?.scannedAt ?? null;
+  }
+
+  saveCompletionScanTime(connectionId, ms) {
+    if (!Number.isSafeInteger(ms) || ms < 0) throw new RangeError('完成提醒扫描时间无效。');
+    this.db.prepare(`INSERT INTO completion_scans(connectionId,scannedAt) VALUES(?,?)
+      ON CONFLICT(connectionId) DO UPDATE SET scannedAt=max(scannedAt,excluded.scannedAt)`).run(connectionId,ms);
+  }
+
+  claimCompletion(account, sessionId, event, seen = false) {
+    return this.db.prepare(`INSERT INTO completion_receipts(account,sessionId,connectionId,threadId,turnId,completedAt,orderAtTime,seen,readThrough)
+      VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(account,sessionId,connectionId,threadId,turnId) DO NOTHING RETURNING id`)
+      .get(account, sessionId, event.connectionId, event.threadId, event.turnId,
+        event.completedAt ?? null, completionOrder(event), Number(seen), Number(seen && event.readThrough === true))?.id;
+  }
+
+  cancelReadDeliveries(account, sessionId) {
+    this.db.prepare(`DELETE FROM outbox WHERE account=? AND sessionId=? AND completionId IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM completion_receipts WHERE deliveryId=outbox.completionId AND seen=0)`)
+      .run(account, sessionId);
+  }
+
+  applyReadThrough(account, sessionId, connectionId, threadId) {
+    const scope = [account, sessionId, connectionId, threadId];
+    const cutoff = this.db.prepare(`SELECT completedAt,orderAtTime FROM completion_receipts WHERE account=? AND sessionId=?
+      AND connectionId=? AND threadId=? AND readThrough=1 AND completedAt IS NOT NULL
+      ORDER BY completedAt DESC, orderAtTime DESC LIMIT 1`).get(...scope);
+    if (cutoff) {
+      // SQL row comparison settles ties only when both native orders are known.
+      this.db.prepare(`UPDATE completion_receipts SET seen=1 WHERE account=? AND sessionId=? AND connectionId=?
+        AND threadId=? AND seen=0 AND (completedAt,orderAtTime)<(?,?)`).run(...scope, cutoff.completedAt, cutoff.orderAtTime);
+    }
+    return cutoff;
+  }
+
+  enqueueCompletion(target, events, text, scene) {
+    const batch = Array.isArray(events) ? events : [events];
+    if (!Number.isSafeInteger(target?.subscriptionId) || !batch.length) return false;
+    const first = batch[0];
+    if (!batch.every(event => validCompletion(event) && Number.isSafeInteger(event.completedAt) && event.completedAt >= 0
+      && event.connectionId === first.connectionId && event.threadId === first.threadId)) return false;
+    return this.transaction(() => {
+      const {account, sessionId, subscriptionId} = target;
+      if (account !== SIMULATOR_ACCOUNT && account !== this.activeOfficeAccount()) return false;
+      const current = this.db.prepare(`SELECT enabledAt FROM completion_targets WHERE account=? AND sessionId=?
+        AND subscriptionId=?`).get(account, sessionId, subscriptionId);
+      if (!current) return false;
+      const scope = [account, sessionId, first.connectionId, first.threadId];
+      const fillPosition = this.db.prepare(`UPDATE completion_receipts SET completedAt=coalesce(completedAt,?),
+        orderAtTime=coalesce(orderAtTime,?) WHERE account=? AND sessionId=? AND connectionId=? AND threadId=? AND turnId=?
+        AND (completedAt IS NULL OR (orderAtTime IS NULL AND ? IS NOT NULL))`);
+      let learnedPosition = false;
+      for (const event of batch) {
+        const order = completionOrder(event);
+        if (fillPosition.run(event.completedAt, order, ...scope, event.turnId, order).changes) learnedPosition = true;
+      }
+      const cutoff = this.applyReadThrough(...scope);
+      if (learnedPosition) this.cancelReadDeliveries(account, sessionId);
+      let deliveryId;
+      for (const event of batch) {
+        if (event.completedAt < current.enabledAt) continue;
+        if (cutoff && event.completedAt < cutoff.completedAt) continue;
+        const order = completionOrder(event);
+        if (cutoff && event.completedAt === cutoff.completedAt && order !== null && cutoff.orderAtTime !== null
+            && order < cutoff.orderAtTime) {
+          this.claimCompletion(account, sessionId, event, true);
+          continue;
+        }
+        const id = this.claimCompletion(account, sessionId, event);
+        if (!id) continue;
+        deliveryId ??= id;
+        this.db.prepare('UPDATE completion_receipts SET deliveryId=? WHERE id=?').run(deliveryId, id);
+      }
+      if (deliveryId === undefined) return false;
+      this.addReply(target, text, scene, deliveryId);
+      return true;
+    });
+  }
+
+  recordSeenCompletion(account, sessionId, event) {
+    if (!validCompletion(event)) return false;
+    const completedAt = Number.isSafeInteger(event.completedAt) && event.completedAt >= 0 ? event.completedAt : null;
+    const id = this.claimCompletion(account, sessionId, { ...event, completedAt }, true);
+    const scope = [account, sessionId, event.connectionId, event.threadId];
+    if (!id) {
+      this.db.prepare(`UPDATE completion_receipts SET seen=1, readThrough=max(readThrough,?), completedAt=coalesce(completedAt,?)
+        WHERE account=? AND sessionId=? AND connectionId=? AND threadId=? AND turnId=?`)
+        .run(Number(event.readThrough === true), completedAt, ...scope, event.turnId);
+    }
+    if (event.readThrough === true) this.applyReadThrough(...scope);
+    this.cancelReadDeliveries(account, sessionId);
+    return Boolean(id);
+  }
+
+  markCompletionSeen(account, sessionId, event) {
+    return this.transaction(() => this.recordSeenCompletion(account, sessionId, event));
   }
 
   enqueue(account, sessionId, text) {
     const insert = this.db.prepare('INSERT INTO inbox(account,sessionId,text) VALUES(?,?,?)');
-    if (account === SIMULATOR_ACCOUNT) {
-      this.transaction(() => {
-        insert.run(account, sessionId, text);
-        this.recordSimulatorMessage(sessionId, 'user', text);
-      });
-    } else {
+    this.transaction(() => {
       insert.run(account, sessionId, text);
-    }
+      if (account === SIMULATOR_ACCOUNT) this.recordSimulatorMessage(sessionId, 'user', text);
+      else this.bindSoleOfficeSession(account);
+    });
   }
 
   recordSimulatorMessage(sessionId, role, text, scene = 'pc') {
@@ -192,28 +388,30 @@ export class Store {
     });
   }
 
-  addReply(job, text, scene) {
+  addReply(job, text, scene, completionId = null) {
     if (job.account === SIMULATOR_ACCOUNT) {
       this.recordSimulatorMessage(job.sessionId, 'assistant', text, scene ?? this.defaultScene());
     } else {
-      this.db.prepare('INSERT INTO outbox(account,sessionId,text) VALUES(?,?,?)').run(job.account, job.sessionId, text);
+      this.db.prepare('INSERT INTO outbox(account,sessionId,text,completionId) VALUES(?,?,?,?)').run(job.account, job.sessionId, text, completionId);
     }
   }
 
   transaction(write) {
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      write();
+      const result = write();
       this.db.exec('COMMIT');
+      return result;
     } catch (error) {
       this.db.exec('ROLLBACK');
       throw error;
     }
   }
 
-  finishJob(job, state, replies) {
+  finishJob(job, state, replies, seenTurns = []) {
     this.transaction(() => {
       this.saveSession(job, state);
+      for (const event of seenTurns) this.recordSeenCompletion(job.account, job.sessionId, event);
       for (const reply of replies) {
         if (typeof reply === 'string') this.addReply(job, reply);
         else this.addReply(job, reply.text, reply.scene);
