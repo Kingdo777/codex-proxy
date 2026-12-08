@@ -8,6 +8,53 @@ import { PassThrough, Writable } from 'node:stream';
 import test from 'node:test';
 import { CodexConnections, validateSshTarget } from '../src/connections.mjs';
 import { Store } from '../src/store.mjs';
+import { createLocalCodexClient } from '../src/windows-codex.mjs';
+
+test('local clients retry initialization on stdio if a detected shared service stops before the handshake', async t => {
+  const calls = [];
+  const client = createLocalCodexClient({
+    executable:'codex-fixture', endpoint:null, tokenFile:null,
+    runCommand: async (_exe,args) => {
+      calls.push(args);
+      return {stdout:'{"status":"running"}'};
+    },
+    spawnProcess: (_exe,args) => {
+      calls.push(args);
+      const child = new EventEmitter();
+      child.stdout = new PassThrough();
+      child.kill = () => child.stdout.end();
+      if (args.includes('proxy')) {
+        child.stdin = new PassThrough();
+        queueMicrotask(() => child.emit('close',1));
+      } else {
+        child.stdin = new Writable({ write(chunk,_encoding,done) {
+          const msg = JSON.parse(chunk.toString());
+          if (msg.method === 'initialize') child.stdout.write(JSON.stringify({id:msg.id,result:{}})+'\n');
+          done();
+        } });
+      }
+      return child;
+    },
+  });
+  t.after(() => client.close());
+  await Promise.all([client.connect(),client.connect()]);
+  assert.deepEqual(calls,[['app-server','daemon','version'],['app-server','proxy'],['app-server']]);
+  assert.equal(client.endpoint,null);
+  await client.connect();
+  assert.equal(calls.length,3);
+});
+
+test('closing while local control discovery is pending does not start a new Codex process', async () => {
+  const probe = Promise.withResolvers();
+  const client = createLocalCodexClient({
+    executable:'codex-fixture', endpoint:null, runCommand:() => probe.promise,
+    spawnProcess:() => assert.fail('Closed client started a process'),
+  });
+  const connecting = client.connect();
+  client.close();
+  probe.resolve({stdout:'{"status":"running"}'});
+  await assert.rejects(connecting,/关闭/);
+});
 
 function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), 'codex-connections-'));

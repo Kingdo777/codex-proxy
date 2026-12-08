@@ -1,8 +1,7 @@
 import { homedir, networkInterfaces } from 'node:os';
 import { join } from 'node:path';
-import { localCodexExecutable } from './src/windows-codex.mjs';
+import { createLocalCodexClient, localCodexExecutable } from './src/windows-codex.mjs';
 import { WindowsUpdater } from './src/windows-updater.mjs';
-import { CodexClient } from './src/codex.mjs';
 import { CodexConnections } from './src/connections.mjs';
 import { Store } from './src/store.mjs';
 import { OfficeWorker } from './src/office.mjs';
@@ -49,7 +48,7 @@ async function main() {
   const dataDir = process.env.CODEX_PROXY_DATA_DIR || (process.platform === 'win32'
     ? join(process.env.LOCALAPPDATA || homedir(), 'codex-proxy')
     : join(process.env.XDG_STATE_HOME || join(homedir(), '.local', 'state'), 'codex-proxy'));
-  const codex = new CodexClient({ executable: await localCodexExecutable() });
+  const codex = createLocalCodexClient({ executable: await localCodexExecutable() });
   const updater = new WindowsUpdater();
   const store = new Store(dataDir);
   const connections = new CodexConnections({ localClient: codex, store });

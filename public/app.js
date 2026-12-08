@@ -55,7 +55,11 @@ function make(tag, className, value) {
 async function api(url, options = {}) {
   const response = await fetch(url, {cache: 'no-store', ...options});
   const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(typeof data.error === 'string' ? data.error : '请求失败（HTTP ' + response.status + '）');
+  if (!response.ok) {
+    const error = new Error(typeof data.error === 'string' ? data.error : '请求失败（HTTP ' + response.status + '）');
+    error.status = response.status;
+    throw error;
+  }
   return data;
 }
 
@@ -252,17 +256,19 @@ function renderSettings() {
   loadSettings();
 }
 
-function statusInfo(value) {
-  const raw = typeof value === 'string' ? value : value?.type;
-  switch (raw) {
-    case 'active': case 'inProgress': case 'running': return ['进行中','busy'];
-    case 'idle': return ['空闲',''];
-    case 'notLoaded': return ['实时状态未知',''];
-    case 'completed': return ['已完成','ok'];
-    case 'interrupted': return ['已中断','bad'];
-    case 'failed': case 'systemError': return ['出现错误','bad'];
-    default: return ['状态未知',''];
-  }
+function threadState(thread) {
+  return thread.status?.type ?? thread.status;
+}
+
+function statusInfo(thread) {
+  const live = threadState(thread);
+  if (live === 'active') return [thread.statusLabel || '进行中','busy'];
+  if (live === 'idle') return [thread.statusLabel || '空闲',''];
+  if (live === 'systemError') return [thread.statusLabel || '系统错误','bad'];
+  // Older local services return just the instance state, without turn metadata.
+  const label = thread.statusLabel || (live === 'notLoaded' ? '未加载' : '未接入');
+  const tone = thread.lastTurnStatus === 'completed' ? 'ok' : thread.lastTurnStatus === 'failed' ? 'bad' : '';
+  return [label,tone];
 }
 
 function displayTime(value) {
@@ -275,19 +281,28 @@ function displayTime(value) {
     : date.toLocaleDateString('zh-CN', {year:date.getFullYear()!==today.getFullYear()?'numeric':undefined,month:'short',day:'numeric'});
 }
 
-function threadRow(thread) {
-  const row = make('li');
-  const [label,style] = statusInfo(thread.status);
-  const status = make('span','tag ' + style);
-  if ((thread.status?.type || thread.status) === 'notLoaded') {
-    status.title = '当前代理未加载此对话，无法读取它在其他 Codex 实例中的实时进展。';
+function paintThreadStatus(status,thread,host) {
+  const [label,style] = statusInfo(thread);
+  status.className = 'tag ' + style;
+  let hint = '';
+  if (threadState(thread) === 'notLoaded') {
+    if (host.legacy) hint = '此后台只提供加载状态。升级并重启服务后可查看最近一轮结果。';
+    else if (host.result?.sharedRuntime === false) hint = '代理使用独立的 Codex 实例。刷新可读取最近记录，实时进展可在运行此对话的 Codex 窗口查看。';
+    else hint = '此对话尚未在已连接的 Codex 实例中加载。可刷新读取最近一轮记录。';
   }
-  status.append(make('span','dot'),document.createTextNode(label));
+  status.title = thread.readStatusError || hint;
+  status.replaceChildren(make('span','dot'),document.createTextNode(label));
+}
+
+function threadRow(thread,host) {
+  const row = make('li');
+  const status = make('span');
+  paintThreadStatus(status,thread,host);
   row.append(make('span','thread-title',thread.title || '未命名对话'),status,make('span','thread-date',displayTime(thread.updatedAt)));
   return row;
 }
 
-function projectBlock(project, threads, open) {
+function projectBlock(host, project, threads, open, watchRows) {
   const details = make('details','project');
   details.open = open;
   const summary = make('summary');
@@ -303,7 +318,13 @@ function projectBlock(project, threads, open) {
   function addRows() {
     list.lastElementChild?.matches('.more') && list.lastElementChild.remove();
     const end = Math.min(shown + 8,threads.length);
-    for (; shown<end; shown++) list.append(threadRow(threads[shown]));
+    const page = threads.slice(shown,end).map(thread => {
+      const row = threadRow(thread,host);
+      list.append(row);
+      return { row, thread };
+    });
+    shown = end;
+    watchRows(host,page);
     if (shown < threads.length) {
       const row = make('li','more'), more = make('button','text-button','查看更多对话（剩余 '+(threads.length-shown)+'）');
       more.type='button';
@@ -330,6 +351,48 @@ function renderOverview() {
   const projectsBox = byId('projects'), filter = byId('project-filter'), refresh = byId('refresh');
   let hosts = [], problem = '';
   const expanded = new Map();
+  const pages = new WeakMap();
+  const statusRequests = new WeakMap();
+  const pageObserver = new IntersectionObserver(entries => {
+    for (const entry of entries) {
+      const row = entry.target;
+      if (!entry.isIntersecting || !row.isConnected || !row.closest('details')?.open) continue;
+      const view = pages.get(row);
+      if (!view) continue;
+      for (const item of view.page) {
+        pageObserver.unobserve(item.row);
+        pages.delete(item.row);
+      }
+      readPageStatuses(view.host,view.page);
+    }
+  });
+
+  async function readPageStatuses(host,page) {
+    const needed = page.map(item => item.thread).filter(t =>
+      threadState(t) === 'notLoaded' && !t.lastTurnStatus && !statusRequests.has(t));
+    if (needed.length) {
+      const request = api('/api/thread-statuses', { method:'POST', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({ connectionId:host.id, threadIds:needed.map(t=>t.id) }) })
+        .then(data => {
+          const updates = new Map(data.threads.map(t=>[t.id,t]));
+          for (const thread of needed) Object.assign(thread,updates.get(thread.id));
+          if (hosts.includes(host)) updateCounts();
+        }).catch(() => {
+          for (const thread of needed) thread.readStatusError = '暂时无法读取最近一轮。点击刷新可重试。';
+        });
+      for (const thread of needed) statusRequests.set(thread,request);
+    }
+    await Promise.all(page.map(({thread})=>statusRequests.get(thread)));
+    for (const {row,thread} of page) if (row.isConnected) paintThreadStatus(row.querySelector('.tag'),thread,host);
+  }
+
+  function watchRows(host,page) {
+    if (host.legacy || !page.some(({thread:t})=>threadState(t)==='notLoaded' && !t.lastTurnStatus)) return;
+    for (const {row} of page) {
+      pages.set(row,{host,page});
+      pageObserver.observe(row);
+    }
+  }
   function empty(heading, subtitle, icon) {
     const box=make('div','empty'), symbol=make('i');
     symbol.dataset.icon=icon;
@@ -338,6 +401,7 @@ function renderOverview() {
   }
   function renderProjects() {
     const q = filter.value.trim().toLocaleLowerCase();
+    pageObserver.disconnect();
     projectsBox.replaceChildren();
     if (problem) {
       empty('无法读取 Codex 对话',problem,'monitor');
@@ -361,7 +425,7 @@ function renderOverview() {
           const matches = projectMatches ? project.threads : project.threads.filter(t => t.title?.toLocaleLowerCase().includes(q));
           if (!projectMatches && !matches.length) continue;
           const key = JSON.stringify([host.id,project.id]);
-          const block = projectBlock(project,matches,Boolean(q) || (expanded.get(key) ?? count === 0));
+          const block = projectBlock(host,project,matches,Boolean(q) || (expanded.get(key) ?? count === 0),watchRows);
           block.ontoggle = () => { if (!q && block.isConnected) expanded.set(key,block.open); };
           section.append(block);
           visible++; count++;
@@ -373,6 +437,16 @@ function renderOverview() {
       else empty('还没有项目对话','在本地 Codex 中开始对话后，刷新即可在这里查看。','folder');
     }
     paintIcons(projectsBox);
+  }
+  function updateCounts() {
+    const known = hosts.flatMap(h=>h.result ? [h.result] : []);
+    const total = known.reduce((sum,h)=>sum+(h.projectCount ?? h.projects.length),0);
+    const threads = known.flatMap(h=>h.projects.flatMap(p=>p.threads));
+    const hasLive = known.some(h=>h.connected);
+    byId('projects-count').textContent=total || hasLive ? String(total) : '—';
+    byId('chats-count').textContent=hasLive ? String(threads.length) : '—';
+    byId('active-count').textContent=hasLive ? String(threads.filter(t=>threadState(t)==='active').length) : '—';
+    byId('overview-status').textContent='已连接 '+known.filter(h=>h.connected).length+' / '+hosts.length+' 台主机，已读取 '+threads.length+' 个未归档对话。';
   }
   async function loadRobotStatus() {
     const badge=byId('robot-status');
@@ -391,24 +465,20 @@ function renderOverview() {
     byId('overview-status').textContent='正在刷新工作台';
     const robot = loadRobotStatus();
     try {
-      hosts=(await api('/api/connections')).connections;
+      try {
+        hosts = (await api('/api/connections')).connections;
+      } catch (error) {
+        if (error.status !== 404) throw error;
+        hosts = [{ id:'local', name:'本机 Codex（旧版服务）', legacy:true, result:await api('/api/overview') }];
+      }
       problem='';
-      const updateCounts = () => {
-        const known = hosts.flatMap(h=>h.result ? [h.result] : []);
-        const total = known.reduce((sum,h)=>sum+h.projectCount,0);
-        const threads = known.flatMap(h=>h.projects.flatMap(p=>p.threads));
-        const hasLive = known.some(h=>h.connected);
-        byId('projects-count').textContent=total || hasLive ? String(total) : '—';
-        byId('chats-count').textContent=hasLive ? String(threads.length) : '—';
-        byId('active-count').textContent=hasLive ? String(threads.filter(t=>statusInfo(t.status)[1]==='busy').length) : '—';
-        byId('overview-status').textContent='已连接 '+known.filter(h=>h.connected).length+' / '+hosts.length+' 台主机，已读取 '+threads.length+' 个未归档对话。';
-        renderProjects();
-      };
       updateCounts();
-      await Promise.all(hosts.map(async host => {
+      renderProjects();
+      await Promise.all(hosts.filter(host => !host.result).map(async host => {
         try { host.result = await api('/api/overview?connection='+encodeURIComponent(host.id)); }
         catch (e) { host.result={connected:false,projectCount:0,projects:[],error:e.message}; }
         updateCounts();
+        renderProjects();
       }));
     } catch (e) {
       problem=e.message;

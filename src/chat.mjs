@@ -99,6 +99,7 @@ const labelFor = frame => [location(frame), frame.project && markdownLabel(frame
   markdownLabel(frame.thread?.title || '新对话')].filter(Boolean).join(' / ');
 const invalid = '请使用当前菜单中显示的编号。';
 const projectLabel = p => markdownLabel(p.name) + ' · ' + p.threads.length + ' 条对话';
+const threadLabel = t => titleOf(t) + ' · ' + threadStatus(t);
 
 function frameFor(screen, previous, changes) {
   return {
@@ -149,7 +150,20 @@ async function describe(codex, state, f) {
       f.heading = '项目对话';
       const project = (await codex.workspace(f)).find(p => p.key === f.project.key);
       if (!project) throw new Error('这个项目已移除，请返回项目列表。');
-      const pages = paginate(f, project.threads.map(t => option('thread', titleOf(t) + ' · ' + threadStatus(t), { id: t.id, title: t.title })));
+      const pages = paginate(f, project.threads.map(t => option('thread', threadLabel(t), { id: t.id, title: t.title })));
+      const choices = f.options.filter(o => o.action === 'thread');
+      const start = (f.page - 1) * PAGE_SIZE;
+      const unread = project.threads.slice(start,start + choices.length).filter(t =>
+        (t.status?.type ?? t.status) === 'notLoaded' && !t.lastTurnStatus);
+      if (unread.length && client().lastTurnStatuses) {
+        try {
+          const updates = new Map((await client().lastTurnStatuses(unread)).map(t => [t.id,t]));
+          for (const choice of choices) {
+            const update = updates.get(choice.value.id);
+            if (update) choice.label = threadLabel(update);
+          }
+        } catch { /* The known project and numbered choices remain available during a host read failure. */ }
+      }
       if (f.mode === 'interact' && project.canCreateThread) f.options.push(option('newThread', '新建对话'));
       f.options.push(option('projectStatus', '查看项目进展'));
       return '**' + markdownLabel(project.name) + ' · 对话' + pages + '**\n\n' + (project.threads.length ? '请选择对话。' : '项目里还没有对话。');

@@ -1,9 +1,34 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
+import { CodexClient } from './codex.mjs';
+import { SharedControlClient } from './shared-codex.mjs';
 
 const run = promisify(execFile);
+
+export function createLocalCodexClient({
+  executable = process.env.CODEX_BIN || process.env.CODEX_APP_RUNTIME_CLI_PATH || 'codex',
+  endpoint = process.env.CODEX_APP_SERVER_URL,
+  tokenFile = process.env.CODEX_APP_SERVER_TOKEN_FILE,
+  spawnProcess = spawn, runCommand = run,
+} = {}) {
+  if (endpoint) return new CodexClient({ executable, endpoint, tokenFile, spawnProcess });
+  return new SharedControlClient({
+    executable, spawnProcess,
+    hasControl: async () => {
+      try {
+        // On Windows the default control socket is not an ordinary socket file
+        // in Node. This command contacts it without starting or changing a daemon.
+        const {stdout} = await runCommand(executable, ['app-server','daemon','version'], {
+          windowsHide:true, timeout:3500, maxBuffer:32768, encoding:'utf8',
+        });
+        return JSON.parse(stdout).status === 'running';
+      } catch { return false; }
+    },
+    startProxy: () => spawnProcess(executable, ['app-server','proxy'], { windowsHide:true, stdio:['pipe','pipe','ignore'] }),
+  });
+}
 
 // Explorer launches the proxy without the environment supplied by Codex Desktop.
 export async function localCodexExecutable() {

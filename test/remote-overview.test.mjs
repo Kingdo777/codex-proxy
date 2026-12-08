@@ -9,6 +9,7 @@ import { Store } from '../src/store.mjs';
 test('SSH settings persist across restarts and the overview keeps identical project IDs on different hosts separate', async t => {
   const dir = await mkdtemp(join(tmpdir(),'codex-proxy-remote-test-'));
   let store = new Store(dir);
+  let lastQuery;
   const codex = {
     listConnections() {
       return [{id:'local',name:'本机'}, ...store.listSshConnections().map(({id,name})=>({id,name})),
@@ -19,7 +20,11 @@ test('SSH settings persist across restarts and the overview keeps identical proj
       assert.notEqual(id,'offline');
       return {
         listProjects: async () => [{id:'same',name:'repo',roots:['/repo']}],
-        listThreads: async () => [{id:'same-thread',projectId:'same',title:id}],
+        listThreads: async options => {
+          lastQuery = { id, options };
+          return [{id:'same-thread',projectId:'same',title:id,status:'notLoaded',
+            lastTurnStatus:'completed',lastTurnCompletedAt:1001}];
+        },
         registerExistingProject: async ({path}) => ({id:'existing',name:'demo',roots:[path]}),
       };
     },
@@ -46,6 +51,16 @@ test('SSH settings persist across restarts and the overview keeps identical proj
   const remote = await (await fetch(url+'/api/overview?connection='+encodeURIComponent(saved.id))).json();
   assert.equal(remote.projectCount,1);
   assert.equal(remote.projects[0].threads[0].title,saved.id);
+  const thread = remote.projects[0].threads[0];
+  assert.equal(thread.status,'notLoaded');
+  assert.equal(thread.lastTurnStatus,'completed');
+  assert.equal(thread.lastTurnCompletedAt,1001);
+  assert.match(thread.statusLabel,/最近一轮.*完成/);
+  const selected = await (await send('/api/thread-statuses','POST',{connectionId:saved.id,threadIds:['same-thread','hidden']})).json();
+  assert.deepEqual(selected.threads,[thread]);
+  assert.deepEqual(lastQuery,{id:saved.id,options:{includeTurnStatus:false,includedThreadIds:['same-thread','hidden']}});
+  assert.equal((await send('/api/thread-statuses','POST',{connectionId:'removed',threadIds:['same-thread']})).status,404);
+  assert.equal((await send('/api/thread-statuses','POST',{connectionId:saved.id,threadIds:Array(33).fill('one')})).status,400);
   const all = await (await fetch(url+'/api/overview')).json();
   assert.equal(all.projectCount,3);
   assert.deepEqual(all.projects.map(p=>p.connectionId),['local',saved.id,'offline']);

@@ -1,5 +1,7 @@
-const threadStates = { active: '进行中', idle: '空闲', notLoaded: '实时状态未知', systemError: '系统错误' };
-const turnStates = { inProgress: '进行中', completed: '已完成', interrupted: '已中断', failed: '失败' };
+const liveStates = new Map([['active', '进行中'], ['idle', '空闲'], ['systemError', '系统错误']]);
+const turnStates = new Map([['completed', '已完成'], ['interrupted', '已中断'], ['failed', '失败']]);
+const unconfirmed = '记录未确认结束';
+const liveState = thread => thread.status?.type ?? thread.status;
 
 function oneLine(value, limit = 100) {
   const line = String(value ?? '').replace(/\s+/g, ' ').trim();
@@ -21,8 +23,8 @@ async function readCatalog(codex) {
   return { projects: await codex.listProjects(), authoritative: true };
 }
 
-export async function loadWorkspace(codex) {
-  const [catalog, threads] = await Promise.all([readCatalog(codex), codex.listThreads()]);
+export async function loadWorkspace(codex, threadOptions) {
+  const [catalog, threads] = await Promise.all([readCatalog(codex), codex.listThreads(threadOptions)]);
   const projects = new Map(catalog.projects.map(({ id, name, roots }) => [
     'project:' + id, { key: 'project:' + id, name, roots: roots ?? [], canCreateThread: true, threads: [] },
   ]));
@@ -69,30 +71,39 @@ export function titleOf(thread) {
 }
 
 export function threadStatus(thread) {
-  return threadStates[thread.status] ?? '状态未知';
+  const live = liveStates.get(liveState(thread));
+  if (live) return live;
+  const last = turnStatus(thread, thread.turns?.at(-1));
+  if (last === unconfirmed) return last;
+  if (last) return '最近一轮' + last;
+  if (thread.lastTurnStatus === 'empty') return '暂无对话记录';
+  return liveState(thread) === 'notLoaded' ? '未加载' : '未接入';
 }
 
-function latestTurnStatus(thread, turn) {
-  // A separate Codex instance can project a still-running external turn as interrupted.
-  if (thread.status === 'notLoaded' && turn?.status === 'interrupted') {
-    return '历史记录未确认本轮结束，实时状态未知';
-  }
-  return turnStates[turn?.status];
+function turnStatus(thread, turn, latest = true) {
+  const status = turn?.status ?? (latest ? thread.lastTurnStatus : null);
+  const live = liveState(thread);
+  if (status === 'inProgress') return latest && live === 'active' ? '进行中' : unconfirmed;
+  // An unloaded thread can project the open turn of another instance as interrupted.
+  const completedAt = turn?.completedAt ?? (latest ? thread.lastTurnCompletedAt : null);
+  if (status === 'interrupted' && latest && !liveStates.has(live) && !Number.isFinite(completedAt)) return unconfirmed;
+  return turnStates.get(status);
 }
 
 export function statusOf(thread, model) {
   const turn = thread.turns?.at(-1);
   const threadState = threadStatus(thread);
-  const turnState = latestTurnStatus(thread, turn);
+  const turnState = turnStatus(thread, turn);
   const lines = ['**' + titleOf(thread) + '**', '对话状态：' + threadState];
-  if (turnState) lines.push('最近一轮：' + turnState);
+  if (liveStates.has(liveState(thread)) && turnState && turnState !== threadState) lines.push('最近一轮：' + turnState);
+  if (threadState === unconfirmed) lines.push('可在运行这条对话的 Codex 窗口查看进展，或稍后再次查看记录。');
   if (thread.model) lines.push('对话模型：' + markdownLabel(thread.model));
   if (model && model !== thread.model) lines.push('下次续聊模型：' + markdownLabel(model));
   if (turn?.userText) lines.push('**任务**\n' + markdownLabel(turn.userText, 450));
   if (turn?.progress) lines.push('**进展**\n' + markdownLabel(turn.progress, 650));
   const generated = turn?.liveText || turn?.assistantText;
   if (generated) lines.push((turn.liveTextPartial ? '**接入后生成的片段**' : '**已生成的内容**') + '\n\n' + generated);
-  if (!turn) lines.push('这条对话暂时没有可读取的消息。');
+  if (!turn && threadState !== '暂无对话记录') lines.push('这条对话暂时没有可读取的消息。');
   return lines.join('\n\n');
 }
 
@@ -110,21 +121,21 @@ export async function readHistory(codex, id, arg) {
   if (turn.userText) lines.push('**你**\n\n' + turn.userText);
   if (turn.liveText || turn.assistantText) lines.push((turn.liveTextPartial ? '**Codex · 接入后生成的片段**' : '**Codex**') + '\n\n' + (turn.liveText || turn.assistantText));
   if (!turn.assistantText && turn.progress) lines.push('**进展**\n\n' + turn.progress);
-  const status = page === 1 ? latestTurnStatus(thread, turn) : turnStates[turn.status];
+  const status = turnStatus(thread, turn, page === 1);
   if (status) lines.push('本轮状态：' + status);
   return { body: lines.join('\n\n'), older: page < turns.length || thread.hasMoreTurns, newer: page > 1 };
 }
 
 export async function projectStatus(codex, project) {
-  const active = project.threads.filter(thread => thread.status === 'active');
-  const rest = project.threads.filter(thread => thread.status !== 'active');
+  const active = project.threads.filter(thread => liveState(thread) === 'active');
+  const rest = project.threads.filter(thread => liveState(thread) !== 'active');
   const shown = [...active, ...rest].slice(0, 5);
-  const details = await Promise.allSettled(shown.map(thread => codex.getThread(thread.id, { limit: 1 })));
+  const details = await Promise.allSettled(shown.map(thread => codex.getThread(thread.id, { limit: 1, observe: false })));
   const summary = '**' + markdownLabel(project.name) + ' · 项目进展**\n\n共 ' + project.threads.length + ' 条对话。';
   const rows = shown.map((thread, index) => {
     const snapshot = details[index].value || thread;
     const turn = snapshot.turns?.at(-1);
-    const status = snapshot.status === 'active' ? threadStatus(snapshot) : latestTurnStatus(snapshot, turn) || threadStatus(snapshot);
+    const status = threadStatus(snapshot);
     const detail = turn?.progress || turn?.assistantText || turn?.userText;
     return '- **' + titleOf(thread) + '** · ' + status + (detail ? '\n  ' + markdownLabel(detail, 180) : '');
   });

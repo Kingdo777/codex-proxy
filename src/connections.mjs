@@ -1,11 +1,12 @@
 import { spawn } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
-import { createServer } from 'node:http';
 import { homedir } from 'node:os';
 import { dirname, join, posix, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { CodexClient } from './codex.mjs';
+import { SharedControlClient } from './shared-codex.mjs';
+import { createLocalCodexClient } from './windows-codex.mjs';
 import { socketProbe, sshRunner, validateSshTarget } from './ssh.mjs';
 export { validateSshTarget } from './ssh.mjs';
 
@@ -59,17 +60,25 @@ function parseConnections(file) {
   });
 }
 
-class LinuxClient extends CodexClient {
+class LinuxClient extends SharedControlClient {
   constructor(run, prefix, desktopProjects, errorMessage) {
     super({
-      endpoint: null,
-      tokenFile: null,
       executable: 'codex',
       spawnProcess: () => run('stdio'),
+      startProxy: () => run('proxy'),
+      errorMessage,
+      hasControl: () => new Promise((resolve,reject)=>{
+        const probe = run('probe');
+        const timer = setTimeout(()=>{probe.kill();reject(new Error(errorMessage));},10_000);
+        probe.once('error',e=>{clearTimeout(timer);reject(e);});
+        probe.once('close',code=>{
+          clearTimeout(timer);
+          if (code === 0 || code === 1) resolve(code === 0);
+          else reject(new Error(errorMessage));
+        });
+      }),
     });
-    this.run = run;
     this.prefix = prefix;
-    this.errorMessage = errorMessage;
     this.desktopProjects = desktopProjects;
   }
 
@@ -82,79 +91,11 @@ class LinuxClient extends CodexClient {
     return { roots: project.roots, nativeId: null };
   }
 
-  async prepareTransport() {
-    // The official "proxy" copies raw WebSocket bytes to a Unix socket. The
-    // direct Linux app-server instead speaks newline-delimited JSON over stdio.
-    const probe=this.run('probe');
-    const shared=await new Promise((resolve,reject)=>{
-      const timer=setTimeout(()=>{probe.kill();reject(new Error(this.errorMessage));},10_000);
-      probe.once('error',e=>{clearTimeout(timer);reject(e);});
-      probe.once('close',code=>{
-        clearTimeout(timer);
-        if (code === 0 || code === 1) resolve(code === 0);
-        else reject(new Error(this.errorMessage));
-      });
-    });
-    if (this.closed) throw new Error('Codex 代理已关闭。');
-    if (!shared) return;
-    const route='/'+randomUUID();
-    const bridge=createServer((_req,res)=>{res.writeHead(404);res.end();});
-    bridge.on('upgrade',(request,socket,head)=>{
-      if (request.url!==route) return socket.destroy();
-      const tunnel=this.run('proxy');
-      const close=()=>{socket.destroy();tunnel.kill();};
-      socket.once('close',()=>tunnel.kill());
-      socket.once('error',close);
-      tunnel.once('error',close);
-      tunnel.once('close',()=>socket.destroy());
-      tunnel.stdin.on('error',close);
-      const headers=request.rawHeaders;
-      let handshake='GET / HTTP/1.1\r\n';
-      for (let i=0;i<headers.length;i+=2) handshake+=headers[i]+': '+headers[i+1]+'\r\n';
-      tunnel.stdin.write(handshake+'\r\n');
-      if (head.length) tunnel.stdin.write(head);
-      socket.pipe(tunnel.stdin);
-      tunnel.stdout.pipe(socket);
-    });
-    await new Promise((resolve,reject)=>{
-      bridge.once('error',reject);
-      bridge.listen(0,'127.0.0.1',resolve);
-    });
-    if (this.closed) { bridge.close(); throw new Error('Codex 代理已关闭。'); }
-    this.bridge=bridge;
-    this.endpoint='ws://127.0.0.1:'+bridge.address().port+route;
-  }
-
-  async connect() {
-    try {
-      if (this.closed) throw new Error('该连接已关闭。');
-      if (!this.ready) this.preparing ??= this.prepareTransport();
-      await this.preparing;
-      await super.connect();
-    }
-    catch (cause) { throw new Error(this.errorMessage, { cause }); }
-    finally { this.preparing=null; }
-  }
-
-  disconnect(transport,error) {
-    if (transport===this.transport) {
-      this.bridge?.close();
-      this.bridge=null;
-      this.endpoint=null;
-    }
-    super.disconnect(transport,error);
-  }
-
-  close() {
-    this.closed=true;
-    this.bridge?.close();
-    super.close();
-  }
 }
 
 export class CodexConnections {
   constructor({
-    localClient = new CodexClient(),
+    localClient = createLocalCodexClient(),
     configFile = process.env.CODEX_PROXY_CONNECTIONS_FILE,
     desktopStateFile = join(process.env.CODEX_HOME || join(homedir(), '.codex'), '.codex-global-state.json'),
     platform = process.platform,
@@ -371,12 +312,15 @@ export class CodexConnections {
       if (remote) throw new Error('此工作目录属于 WSL · '+remote.distro+'，请切换到对应连接后操作。');
     };
     const view = {
+      isShared: () => Boolean(client.endpoint && client.ready),
       projectCatalog: () => this.projectCatalog(host),
       listProjects: async () => (await this.projectCatalog(host)).projects,
-      listThreads: async () => {
-        const threads = [...await client.listThreads()];
+      lastTurnStatuses: threads => client.lastTurnStatuses ? client.lastTurnStatuses(threads) : Promise.resolve(threads),
+      listThreads: async options => {
+        const threads = [...await client.listThreads(options)];
         const native = new Set(threads.map(t=>t.id));
-        const cached = this.store?.listCreatedThreads(id) || [];
+        const wanted = options?.includedThreadIds && new Set(options.includedThreadIds);
+        const cached = (this.store?.listCreatedThreads(id) || []).filter(t=>!wanted || wanted.has(t.id));
         const missing = cached.filter(t => !native.has(t.id));
         let visible = missing;
         if (missing.length && client.visibleCreatedThreads) {

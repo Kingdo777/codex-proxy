@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { accountKey, SIMULATOR_ACCOUNT } from './store.mjs';
 import { parseSettings } from './office.mjs';
 import { validateSshTarget } from './connections.mjs';
-import { loadWorkspace } from './chat.mjs';
+import { loadWorkspace, threadStatus } from './chat-data.mjs';
 
 const files = new Map([
   ['/', ['index.html', 'text/html']],
@@ -107,13 +107,19 @@ export function callbackServer({ store, worker }) {
   });
 }
 
+function threadSummary(thread) {
+  return { id: thread.id, title: thread.title, status: thread.status, updatedAt: thread.updatedAt,
+    lastTurnStatus: thread.lastTurnStatus ?? null, lastTurnCompletedAt: thread.lastTurnCompletedAt ?? null,
+    statusLabel: threadStatus(thread) };
+}
+
 export async function overview(codex) {
   const projects = (await loadWorkspace(codex)).map(({ key, name, roots, threads }) => ({
     id: key, name, path: roots.find(Boolean) || '',
-    threads: threads.map(({ id, title, status, updatedAt }) => ({ id, title, status, updatedAt }))
+    threads: threads.map(threadSummary)
   }));
   const projectCount = projects.filter(project => project.id.startsWith('project:')).length;
-  return { connected: true, projects, projectCount };
+  return { connected: true, projects, projectCount, ...(codex.isShared && { sharedRuntime: codex.isShared() }) };
 }
 
 function hosts(codex) {
@@ -238,6 +244,25 @@ export function adminServer({ store, codex, callbackOrigin, worker, updater }) {
         projectCount: results.reduce((total, h) => total + h.projectCount, 0),
         projects: results.flatMap(h => h.projects.map(p => ({...p, connectionId:h.id, connectionName:h.name}))),
         connections: results.map(({projects, ...status}) => status) });
+    }
+    if (path === '/api/thread-statuses') {
+      only(req, res, 'POST');
+      const { connectionId, threadIds } = await readBody(req);
+      if (!Array.isArray(threadIds) || !threadIds.length || threadIds.length > 32 ||
+          threadIds.some(id => typeof id !== 'string' || !id.trim() || id.length > 256)) {
+        throw new HttpError(400, '请选择 1 至 32 条对话。');
+      }
+      const host = hosts(codex).find(h => h.id === connectionId);
+      if (!host) throw new HttpError(404, '连接已移除，请刷新工作台。');
+      if (host.unavailableReason) throw new HttpError(503, host.unavailableReason);
+      const ids = new Set(threadIds);
+      try {
+        const view = codex.forConnection ? codex.forConnection(host.id) : codex;
+        const workspace = await loadWorkspace(view, { includeTurnStatus:false, includedThreadIds:[...ids] });
+        const visible = workspace.flatMap(p => p.threads).filter(t => ids.has(t.id));
+        const threads = view.lastTurnStatuses ? await view.lastTurnStatuses(visible) : visible;
+        return json(res, 200, { threads: threads.map(threadSummary) });
+      } catch { throw new HttpError(503, '暂时无法从这台主机读取最近一轮记录。'); }
     }
     if (path === '/settings' || path === '/settings/') {
       only(req, res, 'GET', 'HEAD');

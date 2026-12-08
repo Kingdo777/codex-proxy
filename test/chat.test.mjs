@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createChatHandler, isChatPrompt, isProgressQuery, withMenu } from '../src/chat.mjs';
+import { readHistory, statusOf, threadStatus } from '../src/chat-data.mjs';
 
 function host(name) {
   const projects = [{ id: 'p', name: name + '项目', roots: ['/projects/sample'] }];
@@ -90,10 +91,10 @@ test('read-only numeric navigation, history, precise external status, back, and 
   assert.match(chats, /`1` 本地任务/);
   f.local.threads[1].updatedAt = 30;
   const summary = await f.send('3');
-  assert.match(summary, /本地任务\*\* · 历史记录未确认本轮结束/);
-  assert.match(summary, /第二个任务\*\* · 已中断/);
+  assert.match(summary, /本地任务\*\* · 记录未确认结束/);
+  assert.match(summary, /第二个任务\*\* · 空闲/);
   const detail = await f.send('1');
-  assert.match(detail, /历史记录未确认本轮结束/);
+  assert.match(detail, /记录未确认结束/);
   assert.match(detail, /只读对话/);
   assert.equal(await f.send('修改源代码'), detail);
   assert.equal(menu(await f.send('/model 1')), menu(detail));
@@ -105,6 +106,43 @@ test('read-only numeric navigation, history, precise external status, back, and 
   assert.equal(menu(await f.send('0')), menu(projects));
   assert.equal(menu(await f.send('00')), menu(main));
   assert.deepEqual(f.local.writes, []);
+});
+
+test('status names distinguish live observation, confirmed last turns, projected interruption and unread history', async () => {
+  const rows = [
+    ['active','failed',null,'进行中'], ['idle','completed',null,'空闲'], ['systemError','completed',null,'系统错误'],
+    ['notLoaded','completed',null,'最近一轮已完成'], ['notLoaded','failed',null,'最近一轮失败'],
+    ['notLoaded','interrupted',123,'最近一轮已中断'], ['notLoaded','interrupted',null,'记录未确认结束'],
+    ['notLoaded','inProgress',null,'记录未确认结束'], ['notLoaded','empty',null,'暂无对话记录'],
+    ['notLoaded',null,null,'未加载'], [null,null,null,'未接入'],
+  ];
+  for (const [status,lastTurnStatus,lastTurnCompletedAt,label] of rows) {
+    const thread = {status:{type:status},lastTurnStatus,lastTurnCompletedAt,title:'测试'};
+    assert.equal(threadStatus(thread),label);
+    assert.match(statusOf(thread),new RegExp('对话状态：'+label));
+  }
+  const thread = {status:'notLoaded',title:'外部记录',turns:[{status:'interrupted',completedAt:null}]};
+  const api = { getThread:async()=>thread };
+  assert.match((await readHistory(api,'id')).body,/本轮状态：记录未确认结束/);
+  thread.turns[0].completedAt=123;
+  assert.match((await readHistory(api,'id')).body,/本轮状态：已中断/);
+});
+
+test('an office project fetches last turns for unread entries on the selected page only', async () => {
+  const f = fixture();
+  for (let i=0; i<12; i++) f.local.threads.push({id:'more'+i,cwd:'/projects/sample',status:'notLoaded'});
+  const queries = [];
+  f.local.api.lastTurnStatuses = async threads => {
+    queries.push(threads.map(t=>t.id));
+    return threads.map(t=>({...t,lastTurnStatus:'completed'}));
+  };
+  const first = await f.sequence(['1','1']);
+  assert.match(first,/本地任务 · 最近一轮已完成/);
+  assert.equal(queries[0].length,7);
+  const second = await f.send('9');
+  assert.match(second,/最近一轮已完成/);
+  assert.equal(queries[1].length,6);
+  assert.equal(new Set(queries.flat()).size,13);
 });
 
 test('interact resumes a selected conversation, scopes the model and prompt to its host, and never routes from read shortcuts', async () => {

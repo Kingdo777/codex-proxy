@@ -8,6 +8,16 @@ import app from '../package.json' with { type: 'json' };
 // Desktop lists interactive threads from the current account's state index.
 // Its ordinary sidebar excludes ephemeral work and background suggestions.
 const threadList = { limit: 100, modelProviders: [], sourceKinds: [], currentAccountOnly: true, useStateDbOnly: true };
+const turnStates = new Set(['completed', 'failed', 'interrupted', 'inProgress']);
+const statusBudgetMs = 1500;
+const maxStatusRequests = 4;
+
+function lastTurnFields(turn, empty = false) {
+  return {
+    lastTurnStatus: turnStates.has(turn?.status) ? turn.status : empty ? 'empty' : null,
+    lastTurnCompletedAt: Number.isFinite(turn?.completedAt) ? turn.completedAt : null,
+  };
+}
 
 function visibleThread(thread) {
   return Boolean(thread?.id) && !thread.archived && !thread.archivedAt && !thread.ephemeral &&
@@ -27,8 +37,10 @@ function metadata(thread) {
     projectId: thread.projectId || null,
     ...(!thread.projectId && thread.threadSource === 'codex-proxy-standalone' ? { standalone: true } : {}),
     model: thread.model || null,
-    status: thread.status?.type || 'notLoaded',
+    status: thread.status?.type || (typeof thread.status === 'string' ? thread.status : 'notLoaded'),
     updatedAt: thread.updatedAt,
+    // thread/list omits history and returns turns:[] even for existing work.
+    ...lastTurnFields(thread.turns?.at(-1)),
   };
 }
 
@@ -83,6 +95,7 @@ function summarizeTurn(turn) {
   return {
     id: turn.id,
     status: turn.status,
+    ...(Number.isFinite(turn.completedAt) ? { completedAt: turn.completedAt } : {}),
     userText: items.filter(item => item.type === 'userMessage').flatMap(item =>
       item.content.filter(part => part.type === 'text').map(part => part.text)).join('\n'),
     assistantText: answer?.text || '',
@@ -195,6 +208,8 @@ export class CodexClient {
     this.viewed = new Set();
     this.observers = new Map();
     this.liveOutput = new Map();
+    this.recentTurns = new Map();
+    this.statusRequests = new Map();
   }
 
   stdioTransport() {
@@ -282,6 +297,9 @@ export class CodexClient {
     for (const turn of this.turns.values()) turn.reject(error);
     this.observers.clear();
     this.liveOutput.clear();
+    for (const pending of this.statusRequests.values()) pending.outdated = true;
+    this.recentTurns.clear();
+    this.turnListUnavailable = false;
     transport.close();
   }
 
@@ -319,6 +337,11 @@ export class CodexClient {
   trackStream(method, params) {
     const { threadId, turnId, item, itemId, delta } = params;
     if (!threadId) return;
+    if (method === 'turn/started' || method === 'turn/completed' || method === 'thread/status/changed') {
+      this.recentTurns.delete(threadId);
+      const pending = this.statusRequests.get(threadId);
+      if (pending) pending.outdated = true;
+    }
     if (method === 'thread/status/changed') {
       if (params.status.type === 'active' && this.viewed.has(threadId)) this.observe(threadId);
       if (params.status.type !== 'active') this.endObservation(threadId);
@@ -381,22 +404,22 @@ export class CodexClient {
     }
   }
 
-  rpc(method, params) {
+  rpc(method, params, timeoutMs = 90_000) {
     if (!this.transport) return Promise.reject(new Error('Codex 已断开连接。'));
     const id = ++this.nextId;
     return new Promise((resolve, reject) => {
       const timeout = setTimeout(() => {
         this.requests.delete(id);
         reject(new Error('Codex 请求超时（' + method + '）。'));
-      }, 90_000);
+      }, timeoutMs);
       this.requests.set(id, { resolve, reject, timeout });
       this.transport.write(JSON.stringify({ id, method, params }));
     });
   }
 
-  async request(method, params) {
+  async request(method, params, timeoutMs) {
     await this.connect();
-    return this.rpc(method, params);
+    return this.rpc(method, params, timeoutMs);
   }
 
   async pages(method, params) {
@@ -497,7 +520,8 @@ export class CodexClient {
       // would revert to server defaults when the first turn resumes after a restart.
       await this.request('thread/name/set', { threadId: thread.id, name: '新对话' });
       await this.request('thread/settings/update', { threadId: thread.id, ...access.saved });
-      return metadata({ ...thread, projectId, name: '新对话' });
+      const item = metadata({ ...thread, projectId, name: '新对话' });
+      return { ...item, ...this.rememberLastTurn(item, lastTurnFields(null, true)) };
     } catch (error) {
       const reason = methodUnavailable(error, 'thread/settings/update') ? '此 Codex 服务不支持持久保存新对话的权限，请升级该连接上的 Codex。' : error.message;
       let archived = false;
@@ -514,11 +538,76 @@ export class CodexClient {
     }
   }
 
-  async listThreads() {
+  cachedLastTurn(thread) {
+    const entry = this.recentTurns.get(thread.id);
+    if (entry?.updatedAt === thread.updatedAt && entry?.expiresAt > Date.now()) return entry.fields;
+  }
+
+  rememberLastTurn(thread, fields) {
+    const checkedAt = Date.now();
+    const terminal = fields.lastTurnStatus === 'completed' || fields.lastTurnStatus === 'failed' ||
+      (fields.lastTurnStatus === 'interrupted' && fields.lastTurnCompletedAt != null);
+    this.recentTurns.delete(thread.id);
+    this.recentTurns.set(thread.id, { fields, updatedAt: thread.updatedAt, checkedAt, expiresAt: checkedAt + (terminal ? 30_000 : 5000) });
+    if (this.recentTurns.size > 2048) this.recentTurns.delete(this.recentTurns.keys().next().value);
+    return fields;
+  }
+
+  startStatusRead(thread) {
+    const pending = { outdated: false };
+    this.statusRequests.set(thread.id, pending);
+    pending.done = this.request('thread/turns/list', {
+      threadId: thread.id, sortDirection: 'desc', limit: 1, itemsView: 'notLoaded',
+    }, 5000).then(page => {
+      if (pending.outdated) return;
+      const empty = Array.isArray(page.data) && page.data.length === 0 && !page.nextCursor;
+      this.rememberLastTurn(thread, lastTurnFields(page.data?.[0], empty));
+    }).catch(error => {
+      if (pending.outdated) return;
+      if (methodUnavailable(error, 'thread/turns/list')) this.turnListUnavailable = true;
+      this.rememberLastTurn(thread, lastTurnFields(null));
+    }).finally(() => this.statusRequests.delete(thread.id));
+  }
+
+  async lastTurnStatuses(threads) {
+    if (threads.length > 32) throw new Error('一次最多查询 32 条对话的轮次状态。');
+    const waiting = new Set(threads.filter(t => !this.cachedLastTurn(t)));
+    if (waiting.size && !this.turnListUnavailable) {
+      // A slow SSH lookup can finish after the page returns and populate the
+      // next read. All callers on a host share one concurrency limit.
+      let timer;
+      let expired = false;
+      const deadline = new Promise(resolve => {
+        timer = setTimeout(() => { expired = true; resolve(); }, statusBudgetMs);
+      });
+      try {
+        while (waiting.size && !expired && !this.turnListUnavailable) {
+          for (const t of waiting) {
+            if (this.cachedLastTurn(t)) waiting.delete(t);
+            else if (!this.statusRequests.has(t.id) && this.statusRequests.size < maxStatusRequests) this.startStatusRead(t);
+          }
+          if (waiting.size) await Promise.race([deadline, ...Array.from(this.statusRequests.values(), p => p.done)]);
+        }
+      } finally { clearTimeout(timer); }
+    }
+    return threads.map(t => ({ ...t, ...(this.cachedLastTurn(t) || lastTurnFields(null)) }));
+  }
+
+  async listThreads({ includeTurnStatus = true, includedThreadIds } = {}) {
+    if (includedThreadIds && !includedThreadIds.length) return [];
+    const ids = includedThreadIds && new Set(includedThreadIds);
     const threads = await this.pages('thread/list', {
-      ...threadList, sortKey: 'updated_at', archived: false,
+      ...threadList, sortKey: 'updated_at', archived: false, ...(ids && { includedThreadIds: [...ids] }),
     });
-    return threads.filter(visibleThread).map(metadata);
+    const listed = threads.filter(t => visibleThread(t) && (!ids || ids.has(t.id))).map(metadata);
+    if (includeTurnStatus && !this.turnListUnavailable) {
+      const lastChecked = t => this.recentTurns.get(t.id)?.checkedAt || 0;
+      const needed = listed.filter(t => t.status === 'notLoaded' && !t.lastTurnStatus && !this.cachedLastTurn(t));
+      // Initially favor recent rows, then give older unqueried rows a turn.
+      needed.sort((a, b) => lastChecked(a) - lastChecked(b));
+      await this.lastTurnStatuses(needed.slice(0, 12));
+    }
+    return listed.map(t => ({ ...t, ...this.cachedLastTurn(t) }));
   }
 
   async archivedThreadIds(ids) {
@@ -550,7 +639,7 @@ export class CodexClient {
           : (await this.request('thread/read', { threadId: cached.id, includeTurns: true })).thread.turns;
         if (!turns.length) {
           const item = metadata(thread);
-          visible.push({ ...item, projectId: item.projectId || cached.projectId || null });
+          visible.push({ ...item, ...this.rememberLastTurn(item, lastTurnFields(null, true)), projectId: item.projectId || cached.projectId || null });
         }
       } catch (error) {
         if (error.code !== -32600 || !/^(?:thread not (?:loaded|found)|no rollout found for thread)\b/i.test(error.message)) throw error;
@@ -564,13 +653,15 @@ export class CodexClient {
     return models.map(m => ({ id: m.model || m.id, name: m.displayName || m.id, isDefault: m.isDefault }));
   }
 
-  async getThread(threadId, { limit = 10 } = {}) {
+  async getThread(threadId, { limit = 10, observe = true } = {}) {
     // Some hosts negotiate their shared transport on first connect.
-    this.viewed.delete(threadId);
-    this.viewed.add(threadId);
-    if (this.viewed.size > 128) this.viewed.delete(this.viewed.values().next().value);
+    if (observe) {
+      this.viewed.delete(threadId);
+      this.viewed.add(threadId);
+      if (this.viewed.size > 128) this.viewed.delete(this.viewed.values().next().value);
+    }
     const { thread } = await this.request('thread/read', { threadId });
-    if (thread.status?.type === 'active') await this.observe(threadId);
+    if (observe && thread.status?.type === 'active') await this.observe(threadId);
     let turns;
     let hasMoreTurns;
     if (thread.historyMode === 'paginated') {
@@ -594,7 +685,11 @@ export class CodexClient {
     const summaries = turns.map(summarizeTurn);
     const last = summaries.at(-1);
     if (last?.status === 'inProgress') Object.assign(last, visibleDraft(turns.at(-1), this.liveOutput.get(threadId)));
-    return { ...metadata(thread), turns: summaries, hasMoreTurns };
+    const item = metadata(thread);
+    const pending = this.statusRequests.get(threadId);
+    if (pending) pending.outdated = true;
+    const fields = lastTurnFields(last, !turns.length && !hasMoreTurns && limit > 0);
+    return { ...item, ...this.rememberLastTurn(item, fields), turns: summaries, hasMoreTurns };
   }
 
   hasActiveTurn(threadId) {

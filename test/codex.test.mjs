@@ -115,6 +115,7 @@ test('read history supports native paginated threads and legacy threads', async 
       assert.equal(thread.status, 'notLoaded');
       assert.equal(thread.model, 'm');
       assert.equal(thread.hasMoreTurns, true);
+      assert.equal(thread.lastTurnStatus, 'completed');
       assert.deepEqual(thread.turns.map(t => t.id), ['1', '2']);
       assert.deepEqual(thread.turns[1], {
         id: '2', status: 'completed', userText: 'prompt-2', assistantText: 'answer-2', progress: 'checkpoint',
@@ -123,6 +124,75 @@ test('read history supports native paginated threads and legacy threads', async 
   } finally {
     client.close();
   }
+});
+
+test('unloaded rows use bounded history-only probes; older rows and a selected page get their turn', async () => {
+  const rows = Array.from({length:40}, (_, i) => ({
+    id:'t' + i, historyMode:'paginated', status:{type:'notLoaded'}, turns:[], updatedAt:1,
+  }));
+  const seen = new Set();
+  let inFlight = 0, peak = 0, probes = 0;
+  const {client,requests} = fixture((msg, send) => {
+    const reply = result => send({id:msg.id,result});
+    if (msg.method === 'thread/list') return reply({data:rows});
+    assert.equal(msg.method, 'thread/turns/list');
+    assert.deepEqual({limit:msg.params.limit,sort:msg.params.sortDirection,items:msg.params.itemsView},
+      {limit:1,sort:'desc',items:'notLoaded'});
+    const {threadId} = msg.params;
+    probes++;
+    seen.add(threadId);
+    peak = Math.max(peak, ++inFlight);
+    setTimeout(() => {
+      inFlight--;
+      if (threadId === 't4') return send({id:msg.id,error:{code:-32000,message:'temporarily unavailable'}});
+      const turns = {t0:[], t1:[{status:'interrupted',completedAt:null}], t2:[{status:'failed',completedAt:55}], t3:[{status:'inProgress'}]};
+      reply({data:turns[threadId] ?? [{status:'completed',completedAt:60}]});
+    }, 3);
+  });
+  try {
+    const initial = await client.listThreads();
+    assert.equal(probes,12);
+    assert.equal(peak,4);
+    assert.deepEqual(initial.slice(0,6).map(t=>[t.status,t.lastTurnStatus,t.lastTurnCompletedAt]),[
+      ['notLoaded','empty',null],['notLoaded','interrupted',null],['notLoaded','failed',55],
+      ['notLoaded','inProgress',null],['notLoaded',null,null],['notLoaded','completed',60]]);
+    assert.equal(initial[39].lastTurnStatus,null);
+    const subset = await client.listThreads({includeTurnStatus:false,includedThreadIds:['t0','t39']});
+    assert.deepEqual(subset.map(t=>t.id),['t0','t39']);
+    assert.equal(probes,12);
+    const [left,right] = await Promise.all([client.lastTurnStatuses(subset), client.lastTurnStatuses(subset)]);
+    assert.equal(probes,13);
+    assert.deepEqual(left,right);
+    assert.equal(left[1].lastTurnStatus,'completed');
+    await client.listThreads();
+    assert.equal(seen.size,25);
+    rows[39].updatedAt++;
+    await client.lastTurnStatuses(await client.listThreads({includeTurnStatus:false,includedThreadIds:['t39']}));
+    assert.equal(probes,26);
+    assert.ok(!requests.some(m=>m.method==='thread/resume'||m.method==='thread/read'));
+    assert.deepEqual(requests.find(m=>m.method==='thread/list'&&m.params.includedThreadIds).params.includedThreadIds,['t0','t39']);
+  } finally { client.close(); }
+});
+
+test('read-only details never subscribe, report the supplied completion timestamp and feed later list reads', async () => {
+  const {client,requests} = fixture((msg,send) => {
+    const thread = {id:'external',historyMode:'paginated',updatedAt:50,status:{type:'active'},turns:[]};
+    if (msg.method === 'thread/read') return send({id:msg.id,result:{thread}});
+    if (msg.method === 'thread/turns/list') return send({id:msg.id,result:{data:[{id:'turn',status:'interrupted',completedAt:45,items:[]}]}});
+    if (msg.method === 'thread/list') return send({id:msg.id,result:{data:[{...thread,status:{type:'notLoaded'}}]}});
+    assert.fail('unexpected RPC: ' + msg.method);
+  });
+  try {
+    await client.connect();
+    client.endpoint = 'shared';
+    const detail = await client.getThread('external',{limit:1,observe:false});
+    assert.deepEqual([detail.lastTurnStatus,detail.turns[0].completedAt],['interrupted',45]);
+    assert.equal(client.viewed.has('external'),false);
+    const [list] = await client.listThreads();
+    assert.deepEqual([list.status,list.lastTurnStatus,list.lastTurnCompletedAt],['notLoaded','interrupted',45]);
+    assert.equal(requests.filter(r=>r.method==='thread/turns/list').length,1);
+    assert.ok(!requests.some(r=>r.method==='thread/resume'));
+  } finally { client.close(); }
 });
 
 test('steering during startup targets the accepted turn, and the live draft is scoped to that turn', async () => {
@@ -261,7 +331,7 @@ test('archived empty conversations are checked in protocol-sized batches and nev
     send({ id:msg.id, result:{data} });
   });
   try {
-    assert.deepEqual((await client.listThreads()).map(t=>t.id), ['visible']);
+    assert.deepEqual((await client.listThreads({includeTurnStatus:false})).map(t=>t.id), ['visible']);
     assert.deepEqual([...await client.archivedThreadIds(ids)], [ids[0],ids[100]]);
     const lists = requests.filter(r=>r.method === 'thread/list').map(r=>r.params);
     assert.deepEqual(lists.map(p=>p.archived),[false,true,true]);
