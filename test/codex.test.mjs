@@ -411,6 +411,132 @@ test('native rename updates one title without resuming a thread or starting a tu
   } finally {client.close();}
 });
 
+test('cold context uses the last genuine rollout sample, live frames win races, and missing limits stay unknown', async () => {
+  const id = '00000000-0000-4000-a000-000000000010';
+  const other = '00000000-0000-4000-a000-000000000011';
+  const path = '/home/test/.codex/sessions/2026/12/01/rollout-date-' + id + '.jsonl';
+  const row = info => JSON.stringify({type:'event_msg',payload:{type:'token_count',info}});
+  const records = [row({last_token_usage:{total_tokens:200},model_context_window:800}),
+    row({last_token_usage:{total_tokens:42},total_token_usage:{total_tokens:999},model_context_window:500}),
+    row(null),JSON.stringify({type:'response_item',payload:{text:row({last_token_usage:{total_tokens:30}})}})].join('\n');
+  let race;
+  const {client,requests} = fixture((msg,send) => {
+    const reply = result => send({id:msg.id,result});
+    if (msg.method==='thread/read') return reply({thread:{id,path,historyMode:'paginated',updatedAt:race?2:1}});
+    if (msg.method==='thread/turns/list') return reply({data:[{id:'turn-'+(race?2:1),status:'completed',items:[]}]});
+    if (msg.method==='fs/getMetadata') return reply({isFile:true,sizeBytes:records.length});
+    if (msg.method==='fs/readFile') {
+      assert.deepEqual(msg.params,{path});
+      if (race) send({method:'thread/tokenUsage/updated',params:{threadId:id,turnId:'turn-2',
+        tokenUsage:{total:{totalTokens:5000},last:{totalTokens:0},modelContextWindow:null}}});
+      return reply({dataBase64:Buffer.from(records).toString('base64')});
+    }
+    assert.fail(msg.method);
+  },{platformFamily:'unix'});
+  try {
+    assert.equal((await client.getThread(id,{includeContextUsage:false})).contextUsage,null);
+    assert.ok(!requests.some(r=>r.method.startsWith('fs/')));
+    assert.deepEqual((await client.getThread(id)).contextUsage,{used:42,limit:500});
+    assert.deepEqual(client.peekContextUsage(id),{used:42,limit:500});
+    assert.equal(client.peekContextUsage(other),null);
+    race=true;
+    assert.deepEqual((await client.getThread(id)).contextUsage,{used:0,limit:null});
+    client.receive({method:'thread/tokenUsage/updated',params:{threadId:other,turnId:'other',tokenUsage:{total:{totalTokens:999}}}});
+    assert.equal(client.peekContextUsage(other),null);
+  } finally {client.close();}
+});
+
+test('legacy and oversized remote rollouts use bounded host-side reads; failures leave the conversation readable', async () => {
+  const id='00000000-0000-4000-a000-000000000010';
+  const path="/home/user's workspace/.codex/sessions/2026/12/01/rollout-date-"+id+'.jsonl';
+  let step = 0;
+  const {client,requests} = fixture((msg,send) => {
+    const reply = result => send({id:msg.id,result});
+    if (msg.method==='thread/read') return reply({thread:{id,path:step===2?'/private/file':path,historyMode:'paginated',updatedAt:step}});
+    if (msg.method==='thread/turns/list') return reply({data:[{id:'t'+step,status:'completed',items:[]}]});
+    if (msg.method==='fs/getMetadata') return reply(step ? {isFile:true,sizeBytes:4_000_000} : {isFile:true});
+    if (msg.method==='command/exec') {
+      assert.equal(msg.params.command.at(-1),path);
+      assert.equal(msg.params.command.slice(0,-1).some(arg=>arg.includes(path)),false);
+      assert.ok(msg.params.outputBytesCap <= 512 && msg.params.timeoutMs <= 3000);
+      return reply(step ? {exitCode:1,stdout:'',stderr:'unavailable'} : {exitCode:0,stdout:'[100, 1000]'});
+    }
+    assert.fail(msg.method);
+  },{platformFamily:'unix'});
+  try {
+    assert.deepEqual((await client.getThread(id)).contextUsage,{used:100,limit:1000});
+    step=1;
+    assert.equal((await client.getThread(id)).contextUsage,null);
+    step=2;
+    assert.equal((await client.getThread(id)).contextUsage,null);
+    assert.equal(requests.filter(r=>r.method==='command/exec').length,2);
+    assert.ok(!requests.some(r=>r.method==='fs/readFile'));
+  } finally {client.close();}
+});
+
+test('manual compaction distinguishes acceptance, its own terminal turn, failure, and busy or archived threads', async () => {
+  let state='idle', archived=false, early=false;
+  const {client,requests} = fixture((msg,send) => {
+    const result = value => send({id:msg.id,result:value});
+    if (msg.method==='thread/resume') return result({thread:{id:'chat',archived,status:{type:state}},initialTurnsPage:{data:[]}});
+    if (msg.method==='thread/compact/start') {
+      if (early) {
+        send({method:'item/started',params:{threadId:'chat',turnId:'fast',item:{type:'contextCompaction'}}});
+        send({method:'turn/completed',params:{threadId:'chat',turn:{id:'fast',status:'completed',items:[]}}});
+      }
+      return result({});
+    }
+    assert.fail(msg.method);
+  });
+  try {
+    state='active';
+    await assert.rejects(client.compactThread('chat'),/正在运行/);
+    state='idle';archived=true;
+    await assert.rejects(client.compactThread('chat'),/已归档/);
+    assert.ok(!requests.some(r=>r.method==='thread/compact/start'));
+    archived=false;
+    const waiting=client.compactThread('chat');
+    await assert.rejects(client.sendTurn('chat','busy'),/压缩/);
+    assert.deepEqual(await waiting,{status:'started'});
+    await assert.rejects(client.compactThread('chat'),/正在压缩/);
+    await assert.rejects(client.steerTurn('chat','busy'),/压缩/);
+    client.receive({method:'item/started',params:{threadId:'chat',turnId:'real',item:{type:'contextCompaction'}}});
+    client.receive({method:'turn/completed',params:{threadId:'chat',turn:{id:'other',status:'completed',items:[]}}});
+    assert.equal(client.compactionHistory.get('chat').status,'inProgress');
+    client.receive({method:'turn/completed',params:{threadId:'chat',turn:{id:'real',status:'failed',items:[]}}});
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(client.compactions.size,0);
+    assert.equal(client.compactionHistory.get('chat').status,'failed');
+    early=true;
+    assert.deepEqual(await client.compactThread('chat'),{status:'completed'});
+    assert.equal(client.compactions.size,0);
+  } finally {client.close();}
+});
+
+test('history can establish compact completion without notifications and cannot mistake a previous compact turn for it', async () => {
+  let last='old';
+  const {client} = fixture((msg,send) => {
+    const result = value => send({id:msg.id,result:value});
+    const thread = {id:'chat',historyMode:'paginated',status:{type:'idle'}};
+    if (msg.method==='thread/resume' || msg.method==='thread/read') return result({thread});
+    if (msg.method==='thread/turns/list') return result({data:[{id:last,status:'completed',items:[{type:'contextCompaction',id:'item'}]}]});
+    if (msg.method==='thread/compact/start') return result({});
+    assert.fail(msg.method);
+  });
+  try {
+    assert.deepEqual(await client.compactThread('chat'),{status:'started'});
+    assert.equal((await client.getThread('chat')).compactionStatus,'started');
+    last='new';
+    assert.equal((await client.getThread('chat')).compactionStatus,'completed');
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(client.compactions.size,0);
+    assert.deepEqual(await client.compactThread('chat'),{status:'started'});
+    client.close();
+    assert.equal(client.compactionHistory.get('chat').status,'unknown');
+    assert.equal(client.compactions.size,0);
+  } finally {client.close();}
+});
+
 test('only verified empty proxy chats survive cache recovery; an unavailable host can be retried', async () => {
   const candidates = ['empty','legacy','archived','deleted','background','started','other','wrong-id'].map(id => ({id,projectId:'desktop-root'}));
   let offline = false;

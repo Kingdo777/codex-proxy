@@ -79,7 +79,7 @@ function renderSimulator() {
   function showEmpty(loaded) {
     log.innerHTML = `<div class="sim-empty"><span class="sim-empty-symbol"><i data-icon="chat"></i></span><h3></h3><p></p></div>`;
     log.querySelector('h3').textContent = loaded ? '从主菜单开始' : '正在读取会话';
-    log.querySelector('p').textContent = loaded ? '发送 1 查看最近对话，2 按项目选择对话，或 3 新建对话。' : '正在加载此会话的消息记录。';
+    log.querySelector('p').textContent = loaded ? '点「使用帮助」或发送 00，查看主菜单。' : '正在加载此会话的消息记录。';
     paintIcons(log);
   }
   function openSession(id) {
@@ -131,8 +131,39 @@ function renderSimulator() {
       }
       parent.append(source.slice(start));
     }
+    function tableCells(line,requirePipe=false) {
+      const value=line.trim(), cells=[];
+      let cell='', lastPipe=-1;
+      for (let i=0; i<value.length; i++) {
+        const ch=value[i];
+        if (ch==='\\' && i+1<value.length) {
+          const next=value[++i];
+          cell+=next==='|' ? next : ch+next;
+        } else if (ch==='|') {
+          if (i>0) cells.push(cell.trim());
+          cell=''; lastPipe=i;
+        } else cell+=ch;
+      }
+      if (requirePipe && lastPipe<0) return [];
+      if (lastPipe!==value.length-1) cells.push(cell.trim());
+      return cells;
+    }
+    function appendTableRow(section,cells,alignments,tag) {
+      const row=make('tr');
+      alignments.forEach((align,i)=>{
+        const cell=make(tag);
+        if (tag==='th') cell.scope='col';
+        if (align) cell.dataset.align=align;
+        inline(cell,cells[i] || '');
+        row.append(cell);
+      });
+      section.append(row);
+    }
+    const lines=text.replace(/\r\n?/g,'\n').split('\n');
+    const startsBlock=/^ {0,3}(?:`{3,}|~{3,}|>|#{1,6}(?:\s|$)|[-*+]\s|\d{1,9}[.)]\s|(?:-{3,}|\*{3,}|_{3,})\s*$)/;
     let list=null, code=null, fence='';
-    for (const line of text.replace(/\r\n?/g,'\n').split('\n')) {
+    for (let i=0; i<lines.length; i++) {
+      const line=lines[i];
       const delimiter=/^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
       if (code) {
         if (delimiter && delimiter[1][0]===fence[0] && delimiter[1].length>=fence.length && !delimiter[2].trim()) {
@@ -149,6 +180,25 @@ function renderSimulator() {
         list=null;
         container.append(make('hr'));
         continue;
+      }
+      const separator=lines[i+1];
+      if (!startsBlock.test(line) && line.trim() && separator?.includes('-') &&
+          (line.includes('|') || separator.includes('|'))) {
+        const header=tableCells(line,!separator.includes('|')), rules=tableCells(separator);
+        if (rules.length && header.length===rules.length && rules.every(rule=>/^:?-+:?$/.test(rule))) {
+          list=null;
+          const alignments=rules.map(rule=>rule.startsWith(':') ? (rule.endsWith(':')?'center':'left') : rule.endsWith(':')?'right':'');
+          const wrap=make('div','sim-table-wrap'), table=make('table','sim-table');
+          appendTableRow(table.createTHead(),header,alignments,'th');
+          i++;
+          while (lines[i+1]?.trim() && !startsBlock.test(lines[i+1])) {
+            const body=table.tBodies[0] || table.createTBody();
+            appendTableRow(body,tableCells(lines[++i]),alignments,'td');
+          }
+          wrap.append(table);
+          container.append(wrap);
+          continue;
+        }
       }
       const item=line.match(/^\s*(?:([-*])|(\d+)[.)])\s+(.+)/);
       if (item) {

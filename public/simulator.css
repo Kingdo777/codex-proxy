@@ -40,6 +40,15 @@
 .sim-bubble h3 { font-size: 15px; }
 .sim-bubble blockquote { color: var(--muted); border-left: 3px solid #afc5ac; padding-left: 9px; }
 .sim-bubble a { color: #285c3e; text-decoration: underline; }
+.sim-table-wrap { max-width: 100%; overflow-x: auto; border: 1px solid #d4dfd1; border-radius: 7px; }
+.sim-table { width: 100%; border-collapse: collapse; font-size: 13px; line-height: 1.5; }
+.sim-table th,.sim-table td { padding: 5px 10px; min-width: 4.5em; text-align: left; vertical-align: top; }
+.sim-table th { background: #edf3e9; color: #385640; font-weight: 600; }
+.sim-table td { border-top: 1px solid #e1e7de; }
+.sim-table :is(th,td)+:is(th,td) { border-left: 1px solid #e1e7de; }
+.sim-table :is(th,td):first-child { min-width: 3.4em; }
+.sim-table [data-align="center"] { text-align: center; }
+.sim-table [data-align="right"] { text-align: right; }
 .sim-notice { border-top: 1px solid #ebd9bc; background: #fcf5e8; color: #775326; padding: 6px 18px; font-size: 12px; overflow-wrap: anywhere; }
 .sim-compose { border-top: 1px solid var(--line); background: white; padding: 13px 20px 15px; }
 .sim-shortcuts { gap: 6px; flex-wrap: wrap; margin-bottom: 9px; }
@@ -61,6 +70,7 @@
   .sim-actions .button { padding: 4px 5px; }
   .sim-actions { gap: 3px; }
   .sim-bubble { max-width: 96%; font-size: 13px; padding: 8px 10px; }
+  .sim-table th,.sim-table td { padding: 4px 7px; }
   .sim-log { padding: 12px; }
   .sim-compose { padding: 9px 10px; }
 }

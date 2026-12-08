@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Store, accountKey } from '../src/store.mjs';
 import { OfficeWorker } from '../src/office.mjs';
+import { withMenu } from '../src/chat.mjs';
 import { callbackServer, adminServer } from '../src/http.mjs';
 
 async function listen(server) {
@@ -175,4 +176,58 @@ test('platform limits split a reply in order and a content rejection does not bl
   }
   assert.deepEqual(delivered, ['甲🐈', '乙', '丙丁', '完成']);
   assert.equal(store.dueReplies(account, 10).length, 0);
+});
+
+test('413 keeps an office menu together or resends complete rows with their original headings', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'office-table-'));
+  const store = new Store(directory);
+  t.after(async () => { store.close(); await rm(directory, { recursive: true, force: true }); });
+  const divider = '\n\n---\n\n';
+  const body = '**本轮进展**' + divider + '已完成核对。';
+  const header = '| 输入 | 操作 |\n| --- | --- |';
+  const heading = '**可输入 · 选择对话**';
+  const options = [['1', '周报 🐈'], ['2', '里程碑 \\| 验收'], ['3', '预算'], ['4', '人手'],
+    ['5', '进度'], ['6', '范围'], ['0', '返回上一级'], ['00', '主菜单']];
+  const rows = options.map(([input, label]) => '| `' + input + '` | ' + label + ' |');
+  const menu = heading + '\n\n' + header + '\n' + rows.join('\n');
+  const home = withMenu(body);
+  const homeMenu = home.slice(home.lastIndexOf(divider) + divider.length);
+  const longLabel = '项目🐈'.repeat(90);
+  const longMenu = heading + '\n\n' + header + '\n| `1` | ' + longLabel + ' |\n| `2` | 继续 |';
+  async function deliver(text, limit) {
+    const account = 'office', job = { account, sessionId: 'team' };
+    const received = [];
+    const worker = new OfficeWorker(store, {}, async (_settings, _sessionId, part) => {
+      if (Buffer.byteLength(part) > limit) throw Object.assign(new Error(), { status: 413 });
+      received.push(part);
+    });
+    store.addReply(job, text);
+    store.addReply(job, '下一条');
+    for (let i = 0; i < 200; i++) {
+      const [reply] = store.dueReplies(account, 1);
+      if (!reply) break;
+      await worker.sendReply({}, reply);
+    }
+    assert.deepEqual(store.dueReplies(account, 1), []);
+    assert.equal(received.pop(), '下一条');
+    return received;
+  }
+
+  assert.deepEqual(await deliver(home, Buffer.byteLength(homeMenu)), [body, homeMenu]);
+
+  const [first, ...tables] = await deliver(body + divider + menu, Buffer.byteLength(heading + '\n\n' + header + '\n' + rows.slice(0, 2).join('\n')));
+  assert.equal(first, body);
+  assert.ok(tables.length > 1);
+  assert.deepEqual(tables.flatMap((part, i) => {
+    const prefix = (i === 0 ? heading + '\n\n' : '') + header + '\n';
+    assert.ok(part.startsWith(prefix));
+    return part.slice(prefix.length).split('\n');
+  }), rows);
+
+  const [intro, menuTitle, ...rest] = await deliver(body + divider + longMenu, 90);
+  assert.equal(intro, body);
+  assert.equal(menuTitle, heading);
+  assert.equal(rest.pop(), header + '\n| `2` | 继续 |');
+  assert.ok(rest.length > 1);
+  assert.equal(rest.join(''), '`1`　' + longLabel);
 });

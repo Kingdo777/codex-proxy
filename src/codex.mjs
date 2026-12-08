@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { open } from 'node:fs/promises';
 import { posix, win32 } from 'node:path';
 import { createInterface } from 'node:readline';
 import app from '../package.json' with { type: 'json' };
@@ -11,6 +12,55 @@ const threadList = { limit: 100, modelProviders: [], sourceKinds: [], currentAcc
 const turnStates = new Set(['completed', 'failed', 'interrupted', 'inProgress']);
 const statusBudgetMs = 1500;
 const maxStatusRequests = 4;
+const usageTailBytes = 4 * 1024 * 1024;
+
+function contextUsage(used, limit) {
+  if (!Number.isSafeInteger(used) || used < 0) return null;
+  return {used, limit:Number.isSafeInteger(limit) && limit > 0 ? limit : null};
+}
+
+function rolloutPath(thread) {
+  if (!/^[\da-f-]{36}$/i.test(thread.id) || typeof thread.path !== 'string') return null;
+  const path = thread.path.replaceAll('\\', '/');
+  return /^(?:\/|[a-z]:\/)/i.test(path) && !path.split('/').includes('..') &&
+    /\/sessions\/\d{4}\/\d{2}\/\d{2}\/rollout-[^/]+\.jsonl$/i.test(path) &&
+    path.endsWith('-' + thread.id + '.jsonl') ? thread.path : null;
+}
+
+function rolloutUsage(data) {
+  const lines = data.toString('utf8').split('\n');
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (!lines[i].includes('"token_count"') && !lines[i].includes('"compacted"')) continue;
+    let record;
+    try { record = JSON.parse(lines[i]); } catch { continue; } // A bounded tail can begin mid-record.
+    if (record.type === 'compacted') return null;
+    const info = record.payload?.info;
+    if (record.type === 'event_msg' && record.payload?.type === 'token_count' && info) {
+      return contextUsage(info.last_token_usage?.total_tokens, info.model_context_window);
+    }
+  }
+  return null;
+}
+
+// fs/readFile has no ranges. For large Linux rollouts, extract just the two numbers
+// on the owning host under its configured command sandbox. The path is a separate argv element.
+const remoteUsageReader = `import json, sys
+with open(sys.argv[1], 'rb') as f:
+    f.seek(0, 2)
+    f.seek(max(0, f.tell() - ${usageTailBytes}))
+    lines = f.read(${usageTailBytes}).splitlines()
+for line in reversed(lines):
+    if b'"token_count"' not in line and b'"compacted"' not in line: continue
+    try: row = json.loads(line)
+    except (ValueError, UnicodeError): continue
+    if not isinstance(row, dict): continue
+    if row.get('type') == 'compacted': break
+    if row.get('type') != 'event_msg': continue
+    event = row.get('payload') or {}
+    info = event.get('info')
+    if event.get('type') == 'token_count' and isinstance(info, dict):
+        print(json.dumps([(info.get('last_token_usage') or {}).get('total_tokens'), info.get('model_context_window')]))
+        break`;
 
 function lastTurnFields(turn, empty = false) {
   return {
@@ -71,9 +121,11 @@ function summarizeTurn(turn) {
     || agentItems.findLast(item => item.phase !== 'commentary');
   const progress = items.findLast(item =>
     (item.type === 'agentMessage' && item.phase === 'commentary') || item.type === 'plan');
-  const lastTool = items.findLast(item =>
-    ['commandExecution', 'fileChange', 'mcpToolCall', 'webSearch'].includes(item.type));
-  const activities = { commandExecution: '执行命令', fileChange: '修改文件', mcpToolCall: '调用工具', webSearch: '搜索网页' };
+  const activities = {
+    commandExecution: '执行命令', fileChange: '修改文件', mcpToolCall: '调用工具',
+    webSearch: '搜索网页', contextCompaction: '压缩上下文',
+  };
+  const lastTool = items.findLast(item => Object.hasOwn(activities, item.type));
   return {
     id: turn.id,
     status: turn.status,
@@ -193,6 +245,10 @@ export class CodexClient {
     this.recentTurns = new Map();
     this.statusRequests = new Map();
     this.explicitDefaultNames = new Set();
+    this.usage = new Map();
+    this.usageReads = new Map();
+    this.compactions = new Map();
+    this.compactionHistory = new Map();
   }
 
   metadata(thread) {
@@ -297,6 +353,15 @@ export class CodexClient {
     }
     this.requests.clear();
     for (const turn of this.turns.values()) turn.reject(error);
+    const interruptedCompactions = [...this.compactions];
+    this.compactions.clear();
+    for (const [id, work] of interruptedCompactions) {
+      clearTimeout(work.timer);
+      if (work.requested) this.recordCompaction(id, work.turnId, 'unknown', work.beforeTurn);
+      work.onReleased?.();
+    }
+    this.usage.clear();
+    this.usageReads.clear();
     this.observers.clear();
     this.liveOutput.clear();
     for (const pending of this.statusRequests.values()) pending.outdated = true;
@@ -318,6 +383,7 @@ export class CodexClient {
       if (threadId && turnId) this.turns.get(threadId)?.serverRequest(turnId, respond);
       else if (!this.endpoint || (!threadId && !/approval/i.test(message.method))) respond();
     } else if (message.method) {
+      this.trackContext(message.method, message.params || {});
       this.trackStream(message.method, message.params || {});
       this.turns.get(message.params?.threadId)?.notify(message.method, message.params);
     } else {
@@ -332,6 +398,97 @@ export class CodexClient {
         request.reject(Object.assign(new Error(detail), { code: message.error.code }));
       } else {
         request.resolve(message.result);
+      }
+    }
+  }
+
+  peekContextUsage(threadId) {
+    return this.usage.get(threadId)?.value ?? null;
+  }
+
+  rememberUsage(threadId, value, turnId, updatedAt) {
+    this.usage.delete(threadId);
+    this.usage.set(threadId, {value, turnId, updatedAt, at:Date.now()});
+    if (this.usage.size > 512) this.usage.delete(this.usage.keys().next().value);
+    return value;
+  }
+
+  async readRolloutUsage(path) {
+    if (this.localRollouts) {
+      const file = await open(path, 'r');
+      try {
+        const info = await file.stat();
+        if (!info.isFile()) return null;
+        const buffer = Buffer.alloc(Math.min(info.size, usageTailBytes));
+        const {bytesRead} = await file.read(buffer, 0, buffer.length, Math.max(0, info.size - buffer.length));
+        return rolloutUsage(buffer.subarray(0, bytesRead));
+      } finally { await file.close(); }
+    }
+    const info = await this.request('fs/getMetadata', { path }, 3000);
+    if (!info.isFile || info.isSymlink) return null;
+    if (Number.isSafeInteger(info.sizeBytes) && info.sizeBytes >= 0 && info.sizeBytes <= 512 * 1024) {
+      const { dataBase64 } = await this.request('fs/readFile', { path }, 3000);
+      return rolloutUsage(Buffer.from(dataBase64, 'base64'));
+    }
+    if (this.serverInfo.platformFamily !== 'unix') return null;
+    const result = await this.request('command/exec', {
+      command:['/usr/bin/python3','-I','-c',remoteUsageReader,path], timeoutMs:2500, outputBytesCap:512,
+    }, 3500);
+    if (result.exitCode !== 0 || !result.stdout.trim()) return null;
+    const [used, limit] = JSON.parse(result.stdout);
+    return contextUsage(used, limit);
+  }
+
+  contextForThread(thread, turn) {
+    const cached = this.usage.get(thread.id);
+    const active = turn?.status === 'inProgress' || thread.status?.type === 'active';
+    if (cached && ((!active && turn?.id && cached.turnId === turn.id && cached.updatedAt == null) ||
+        ((cached.updatedAt === thread.updatedAt || (turn?.id && cached.turnId === turn.id)) &&
+          Date.now() - cached.at < (active ? 1500 : 15000)))) return cached.value;
+    const path = rolloutPath(thread);
+    if (!path) return turn?.id && turn.id === cached?.turnId ? cached.value : null;
+    if (this.usageReads.has(thread.id)) return this.usageReads.get(thread.id);
+    const transport = this.transport;
+    const reading = this.readRolloutUsage(path).catch(() => null).then(value => {
+      if (this.transport !== transport || this.usage.get(thread.id) !== cached) return this.peekContextUsage(thread.id);
+      return this.rememberUsage(thread.id, value, turn?.id, thread.updatedAt);
+    }).finally(() => {
+      if (this.usageReads.get(thread.id) === reading) this.usageReads.delete(thread.id);
+    });
+    this.usageReads.set(thread.id, reading);
+    return reading;
+  }
+
+  recordCompaction(threadId, turnId, status, beforeTurn = this.compactions.get(threadId)?.beforeTurn) {
+    const previous = this.compactionHistory.get(threadId);
+    if (beforeTurn === undefined && previous?.turnId === turnId) beforeTurn = previous?.beforeTurn;
+    this.compactionHistory.delete(threadId);
+    this.compactionHistory.set(threadId, { turnId, status, beforeTurn });
+    if (this.compactionHistory.size > 512) this.compactionHistory.delete(this.compactionHistory.keys().next().value);
+  }
+
+  trackContext(method, params) {
+    const {threadId, turnId, item, turn, tokenUsage} = params;
+    if (!threadId) return;
+    if (method === 'thread/tokenUsage/updated' && tokenUsage) {
+      this.rememberUsage(threadId, contextUsage(tokenUsage.last?.totalTokens,tokenUsage.modelContextWindow), turnId);
+      return;
+    }
+    const work = this.compactions.get(threadId);
+    const compactItem = (method === 'item/started' || method === 'item/completed') && item?.type === 'contextCompaction';
+    if (turnId && (compactItem || method === 'thread/compacted')) {
+      const previous = this.compactionHistory.get(threadId);
+      if (previous?.turnId === turnId && ['failed','interrupted','completed'].includes(previous.status)) return;
+      if (work?.requested && !work.turnId) work.turnId = turnId;
+      this.recordCompaction(threadId, turnId, 'inProgress');
+    } else if (method === 'turn/completed' && turn?.id && (this.compactionHistory.get(threadId)?.turnId === turn.id ||
+        turn?.items?.some(i => i.type === 'contextCompaction'))) {
+      const status = turnStates.has(turn.status) ? turn.status : 'unknown';
+      this.recordCompaction(threadId, turn.id, status);
+      if (work?.requested && (!work.turnId || work.turnId === turn.id)) {
+        work.turnId = turn.id;
+        work.result = status;
+        if (work.accepted) this.releaseCompaction(threadId, work);
       }
     }
   }
@@ -379,7 +536,7 @@ export class CodexClient {
   // Joining a thread is only necessary on a shared server: history RPCs omit
   // unfinished message items, while a subscribed client receives their deltas.
   observe(threadId) {
-    if (!this.endpoint || this.turns.has(threadId)) return;
+    if (!this.endpoint || this.turns.has(threadId) || this.compactions.has(threadId)) return;
     const existing = this.observers.get(threadId);
     if (existing) return existing.ready;
     const watcher = { transport: this.transport };
@@ -401,7 +558,7 @@ export class CodexClient {
     if (!watcher.attached) return;
     this.observers.delete(threadId);
     this.liveOutput.delete(threadId);
-    if (!this.turns.has(threadId) && this.transport === watcher.transport) {
+    if (!this.turns.has(threadId) && !this.compactions.has(threadId) && this.transport === watcher.transport) {
       this.rpc('thread/unsubscribe', { threadId }).catch(() => {});
     }
   }
@@ -528,7 +685,7 @@ export class CodexClient {
       const reason = methodUnavailable(error, 'thread/settings/update') ? '此 Codex 服务不支持持久保存新对话的权限，请升级该连接上的 Codex。' : error.message;
       let archived = false;
       try {
-        const snapshot = await this.getThread(thread.id, { limit: 1 });
+        const snapshot = await this.getThread(thread.id, {limit:1, observe:false, includeContextUsage:false});
         if (snapshot.status === 'idle' && snapshot.turns.length === 0) {
           await this.request('thread/archive', { threadId: thread.id });
           archived = true;
@@ -699,7 +856,7 @@ export class CodexClient {
     return models.map(m => ({ id: m.model || m.id, name: m.displayName || m.id, isDefault: m.isDefault }));
   }
 
-  async getThread(threadId, { limit = 10, observe = true } = {}) {
+  async getThread(threadId, { limit = 10, observe = true, includeContextUsage = true } = {}) {
     // Some hosts negotiate their shared transport on first connect.
     if (observe) {
       this.viewed.delete(threadId);
@@ -735,7 +892,102 @@ export class CodexClient {
     const pending = this.statusRequests.get(threadId);
     if (pending) pending.outdated = true;
     const fields = lastTurnFields(last, !turns.length && !hasMoreTurns && limit > 0);
-    return { ...item, ...this.rememberLastTurn(item, fields), turns: summaries, hasMoreTurns };
+    const compressed = turns.findLast(t => t.items?.some(i => i.type === 'contextCompaction'));
+    const work = this.compactions.get(threadId);
+    if (compressed && work?.accepted && !work.turnId && work.beforeTurn !== undefined &&
+        compressed === turns.at(-1) && compressed.id !== work.beforeTurn) work.turnId = compressed.id;
+    if (compressed && (!work || work.turnId === compressed.id)) {
+      const status = turnStates.has(compressed.status) ? compressed.status : 'unknown';
+      const previous = this.compactionHistory.get(threadId);
+      // Older pages must not override a newer live observation.
+      if (previous?.beforeTurn !== compressed.id &&
+          (!previous || previous.turnId === compressed.id || turns.at(-1)?.id === compressed.id)) {
+        this.recordCompaction(threadId, compressed.id, status);
+      }
+      if (work?.accepted && work.turnId === compressed.id && status !== 'inProgress') {
+        work.result = status;
+        this.releaseCompaction(threadId, work);
+      }
+    }
+    return { ...item, ...this.rememberLastTurn(item, fields), turns: summaries, hasMoreTurns,
+      contextUsage:includeContextUsage ? await this.contextForThread(thread, last) : this.peekContextUsage(threadId),
+      compactionStatus:this.compactionHistory.get(threadId)?.status ?? null };
+  }
+
+  async releaseCompaction(threadId, work) {
+    if (work.releasing || this.compactions.get(threadId) !== work) return;
+    work.releasing = true;
+    clearTimeout(work.timer);
+    try {
+      if (work.subscribed && !this.observers.has(threadId) && this.transport === work.transport) {
+        await this.rpc('thread/unsubscribe', {threadId}, 5000).catch(() => {});
+      }
+    } finally {
+      if (this.compactions.get(threadId) === work) this.compactions.delete(threadId);
+      work.onReleased?.();
+    }
+  }
+
+  checkCompactionLater(threadId, work) {
+    // An older server may accept the command and omit item notifications.
+    // Check for an idle writer before releasing it; inactivity alone is not completion.
+    work.timer = setTimeout(async () => {
+      if (this.compactions.get(threadId) !== work || work.releasing) return;
+      try {
+        const snapshot = await this.getThread(threadId, {limit:1, observe:false, includeContextUsage:false});
+        if (this.compactions.get(threadId) !== work || work.releasing) return;
+        if (snapshot.status === 'active') {
+          work.failedChecks = 0;
+          return this.checkCompactionLater(threadId,work);
+        }
+      } catch {
+        if (this.compactions.get(threadId) !== work || work.releasing) return;
+        if (++work.failedChecks < 3) return this.checkCompactionLater(threadId,work);
+      }
+      this.recordCompaction(threadId,work.turnId,'unknown');
+      await this.releaseCompaction(threadId,work);
+    }, 30_000);
+    work.timer.unref();
+  }
+
+  async compactThread(threadId, onReleased) {
+    if (this.compactions.has(threadId)) throw new Error('这条对话正在压缩上下文。');
+    if (this.turns.has(threadId)) throw new Error('这条对话正在运行，请等本轮结束后再压缩。');
+    const work = {onReleased, failedChecks:0};
+    this.compactions.set(threadId, work);
+    try {
+      await this.connect();
+      work.transport = this.transport;
+      const page = {limit:1, sortDirection:'desc', itemsView:'notLoaded'};
+      const {thread, initialTurnsPage} = await this.rpc('thread/resume', {threadId, excludeTurns:true, initialTurnsPage:page});
+      work.subscribed = true;
+      if (thread.id !== threadId || !visibleThread(thread)) throw new Error('这条对话已归档或不可用。');
+      if (thread.status?.type === 'active') throw new Error('这条对话正在运行，请等本轮结束后再压缩。');
+      if (initialTurnsPage) work.beforeTurn = initialTurnsPage.data[0]?.id ?? null;
+      else if (thread.historyMode === 'paginated') {
+        const before = await this.rpc('thread/turns/list', {threadId,...page});
+        work.beforeTurn = before.data[0]?.id ?? null;
+      } else {
+        const before = await this.rpc('thread/read', {threadId,includeTurns:true});
+        work.beforeTurn = before.thread.turns.at(-1)?.id ?? null;
+      }
+      work.requested = true;
+      this.recordCompaction(threadId, null, 'started');
+      await this.rpc('thread/compact/start', {threadId});
+      work.accepted = true;
+      if (work.result) {
+        await this.releaseCompaction(threadId, work);
+        if (work.result !== 'completed') throw new Error(work.result === 'interrupted' ? '上下文压缩已中断。' : '上下文压缩未完成。');
+        return {status:'completed'};
+      }
+      this.checkCompactionLater(threadId, work);
+      return {status:'started'};
+    } catch (error) {
+      if (work.requested && !work.accepted) this.recordCompaction(threadId,work.turnId, error.code != null ? 'failed' : 'unknown');
+      await this.releaseCompaction(threadId, work);
+      if (methodUnavailable(error, 'thread/compact/start')) throw new Error('此 Codex 版本不支持手动压缩上下文。');
+      throw error;
+    }
   }
 
   hasActiveTurn(threadId) {
@@ -743,12 +995,13 @@ export class CodexClient {
   }
 
   async steerTurn(threadId, text, expectedTurnId) {
+    if (this.compactions.has(threadId)) throw new Error('这条对话正在压缩上下文，请稍后继续。');
     const tracker = this.turns.get(threadId);
     let currentId;
     if (tracker) {
       currentId = await tracker.identity.promise;
     } else {
-      const thread = await this.getThread(threadId, { limit: 1 });
+      const thread = await this.getThread(threadId, {limit:1, includeContextUsage:false});
       const latest = thread.turns.at(-1);
       if (thread.status === 'active' && latest?.status === 'inProgress') currentId = latest.id;
     }
@@ -758,6 +1011,7 @@ export class CodexClient {
   }
 
   async sendTurn(threadId, text, { model, onProgress } = {}) {
+    if (this.compactions.has(threadId)) throw new Error('这条对话正在压缩上下文，请稍后继续。');
     if (this.turns.has(threadId)) throw new Error('这个对话正在处理上一条消息。');
     const tracker = new TurnTracker(onProgress);
     this.turns.set(threadId, tracker);

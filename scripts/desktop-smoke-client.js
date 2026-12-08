@@ -73,9 +73,13 @@
       await wait(()=>[...document.querySelectorAll('.sim-message:not(.mine) .sim-bubble')].some(bubble=>{
         const divider=bubble.querySelector('hr:last-of-type');
         if (!divider?.nextElementSibling?.textContent.startsWith('可输入')) return false;
-        const items=[...bubble.querySelectorAll('hr:last-of-type ~ p code')];
+        const table=bubble.querySelector('hr:last-of-type ~ .sim-table-wrap table');
+        const headings=[...(table?.tHead?.rows[0]?.cells || [])].map(cell=>cell.textContent);
+        if (headings.join('|')!=='输入|操作') return false;
+        const rows=table.tBodies[0]?.rows;
         const labels=['最近对话','选择对话','新对话'];
-        return labels.every((label,i)=>items[i]?.textContent===String(i+1) && items[i].parentElement.textContent.includes(label));
+        return rows?.length===labels.length && labels.every((label,i)=>rows[i].cells.length===2 &&
+          rows[i].cells[0].querySelector('code')?.textContent===String(i+1) && rows[i].cells[1].textContent===label);
       }));
       setPhase('idle'); report('chat-menu');
     }

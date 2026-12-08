@@ -1,9 +1,10 @@
-import { closeCodeFence, loadRecentChats, loadWorkspace, markdownLabel, projectStatus, readHistory, statusOf, threadStatus, titleOf } from './chat-data.mjs';
+import { closeCodeFence, contextUsageLine, loadRecentChats, loadWorkspace, markdownLabel, projectStatus, readHistory, statusOf, threadStatus, titleOf } from './chat-data.mjs';
 export { loadWorkspace } from './chat-data.mjs';
 
 const PAGE_SIZE = 8;
 const MENU_VERSION = 4;
 const option = (action, label, value) => ({ action, label, value });
+const compactOption = () => option('compact', '压缩上下文');
 const home = (host = '本机') => ({
   screen: 'home', mode: 'view', connectionId: 'local', host, heading: 'Codex 主菜单',
   body: '**Codex 主菜单**',
@@ -11,7 +12,15 @@ const home = (host = '本机') => ({
 });
 
 function restore(stored) {
-  if (stored?.menuVersion === MENU_VERSION && stored.stack?.length) return structuredClone(stored);
+  if (stored?.menuVersion === MENU_VERSION && stored.stack?.length) {
+    const state = structuredClone(stored);
+    for (const frame of state.stack) {
+      if (['detail', 'talk'].includes(frame.screen) && !frame.options.some(choice => choice.action === 'compact')) {
+        frame.options.push(compactOption());
+      }
+    }
+    return state;
+  }
   // Rebuild numbered menus after an upgrade. Old selections can refer to a
   // removed action or archived project; preferences are independent of those menus.
   const models = [2, 3].includes(stored?.menuVersion) ? stored.models || {} : { local: stored?.models || {} };
@@ -20,7 +29,7 @@ function restore(stored) {
 
 const aliases = new Map(Object.entries({
   主菜单: 'home', 菜单: 'home', 帮助: 'home', help: 'home', 返回: 'back', 上一级: 'back',
-  最近对话: 'recent', 新对话: 'new', 重命名: 'rename',
+  最近对话: 'recent', 新对话: 'new', 重命名: 'rename', 压缩: 'compact', 压缩上下文: 'compact',
   查看: 'view', 交互: 'interact', 项目: 'projects', 选择项目: 'project', 对话: 'chats',
   选择对话: 'chat', 状态: 'status', 进展: 'status', 记录: 'history', 模型: 'models', 选择模型: 'model',
 }));
@@ -57,15 +66,23 @@ export function isProgressQuery(text, state) {
     top(state).options[Number(parsed.arg) - 1]?.action === 'status';
 }
 
+function menuCell(label) {
+  // Dynamic option labels already contain Markdown escapes. Escape only pipes
+  // with an even number of preceding backslashes, including in saved menus.
+  return label.replace(/[\r\n]+/g, ' ').replace(/(\\*)\|/g, (pipe, slashes) =>
+    slashes.length % 2 ? pipe : slashes + '\\|');
+}
+
 export function withMenu(body, state) {
   const frame = state?.menuVersion === MENU_VERSION && state.stack?.length ? top(state) : home();
-  const choices = frame.options.map(({ label }, index) => '`' + (index + 1) + '` ' + label);
-  if (frame.screen === 'talk') choices.push('直接发文字继续对话，生成中发文字可追加提示。');
-  if (frame.screen === 'path') choices.push('输入项目目录的绝对路径。');
-  if (frame.screen === 'name') choices.push('也可直接输入自定义项目名称。');
-  if (frame.screen === 'rename') choices.push('输入新的对话名称。');
-  if (frame.screen !== 'home') choices.push('`0` 返回上一级　·　`00` 主菜单');
-  return closeCodeFence(String(body).trimEnd()) + '\n\n---\n\n**可输入 · ' + frame.heading + '**\n\n' + choices.join('  \n');
+  const rows = ['| 输入 | 操作 |', '| --- | --- |'];
+  for (const [index, choice] of frame.options.entries()) rows.push('| `' + (index + 1) + '` | ' + menuCell(choice.label) + ' |');
+  if (frame.screen === 'talk') rows.push('| 文字 | 继续对话，生成中可追加提示 |');
+  if (frame.screen === 'path') rows.push('| 绝对路径 | 指定此主机上的项目目录 |');
+  if (frame.screen === 'name') rows.push('| 项目名称 | 使用自定义名称创建项目 |');
+  if (frame.screen === 'rename') rows.push('| 新名称 | 重命名当前对话 |');
+  if (frame.screen !== 'home') rows.push('| `0` | 返回上一级 |', '| `00` | 主菜单 |');
+  return closeCodeFence(String(body).trimEnd()) + '\n\n---\n\n**可输入 · ' + frame.heading + '**\n\n' + rows.join('\n');
 }
 
 // A menu and its selected action must use the same catalogue snapshot. Writes
@@ -183,8 +200,8 @@ async function describe(codex, state, f) {
       f.options.push(option('status', '查看进展与已生成内容'), option('history', '阅读对话记录'));
       if (f.screen === 'talk') f.options.push(option('models', '选择模型'));
       else f.options.push(option('continue', '继续对话'));
-      f.options.push(option('rename', '重命名对话'));
-      if (f.fresh) return '**新对话 · ' + labelFor(f) + '**\n\n---\n\n发送第一条消息开始对话。';
+      f.options.push(option('rename', '重命名对话'), compactOption());
+      if (f.fresh) return '**新对话 · ' + labelFor(f) + '**\n\n---\n\n' + contextUsageLine(null) + '\n\n发送第一条消息开始对话。';
       const thread = await client().getThread(f.thread.id, { limit: 1 });
       return statusOf(thread, selectedModel(state, f));
     }
@@ -379,6 +396,11 @@ async function act(codex, state, choice) {
     case 'thread': return open(codex, state, 'detail', { mode:'view', thread:value });
     case 'continue': return open(codex, state, 'talk', { mode:'interact', fresh:f.fresh });
     case 'rename': return open(codex, state, 'rename', { fresh:f.fresh });
+    case 'compact': {
+      const result = await client().compactThread(f.thread.id);
+      return result.status === 'completed' ? '上下文压缩已完成。发送 `1` 查看当前用量。' :
+        '已提交上下文压缩。发送 `1` 查看压缩状态和当前用量。';
+    }
     case 'page': return open(codex, state, f.screen, { page:value }, true);
     case 'refresh': return open(codex, state, 'threads', { page: 1 }, true);
     case 'projectStatus': {
@@ -427,6 +449,9 @@ async function command(codex, state, { command, arg }) {
     return body;
   }
   if (command === 'interact' && !arg && f.screen === 'detail') return act(codex, state, option('continue'));
+  if (command === 'compact' && !arg && f.thread && ['detail', 'talk'].includes(f.screen)) {
+    return act(codex, state, compactOption());
+  }
   if (command === 'rename' && f.thread && ['detail','talk'].includes(f.screen)) {
     const prompt = await act(codex, state, option('rename'));
     return arg ? renameSelected(codex, state, arg) : prompt;
@@ -527,7 +552,7 @@ export function createChatHandler({ codex: connections, getSession, saveSession,
       } else if (f.screen === 'talk' && f.mode === 'interact') {
         const client = getClient(codex, f);
         const tracked = client.hasActiveTurn?.(f.thread.id);
-        const thread = !tracked && !f.fresh ? await client.getThread(f.thread.id, { limit: 1 }) : null;
+        const thread = !tracked && !f.fresh ? await client.getThread(f.thread.id, { limit: 1, includeContextUsage: false }) : null;
         if (tracked || thread?.status === 'active') {
           await client.steerTurn(f.thread.id, parsed.prompt, thread?.turns?.at(-1)?.id);
           reply = '**已追加提示 · ' + labelFor(f) + '**\n\nCodex 将在当前任务中处理这条补充。';
@@ -551,7 +576,9 @@ export function createChatHandler({ codex: connections, getSession, saveSession,
                   progress('**Codex 进展 · ' + labelFor(f) + '**\n\n' + detail);
                 },
               });
-              return '**Codex 回复 · ' + labelFor(f) + '**\n\n' + (result || '本轮已结束。');
+              const usage = client.peekContextUsage?.(f.thread.id);
+              return '**Codex 回复 · ' + labelFor(f) + '**\n\n' + closeCodeFence(result || '本轮已结束。') +
+                (usage ? '\n\n---\n\n' + contextUsageLine(usage) : '');
             } finally { await pending; }
           };
           reply = await (runPrompt ? runPrompt(operation) : operation());

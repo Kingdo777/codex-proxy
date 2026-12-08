@@ -143,7 +143,11 @@ function initPaint() {
 }
 
 function renderGuide() {
-  return '<section class="card command-guide"><h2>办公聊天主菜单</h2><dl class="command-list"><div><dt>1</dt><dd>最近对话</dd></div><div><dt>2</dt><dd>选择对话</dd></div><div><dt>3</dt><dd>新对话</dd></div><div><dt>0</dt><dd>上一级</dd></div><div><dt>00</dt><dd>返回主菜单</dd></div></dl></section>';
+  const options = [['1', '最近对话'], ['2', '选择对话'], ['3', '新对话'], ['0', '返回上一级'], ['00', '返回主菜单']];
+  const rows = options.map(([input, action]) => `<tr><td><code>${input}</code></td><td>${action}</td></tr>`).join('');
+  return `<section class="card command-guide"><h2>办公聊天菜单</h2>
+    <div class="sim-table-wrap"><table class="sim-table"><thead><tr><th scope="col">输入</th><th scope="col">操作</th></tr></thead>
+    <tbody>${rows}</tbody></table></div></section>`;
 }
 
 function renderSettings() {

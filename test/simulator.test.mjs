@@ -96,7 +96,8 @@ async function waitFor(read, description) {
 
 function optionNumber(reply, label) {
   const footer = reply.slice(reply.lastIndexOf('\n\n---\n\n'));
-  const lines = footer.split('\n').map(line => /^`(\d+)`\s+(.+)$/.exec(line));
+  assert.match(footer,/^\| 输入 \| 操作 \|$/m);
+  const lines = footer.split('\n').map(line => /^\|\s*`(\d+)`\s*\|\s*(.*?)\s*\|$/.exec(line));
   const option = lines.find(match => match && match[2].includes(label));
   assert.ok(option, 'Missing menu option: ' + label);
   return option[1];

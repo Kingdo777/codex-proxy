@@ -86,7 +86,7 @@ function fixture() {
     await handler({ text, sessionId });
     const result = messages.at(-1);
     assert.equal(result.id, sessionId);
-    assert.match(result.text, /\n\n---\n\n\*\*可输入/);
+    assert.match(result.text, /\n\n---\n\n\*\*可输入 · [^\r\n]+\*\*\n\n\| 输入 \| 操作 \|\n\| --- \| --- \|\n/);
     return result.text;
   }
   async function sequence(inputs) {
@@ -99,16 +99,48 @@ function fixture() {
 
 const menu = text => text.slice(text.lastIndexOf('\n\n---\n\n'));
 
+test('a single GFM menu table preserves numeric choices, free-text actions and separate return rows', async () => {
+  const f = fixture();
+  const main = await f.send('00');
+  const tableLines = text => menu(text).split('\n\n').at(-1).split('\n');
+  const headings = ['| 输入 | 操作 |', '| --- | --- |'];
+  const navigation = ['| `0` | 返回上一级 |', '| `00` | 主菜单 |'];
+  assert.deepEqual(tableLines(main), [...headings, '| `1` | 最近对话 |', '| `2` | 选择对话 |', '| `3` | 新对话 |']);
+  const state = f.sessions.get('test');
+  for (const [screen, freeInput] of [
+    ['talk', '| 文字 | 继续对话，生成中可追加提示 |'],
+    ['path', '| 绝对路径 | 指定此主机上的项目目录 |'],
+    ['name', '| 项目名称 | 使用自定义名称创建项目 |'],
+    ['rename', '| 新名称 | 重命名当前对话 |'],
+  ]) {
+    const frame = { ...state.stack.at(-1), screen, options: [{ label: '测试操作' }] };
+    const result = withMenu('~~~js\nconst n = 1;', { ...state, stack: [frame] });
+    assert.match(result, /~~~js\nconst n = 1;\n~~~\n\n---\n\n\*\*可输入/);
+    assert.deepEqual(tableLines(result), [...headings, '| `1` | 测试操作 |', freeInput, ...navigation]);
+  }
+});
+
+test('pipes, backslashes and Markdown in project labels stay inside the original option cell', async () => {
+  const f = fixture();
+  f.local.projects[0].name = 'A | B \\| C *D*\nE';
+  const text = await f.send('2');
+  assert.ok(menu(text).split('\n').includes('| `1` | A \\| B ' + '\\'.repeat(3) + '| C \\*D\\* E · 2 条对话 |'));
+  const state = f.sessions.get('test');
+  const frame = state.stack.at(-1);
+  frame.options[0].label = '旧菜单|多列\r\n另起一行';
+  assert.ok(menu(withMenu('正文', state)).split('\n').includes('| `1` | 旧菜单\\|多列 另起一行 |'));
+});
+
 test('read-only numeric navigation, history, precise external status, back, and stable list indexes', async () => {
   const f = fixture();
   f.sessions.set('test', { threadId: 't', models: { t: 'previous' } });
   const main = await f.send('旧会话继续修改');
-  assert.match(main, /`1` 最近对话[\s\S]*`2` 选择对话[\s\S]*`3` 新对话/);
+  assert.match(main, /`1` \| 最近对话[\s\S]*`2` \| 选择对话[\s\S]*`3` \| 新对话/);
   assert.equal(menu(await f.send('003')), menu(main));
   const projects = await f.send('2');
   assert.match(projects, /本地项目 · 2 条对话/);
   const chats = await f.send('1');
-  assert.match(chats, /`1` 本地任务/);
+  assert.match(chats, /`1` \| 本地任务/);
   f.local.threads[1].updatedAt = 30;
   const summary = await f.send('3');
   assert.match(summary, /本地任务\*\* · 记录未确认结束/);
@@ -116,7 +148,7 @@ test('read-only numeric navigation, history, precise external status, back, and 
   const detail = await f.send('1');
   assert.match(detail, /^\*\*本地任务\*\*\n\n---\n\n对话状态：/);
   assert.match(detail, /记录未确认结束/);
-  assert.match(menu(detail), /`3` 继续对话[\s\S]*`4` 重命名对话/);
+  assert.match(menu(detail), /`3` \| 继续对话[\s\S]*`4` \| 重命名对话/);
   assert.equal(await f.send('修改源代码'), detail);
   assert.equal(menu(await f.send('/model 1')), menu(detail));
   const latest = await f.send('2');
@@ -195,7 +227,7 @@ test('interact resumes a selected conversation, scopes the model and prompt to i
   assert.equal(isProgressQuery('1', f.sessions.get('test')), true);
   await f.sequence(['00', '2', '2', '1', '1', '1', '3', '//format']);
   assert.deepEqual(f.remote.writes, [{ id: 't', text: '/format', model: undefined }]);
-  assert.match(menu(await f.send('0')), /`3` 继续对话/);
+  assert.match(menu(await f.send('0')), /`3` \| 继续对话/);
   assert.equal(isChatPrompt('普通文字', f.sessions.get('test')), false);
   await f.sequence(['/projects', '选择项目 1', '选择对话 1', '普通文字']);
   assert.equal(isChatPrompt('继续', f.sessions.get('test')), false);
@@ -213,13 +245,13 @@ test('remote menus discover new hosts and never send old selections or prompts t
   f.connections.push(remote);
   const changed = await f.send('1');
   assert.match(changed, /远程连接列表已更新/);
-  assert.match(menu(changed), /`1` 开发机/);
+  assert.match(menu(changed), /`1` \| 开发机/);
   await f.sequence(['1', '1', '1', '3']);
   f.connections.splice(1, 1, { id:'other', name:'另一台主机' });
   const removed = await f.send('继续修改');
   assert.match(removed, /原连接已不在 Codex/);
-  assert.match(menu(removed), /`1` 另一台主机/);
-  assert.doesNotMatch(menu(removed), /开发机|直接发文字/);
+  assert.match(menu(removed), /`1` \| 另一台主机/);
+  assert.doesNotMatch(menu(removed), /开发机|\| 文字 \|/);
   assert.deepEqual(f.local.writes, []);
   assert.deepEqual(f.remote.writes, []);
 });
@@ -229,26 +261,26 @@ test('recent selections, native renames, and explicit continuation stay bound to
   f.remote.threads[0].updatedAt=24;
   f.local.api.listProjects = f.remote.api.listProjects = async () => { throw new Error('最近对话不应读取项目'); };
   const list = await f.send('1');
-  assert.match(menu(list), /`1` 远程任务 · 开发机[\s\S]*`2` 本地任务 · 本机/);
+  assert.match(menu(list), /`1` \| 远程任务 · 开发机[\s\S]*`2` \| 本地任务 · 本机/);
   const detail = await f.send('1');
   assert.match(detail, /远程任务/);
-  assert.match(menu(detail), /`1` 查看进展[\s\S]*`2` 阅读对话记录[\s\S]*`3` 继续对话[\s\S]*`4` 重命名对话/);
+  assert.match(menu(detail), /`1` \| 查看进展[\s\S]*`2` \| 阅读对话记录[\s\S]*`3` \| 继续对话[\s\S]*`4` \| 重命名对话/);
   assert.equal(await f.send('不应发送给 Codex'),detail);
-  assert.match(await f.send('4'),/输入新的对话名称/);
+  assert.match(await f.send('4'),/\| 新名称 \| 重命名当前对话/);
   const rename = await f.send('远程周报');
   assert.match(rename,/远程周报/);
   assert.equal(f.remote.threads[0].title,'远程周报');
   assert.equal(f.local.threads[0].title,'本地任务');
   const back = await f.send('0');
-  assert.match(menu(back), /`1` 远程周报 · 开发机[\s\S]*`2` 本地任务 · 本机/);
+  assert.match(menu(back), /`1` \| 远程周报 · 开发机[\s\S]*`2` \| 本地任务 · 本机/);
   assert.doesNotMatch(menu(back),/远程任务/);
   const talk = await f.sequence(['1','3']);
-  assert.match(menu(talk), /`3` 选择模型[\s\S]*`4` 重命名对话[\s\S]*直接发文字/);
+  assert.match(menu(talk), /`3` \| 选择模型[\s\S]*`4` \| 重命名对话[\s\S]*\| 文字 \|/);
   await f.sequence(['4','最终周报']);
   assert.equal(isChatPrompt('写周报',f.sessions.get('test')),true);
   assert.match(await f.send('写周报'), /开发机 \/ 最终周报/);
-  assert.match(menu(await f.send('0')), /`3` 继续对话/);
-  assert.match(menu(await f.send('0')), /`1` 最终周报 · 开发机/);
+  assert.match(menu(await f.send('0')), /`3` \| 继续对话/);
+  assert.match(menu(await f.send('0')), /`1` \| 最终周报 · 开发机/);
   assert.deepEqual(f.remote.writes,[{rename:'t',title:'远程周报'},{rename:'t',title:'最终周报'},{id:'t',text:'写周报',model:undefined}]);
   assert.deepEqual(f.local.writes,[]);
 });
@@ -256,7 +288,7 @@ test('recent selections, native renames, and explicit continuation stay bound to
 test('archiving a recent chat invalidates its displayed number, pending rename and open prompt without affecting another host', async () => {
   const f = fixture();
   const list = await f.send('1');
-  assert.match(menu(list), /`1` 本地任务/);
+  assert.match(menu(list), /`1` \| 本地任务/);
   const recent = structuredClone(f.sessions.get('test'));
   await f.sequence(['1','4']);
   const rename = structuredClone(f.sessions.get('test'));
@@ -268,7 +300,7 @@ test('archiving a recent chat invalidates its displayed number, pending rename a
     const updated = await f.send(text);
     assert.match(updated,/已不在可见列表/);
     assert.match(menu(updated), /远程任务 · 开发机/);
-    assert.doesNotMatch(menu(updated), /本地任务 · 本机|直接发文字/);
+    assert.doesNotMatch(menu(updated), /本地任务 · 本机|\| 文字 \|/);
   }
   assert.deepEqual(f.remote.writes,[]);
   assert.deepEqual(f.local.writes,[]);
@@ -286,7 +318,7 @@ test('renaming a chat from its project supports numeric titles and updates the r
   const confirmed = await f.send('123');
   assert.match(confirmed,/\*\*123\*\*/);
   const list = await f.send('0');
-  assert.match(menu(list),/`1` 123 ·/);
+  assert.match(menu(list),/`1` \| 123 ·/);
   assert.doesNotMatch(menu(list),/本地任务 ·/);
   assert.match(await f.send('1'),/\*\*123\*\*/);
   assert.deepEqual(f.local.writes,[{rename:'t',title:'123'}]);
@@ -296,14 +328,14 @@ test('a new chat requires a project, and project creation validates the director
   const f = fixture();
   const target = await f.send('3');
   assert.doesNotMatch(target, /直接与 Codex 对话/);
-  assert.match(target, /`1` 本地项目[\s\S]*`2` 创建项目[\s\S]*`3` 选择远程项目/);
+  assert.match(target, /`1` \| 本地项目[\s\S]*`2` \| 创建项目[\s\S]*`3` \| 选择远程项目/);
   const enterPath = await f.sequence(['3', '1', '2']);
   assert.equal(menu(await f.send('relative/project')), menu(enterPath));
   assert.equal(f.remote.writes.length, 0);
   assert.match(await f.send('/srv/dev/reports'), /使用目录名「reports」创建/);
   const created = await f.send('1');
   assert.match(created, /项目已创建/);
-  assert.match(created, /直接发文字继续对话/);
+  assert.match(created, /\| 文字 \| 继续对话/);
   await f.send('开始项目任务');
   assert.deepEqual(f.remote.writes, [
     { create: { name: 'reports', path: '/srv/dev/reports' } },
@@ -333,7 +365,7 @@ test('retrying chat creation after the project was created writes only the missi
   };
   const failed = await f.sequence(['3','2','/work/retry','1']);
   assert.match(failed,/创建对话暂时失败/);
-  assert.match(menu(failed),/`1` 在此项目中新建对话/);
+  assert.match(menu(failed),/`1` \| 在此项目中新建对话/);
   assert.equal(f.local.projects.length,2);
   assert.deepEqual(f.local.writes,[{create:{name:'retry',path:'/work/retry'}}]);
   await f.send('无效的重试方式');
@@ -390,7 +422,7 @@ test('registering an existing directory shows its threads and backing out of a n
   assert.match(fallback, /项目已创建/);
   assert.match(fallback, /发送第一条/);
   f.local.api.listProjects = list;
-  assert.match(menu(await f.send('0')), /`2` 刷新对话列表/);
+  assert.match(menu(await f.send('0')), /`2` \| 刷新对话列表/);
   await f.send('2');
   assert.equal(f.local.writes.filter(w => w.create).length, 2);
   assert.equal(f.local.writes.filter(w => w.thread).length, 2);
@@ -400,7 +432,7 @@ test('pagination is navigable with numbers alone and errors preserve the display
   const f = fixture();
   for (let i = 0; i < 10; i++) f.local.projects.push({ id: 'p' + i, name: '分类' + i, roots: ['/other/' + i] });
   const first = await f.send('2');
-  assert.match(first, /`9` 下一页/);
+  assert.match(first, /`9` \| 下一页/);
   const second = await f.send('9');
   assert.match(second, /第 2\/2 页/);
   assert.equal(menu(await f.send('100')), menu(second));
@@ -429,7 +461,7 @@ test('menus saved before the direct-chat removal never reinterpret old numbers; 
   f.sessions.set('test', { ...old, stack: [oldTarget, task] });
   await f.send('继续我的项目任务');
   assert.deepEqual(f.local.writes.at(-1), { id: 't', text: '继续我的项目任务', model: 'selected-model' });
-  assert.match(menu(await f.send('0')), /`3` 继续对话/);
+  assert.match(menu(await f.send('0')), /`3` \| 继续对话/);
   assert.match(menu(await f.send('0')), /项目对话/);
 
   f.sessions.set('test', {...old,menuVersion:3,stack:[oldTarget]});
@@ -444,7 +476,7 @@ test('menus saved before the direct-chat removal never reinterpret old numbers; 
   assert.equal(f.sessions.get('test').stack.at(-1).screen,'talk');
   await f.send('恢复旧模型');
   assert.deepEqual(f.local.writes.at(-1),{id:'t',text:'恢复旧模型',model:'selected-model'});
-  assert.match(menu(await f.send('0')), /`3` 继续对话/);
+  assert.match(menu(await f.send('0')), /`3` \| 继续对话/);
 
   f.local.projects.length = 0;
   f.sessions.set('test', { ...old, stack: [oldTarget, task] });
@@ -458,7 +490,7 @@ test('archiving a project invalidates its displayed numbers, its open thread men
   await f.send('2');
   const listState = structuredClone(f.sessions.get('test'));
   const threadMenu = await f.send('1');
-  assert.match(threadMenu, /`3` 查看项目进展/);
+  assert.match(threadMenu, /`3` \| 查看项目进展/);
   const threadsState = structuredClone(f.sessions.get('test'));
   await f.sequence(['1','3']);
   const talkState = structuredClone(f.sessions.get('test'));
@@ -480,7 +512,7 @@ test('archived chats leave both the selectable menu and a saved project count wi
   f.local.threads.push({id:'extra',title:'待归档',cwd:'/projects/sample',updatedAt:10});
   f.local.projects.push({id:'other',name:'另一个项目',roots:['/other']});
   const before = await f.send('2');
-  assert.match(before, /`1` 本地项目 · 3 条对话/);
+  assert.match(before, /`1` \| 本地项目 · 3 条对话/);
   const stored = structuredClone(f.sessions.get('test'));
   await f.sequence(['1','1','3']);
   f.local.threads.splice(0,1);
@@ -490,10 +522,10 @@ test('archived chats leave both the selectable menu and a saved project count wi
   assert.match(await f.send('继续归档的任务'), /对话列表已有变动/);
   assert.deepEqual(f.local.writes, []);
   const back = await f.send('0');
-  assert.match(back, /`1` 本地项目 · 1 条对话/);
-  assert.match(back, /`2` 另一个项目 · 1 条对话/);
+  assert.match(back, /`1` \| 本地项目 · 1 条对话/);
+  assert.match(back, /`2` \| 另一个项目 · 1 条对话/);
   f.sessions.set('test',stored);
-  assert.match(await f.send('重显之前的菜单'), /`1` 本地项目 · 1 条对话/);
+  assert.match(await f.send('重显之前的菜单'), /`1` \| 本地项目 · 1 条对话/);
   const list = await f.send('1');
   assert.match(list, /本地第二个任务/);
   assert.doesNotMatch(list, /待归档|本地任务/);
@@ -522,7 +554,7 @@ test('standalone chats and the combined legacy history allow continuation and ne
   assert.equal(f.local.writes.some(op => op.thread), false);
   const available = await f.sequence(['00','3']);
   assert.doesNotMatch(menu(available), /历史对话|无项目对话/);
-  assert.match(menu(available), /`1` 创建项目/);
+  assert.match(menu(available), /`1` \| 创建项目/);
 
   const migrated = { screen: 'detail', mode: 'view', connectionId: 'local', host: '本机',
     project: { key: 'cwd:/anonymous', name: 'anonymous' }, thread: { id: 'l' } };

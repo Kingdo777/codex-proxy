@@ -149,11 +149,27 @@ function turnStatus(thread, turn) {
   return turnStates.get(status);
 }
 
+const tokenCount = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 });
+const compactionStates = new Map([
+  ['started', '已提交'], ['inProgress', '进行中'], ['completed', '已完成'],
+  ['failed', '失败'], ['interrupted', '已中断'], ['unknown', '等待 Codex 确认结果'],
+]);
+
+export function contextUsageLine(usage) {
+  if (!Number.isSafeInteger(usage?.used) || usage.used < 0) return '上下文：Codex 尚未报告用量。';
+  const used = tokenCount.format(usage.used);
+  if (!Number.isSafeInteger(usage.limit) || usage.limit <= 0) return '上下文：' + used + ' tokens（上限未知）';
+  const percent = Math.round(100 * usage.used / usage.limit);
+  return '上下文：' + used + ' / ' + tokenCount.format(usage.limit) + ' tokens（' + percent + '%）';
+}
+
 export function statusOf(thread, model) {
   const turn = thread.turns?.at(-1);
   const threadState = threadStatus(thread);
   const turnState = turnStatus(thread, turn);
-  const lines = ['**' + titleOf(thread) + '**', '---', '对话状态：' + threadState];
+  const lines = ['**' + titleOf(thread) + '**', '---', '对话状态：' + threadState, contextUsageLine(thread.contextUsage)];
+  const compaction = compactionStates.get(thread.compactionStatus);
+  if (compaction) lines.push('上下文压缩：' + compaction);
   if (liveStates.has(liveState(thread)) && turnState && turnState !== threadState) lines.push('最近一轮：' + turnState);
   if (threadState === unconfirmed) lines.push('可在运行这条对话的 Codex 窗口查看进展，或稍后再次查看记录。');
   if (thread.model) lines.push('对话模型：' + markdownLabel(thread.model));
@@ -171,7 +187,7 @@ export async function readHistory(codex, id, arg) {
   if ((arg && !/^[1-9]\d*$/.test(arg)) || !Number.isSafeInteger(page + 1)) {
     throw new Error('发送 **记录** 阅读最近一轮，或 **记录 2** 阅读上一轮。');
   }
-  const thread = await codex.getThread(id, { limit: page + 1 });
+  const thread = await codex.getThread(id, { limit: page + 1, includeContextUsage: page === 1 });
   const turns = thread.turns ?? [];
   if (!turns.length) return { body: '**' + titleOf(thread) + '**\n\n---\n\n暂无对话记录。', older: false, newer: false };
   if (page > turns.length) throw new Error('这条对话只有 ' + turns.length + ' 轮记录。');
@@ -183,7 +199,12 @@ export async function readHistory(codex, id, arg) {
   if (!turn.assistantText && turn.progress) content.push('**进展**\n\n' + closeCodeFence(turn.progress));
   if (content.length) sections.push(content.join('\n\n'));
   const status = page === 1 && turnStatus(thread, turn);
-  if (status) sections.push('本轮状态：' + status);
+  if (page === 1) {
+    const latest = [];
+    if (status) latest.push('本轮状态：' + status);
+    if (thread.contextUsage) latest.push(contextUsageLine(thread.contextUsage));
+    if (latest.length) sections.push(latest.join('\n\n'));
+  }
   if (sections.length === 1) sections.push('本轮暂无消息内容。');
   return { body: sections.join('\n\n---\n\n'), older: page < turns.length || thread.hasMoreTurns, newer: page > 1 };
 }
@@ -192,7 +213,9 @@ export async function projectStatus(codex, project) {
   const active = project.threads.filter(thread => liveState(thread) === 'active');
   const rest = project.threads.filter(thread => liveState(thread) !== 'active');
   const shown = [...active, ...rest].slice(0, 5);
-  const details = await Promise.allSettled(shown.map(thread => codex.getThread(thread.id, { limit: 1, observe: false })));
+  const details = await Promise.allSettled(shown.map(thread => codex.getThread(thread.id, {
+    limit: 1, observe: false, includeContextUsage: false,
+  })));
   const summary = '**' + markdownLabel(project.name) + ' · 项目进展**\n\n共 ' + project.threads.length + ' 条对话。';
   const rows = shown.map((thread, index) => {
     const snapshot = details[index].value || thread;

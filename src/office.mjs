@@ -42,6 +42,33 @@ export async function postOfficeMessage(settings, sessionId, text, signal) {
 
 const CONCURRENCY = 6;
 
+function splitRejectedReply(text) {
+  const divider = '\n\n---\n\n';
+  const boundary = text.lastIndexOf(divider + '**可输入 · ');
+  const menu = boundary < 0 ? text : text.slice(boundary + divider.length);
+  const match = /^(?:(\*\*可输入 · [^\n]+\*\*)\n\n)?(\| 输入 \| 操作 \|\n\| --- \| --- \|)\n([\s\S]+)$/.exec(menu);
+  if (match) {
+    const [, heading, header, tableBody] = match;
+    const rows = tableBody.split('\n');
+    if (rows.every(row => /^\| .+? \| .* \|$/.test(row))) {
+      if (boundary > 0) return [text.slice(0, boundary), menu];
+      if (rows.length > 1) {
+        const middle = Math.ceil(rows.length / 2);
+        const first = (heading ? heading + '\n\n' : '') + header;
+        return [first + '\n' + rows.slice(0, middle).join('\n'), header + '\n' + rows.slice(middle).join('\n')];
+      }
+      if (heading) return [heading, header + '\n' + rows[0]];
+      // If one numbered option plus the table header exceeds the platform
+      // limit, send it as ordinary Markdown; a further 413 can split its text.
+      return [rows[0].slice(2, -2).replace(' | ', '　')];
+    }
+  }
+  const chars = Array.from(text);
+  if (chars.length < 2) return [];
+  const middle = Math.ceil(chars.length / 2);
+  return [chars.slice(0, middle).join(''), chars.slice(middle).join('')];
+}
+
 export class OfficeWorker {
   constructor(store, codex, deliver = postOfficeMessage) {
     this.store = store;
@@ -132,11 +159,12 @@ export class OfficeWorker {
       const signal = AbortSignal.any([this.stopSignal.signal, AbortSignal.timeout(15_000)]);
       await this.deliver(settings, reply.sessionId, reply.text, signal);
     } catch (error) {
-      if (error.status === 413 && [...reply.text].length > 1) {
-        const chars = Array.from(reply.text);
-        const middle = Math.ceil(chars.length / 2);
-        this.store.replaceParts(reply.id, [chars.slice(0, middle).join(''), chars.slice(middle).join(''), ...JSON.parse(reply.remainder)]);
-        return;
+      if (error.status === 413) {
+        const parts = splitRejectedReply(reply.text);
+        if (parts.length) {
+          this.store.replaceParts(reply.id, [...parts, ...JSON.parse(reply.remainder)]);
+          return;
+        }
       }
       if ([400, 413, 422].includes(error.status)) {
         this.store.rejectReply(reply);

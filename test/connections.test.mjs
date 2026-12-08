@@ -295,6 +295,44 @@ test('SSH targets accept OpenSSH aliases and user@host without accepting shell c
   }
 });
 
+test('matching chat IDs on Windows and SSH have separate usage, rollout reads and compaction requests', async t => {
+  const files=fixture(t), local=stub('local'), requests=[];
+  const host='remote-ssh-discovered:lab', id='00000000-0000-4000-a000-000000000013';
+  const path='/home/test/.codex/sessions/2026/12/01/rollout-date-'+id+'.jsonl';
+  const data=JSON.stringify({type:'event_msg',payload:{type:'token_count',info:{last_token_usage:{total_tokens:33},model_context_window:300}}});
+  const thread={id,path,cwd:'/home/test',historyMode:'paginated',status:{type:'idle'}};
+  let archived=false;
+  local.peekContextUsage=()=>({used:9,limit:30});
+  local.compactThread=()=>assert.fail('local compaction was called');
+  const linux=linuxProcess(requests,[],req=>{
+    if (req.method==='thread/list') return {data:archived ? [] : [thread]};
+    if (req.method==='thread/read') return {thread};
+    if (req.method==='thread/turns/list') return {data:[]};
+    if (req.method==='thread/resume') return {thread,initialTurnsPage:{data:[]}};
+    if (req.method==='fs/getMetadata') return {isFile:true,sizeBytes:data.length};
+    if (req.method==='fs/readFile') { assert.deepEqual(req.params,{path}); return {dataBase64:Buffer.from(data).toString('base64')}; }
+  });
+  const desktopStateFile=files.write('desktop.json',{'remote-connection-auto-connect-by-host-id':{[host]:true}});
+  const router=new CodexConnections({platform:'win32',localClient:local,desktopStateFile,spawnProcess:(exe,args)=>{
+    assert.equal(exe,'ssh.exe');
+    assert.equal(args[args.indexOf('--')+1],'lab');
+    return linux('wsl.exe',['--distribution','Ubuntu','--cd','~','--exec',args.at(-1).includes('test -S')?'sh':'codex']);
+  }});
+  try {
+    const remote=router.forConnection(host);
+    assert.equal(remote.peekContextUsage(id),null);
+    assert.deepEqual((await remote.getThread(id)).contextUsage,{used:33,limit:300});
+    assert.deepEqual(remote.peekContextUsage(id),{used:33,limit:300});
+    assert.deepEqual(router.forConnection().peekContextUsage(id),{used:9,limit:30});
+    archived=true;
+    await assert.rejects(remote.compactThread(id),/归档/);
+    assert.ok(!requests.some(req=>req.method==='thread/compact/start'));
+    archived=false;
+    assert.deepEqual(await remote.compactThread(id),{status:'started'});
+    assert.equal(requests.filter(req=>req.method==='thread/compact/start').length,1);
+  } finally {await router.close();}
+});
+
 test('live Desktop SQLite updates add, retarget and remove SSH hosts without exposing connection details', async t => {
   const files=fixture(t), id='remote-ssh-discovered:lab', local=stub('local'), attempts=[];
   const desktopStateFile=files.write('desktop.json',{'remote-projects':[{hostId:'remote-ssh-discovered:stale',label:'Stale',remotePath:'/stale'}]});

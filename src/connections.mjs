@@ -93,12 +93,14 @@ export class CodexConnections {
     // An explicitly configured shared primary server can be on another machine.
     // A UNC path from that server must never be remapped to this PC's distro.
     this.primaryWindows = platform === 'win32' && !localClient.endpoint;
+    // Only the ordinary local app-server shares this process's filesystem.
+    localClient.localRollouts = !localClient.endpoint;
     this.entries.set('local', { id:'local', name:localClient.endpoint ? '默认 Codex 服务' : '本机 Codex', client:localClient });
     this.refresh();
   }
 
   removeHost(host) {
-    if (host.client?.turns?.size) {
+    if (host.client?.turns?.size || host.client?.compactions?.size) {
       // Already-started remote turns keep their transport until the reply is saved.
       host.client.retired = true;
       this.draining.add(host.client);
@@ -273,6 +275,9 @@ export class CodexConnections {
       const remote = primaryWindows && wslRoot(path);
       if (remote) throw new Error('此工作目录属于 WSL · '+remote.distro+'，请切换到对应连接后操作。');
     };
+    const releaseRetired = () => {
+      if (!client.turns?.size && !client.compactions?.size && this.draining.delete(client)) client.close();
+    };
     const view = {
       isShared: () => Boolean(client.endpoint && client.ready),
       projectCatalog: () => this.projectCatalog(host),
@@ -317,6 +322,12 @@ export class CodexConnections {
         this.store?.recordThreadName(id, threadId, result.title);
         return result;
       },
+      peekContextUsage: threadId => client.peekContextUsage?.(threadId) ?? null,
+      compactThread: async threadId => {
+        if (starting.has(threadId)) throw new Error('这条对话正在运行，请等本轮结束后再压缩。');
+        if (!await view.isVisibleThread(threadId)) throw new Error('该对话已归档或不可用，请重新选择。');
+        return client.compactThread(threadId, releaseRetired);
+      },
       createProject: options => { guard(options.path); return client.createProject(options); },
       createThread: async options => {
         const params = {...options};
@@ -337,19 +348,17 @@ export class CodexConnections {
       sendTurn: async (threadId,...args) => {
         if (primaryWindows && !cwdByThread.has(threadId)) {
           if (starting.has(threadId)) throw new Error('这个对话正在开始上一轮请求。');
-          const checking=client.getThread(threadId,{limit:1}).then(thread=>{track(thread);guard(thread.cwd);});
+          const checking=client.getThread(threadId,{limit:1,includeContextUsage:false}).then(thread=>{track(thread);guard(thread.cwd);});
           starting.set(threadId,checking);
           try { await checking; } finally { starting.delete(threadId); }
         }
         guard(cwdByThread.get(threadId));
         try { return await client.sendTurn(threadId,...args); }
-        finally {
-          if (!client.turns?.size && this.draining.delete(client)) client.close();
-        }
+        finally { releaseRetired(); }
       },
       steerTurn: async (threadId,...args) => {
         if (starting.has(threadId)) await starting.get(threadId);
-        if (primaryWindows && !cwdByThread.has(threadId)) track(await client.getThread(threadId,{limit:1}));
+        if (primaryWindows && !cwdByThread.has(threadId)) track(await client.getThread(threadId,{limit:1,includeContextUsage:false}));
         guard(cwdByThread.get(threadId));
         return client.steerTurn(threadId,...args);
       },
