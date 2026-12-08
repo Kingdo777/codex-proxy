@@ -94,13 +94,20 @@ test('read-only numeric navigation, history, precise external status, back, and 
   assert.match(summary, /本地任务\*\* · 记录未确认结束/);
   assert.match(summary, /第二个任务\*\* · 空闲/);
   const detail = await f.send('1');
+  assert.match(detail, /^\*\*本地任务\*\*\n\n---\n\n对话状态：/);
   assert.match(detail, /记录未确认结束/);
   assert.match(detail, /只读对话/);
   assert.equal(await f.send('修改源代码'), detail);
   assert.equal(menu(await f.send('/model 1')), menu(detail));
-  assert.match(await f.send('2'), /第二问/);
-  assert.match(await f.send('1'), /第一轮答复/);
-  assert.match(await f.send('记录2'), /第一轮答复/);
+  const latest = await f.send('2');
+  assert.match(latest, /^\*\*本地任务 · 最近一轮\*\*\n\n---\n\n\*\*你\*\*\n\n第二问/);
+  assert.match(latest, /运行验证\n\n---\n\n本轮状态：记录未确认结束\n\n---\n\n\*\*可输入/);
+  const older = await f.send('1');
+  assert.match(older, /^\*\*本地任务 · 倒数第 2 轮\*\*\n\n---\n\n\*\*你\*\*\n\n第一问/);
+  assert.match(older, /第一轮答复\n\n---\n\n\*\*可输入/);
+  assert.doesNotMatch(older, /本轮状态/);
+  assert.equal(await f.send('1'), latest);
+  assert.equal(await f.send('记录2'), older);
   assert.equal(menu(await f.send('0')), menu(detail));
   assert.equal(menu(await f.send('0')), menu(chats));
   assert.equal(menu(await f.send('0')), menu(projects));
@@ -126,6 +133,18 @@ test('status names distinguish live observation, confirmed last turns, projected
   assert.match((await readHistory(api,'id')).body,/本轮状态：记录未确认结束/);
   thread.turns[0].completedAt=123;
   assert.match((await readHistory(api,'id')).body,/本轮状态：已中断/);
+});
+
+test('history keeps a streaming code block separate from the turn status and handles empty records', async () => {
+  const thread = { title: '测试', status: 'active', turns: [] };
+  const api = { getThread: async () => thread };
+  const read = async page => (await readHistory(api, 'id', page)).body;
+  assert.equal(await read(), '**测试**\n\n---\n\n暂无对话记录。');
+  thread.turns.push({ status: 'completed' }, { status: 'inProgress', liveText: '~~~js\nconst n = 1;' });
+  assert.match(await read(), /~~~js\nconst n = 1;\n~~~\n\n---\n\n本轮状态：进行中$/);
+  assert.equal(await read('2'), '**测试 · 倒数第 2 轮**\n\n---\n\n本轮暂无消息内容。');
+  thread.turns.at(-1).liveText = '';
+  assert.equal(await read(), '**测试 · 最近一轮**\n\n---\n\n本轮状态：进行中');
 });
 
 test('an office project fetches last turns for unread entries on the selected page only', async () => {

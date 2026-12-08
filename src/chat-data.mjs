@@ -12,6 +12,17 @@ export function markdownLabel(value, limit) {
   return oneLine(value, limit).replace(/[\\`*_{}\[\]()<>#!|~]/g, '\\$&');
 }
 
+export function closeCodeFence(body) {
+  let fence = '';
+  for (const line of body.split('\n')) {
+    const match = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (!match) continue;
+    if (!fence && !(match[1][0] === '`' && match[2].includes('`'))) fence = match[1];
+    else if (fence && match[1][0] === fence[0] && match[1].length >= fence.length && !match[2].trim()) fence = '';
+  }
+  return fence ? body + '\n' + fence : body;
+}
+
 function pathKey(value) {
   const path = String(value ?? '').replace(/\\/g, '/');
   const normalized = path.replace(/\/+$/, '') || (path.startsWith('/') ? '/' : '');
@@ -80,13 +91,13 @@ export function threadStatus(thread) {
   return liveState(thread) === 'notLoaded' ? '未加载' : '未接入';
 }
 
-function turnStatus(thread, turn, latest = true) {
-  const status = turn?.status ?? (latest ? thread.lastTurnStatus : null);
+function turnStatus(thread, turn) {
+  const status = turn?.status ?? thread.lastTurnStatus;
   const live = liveState(thread);
-  if (status === 'inProgress') return latest && live === 'active' ? '进行中' : unconfirmed;
+  if (status === 'inProgress') return live === 'active' ? '进行中' : unconfirmed;
   // An unloaded thread can project the open turn of another instance as interrupted.
-  const completedAt = turn?.completedAt ?? (latest ? thread.lastTurnCompletedAt : null);
-  if (status === 'interrupted' && latest && !liveStates.has(live) && !Number.isFinite(completedAt)) return unconfirmed;
+  const completedAt = turn?.completedAt ?? thread.lastTurnCompletedAt;
+  if (status === 'interrupted' && !liveStates.has(live) && !Number.isFinite(completedAt)) return unconfirmed;
   return turnStates.get(status);
 }
 
@@ -94,7 +105,7 @@ export function statusOf(thread, model) {
   const turn = thread.turns?.at(-1);
   const threadState = threadStatus(thread);
   const turnState = turnStatus(thread, turn);
-  const lines = ['**' + titleOf(thread) + '**', '对话状态：' + threadState];
+  const lines = ['**' + titleOf(thread) + '**', '---', '对话状态：' + threadState];
   if (liveStates.has(liveState(thread)) && turnState && turnState !== threadState) lines.push('最近一轮：' + turnState);
   if (threadState === unconfirmed) lines.push('可在运行这条对话的 Codex 窗口查看进展，或稍后再次查看记录。');
   if (thread.model) lines.push('对话模型：' + markdownLabel(thread.model));
@@ -114,16 +125,19 @@ export async function readHistory(codex, id, arg) {
   }
   const thread = await codex.getThread(id, { limit: page + 1 });
   const turns = thread.turns ?? [];
-  if (!turns.length) return { body: '**' + titleOf(thread) + '**\n\n暂无对话记录。', older: false, newer: false };
+  if (!turns.length) return { body: '**' + titleOf(thread) + '**\n\n---\n\n暂无对话记录。', older: false, newer: false };
   if (page > turns.length) throw new Error('这条对话只有 ' + turns.length + ' 轮记录。');
   const turn = turns[turns.length - page];
-  const lines = ['**' + titleOf(thread) + ' · ' + (page === 1 ? '最近一轮' : '倒数第 ' + page + ' 轮') + '**'];
-  if (turn.userText) lines.push('**你**\n\n' + turn.userText);
-  if (turn.liveText || turn.assistantText) lines.push((turn.liveTextPartial ? '**Codex · 接入后生成的片段**' : '**Codex**') + '\n\n' + (turn.liveText || turn.assistantText));
-  if (!turn.assistantText && turn.progress) lines.push('**进展**\n\n' + turn.progress);
-  const status = turnStatus(thread, turn, page === 1);
-  if (status) lines.push('本轮状态：' + status);
-  return { body: lines.join('\n\n'), older: page < turns.length || thread.hasMoreTurns, newer: page > 1 };
+  const sections = ['**' + titleOf(thread) + ' · ' + (page === 1 ? '最近一轮' : '倒数第 ' + page + ' 轮') + '**'];
+  const content = [];
+  if (turn.userText) content.push('**你**\n\n' + closeCodeFence(turn.userText));
+  if (turn.liveText || turn.assistantText) content.push((turn.liveTextPartial ? '**Codex · 接入后生成的片段**' : '**Codex**') + '\n\n' + closeCodeFence(turn.liveText || turn.assistantText));
+  if (!turn.assistantText && turn.progress) content.push('**进展**\n\n' + closeCodeFence(turn.progress));
+  if (content.length) sections.push(content.join('\n\n'));
+  const status = page === 1 && turnStatus(thread, turn);
+  if (status) sections.push('本轮状态：' + status);
+  if (sections.length === 1) sections.push('本轮暂无消息内容。');
+  return { body: sections.join('\n\n---\n\n'), older: page < turns.length || thread.hasMoreTurns, newer: page > 1 };
 }
 
 export async function projectStatus(codex, project) {

@@ -1,4 +1,4 @@
-import { loadWorkspace, markdownLabel, projectStatus, readHistory, statusOf, threadStatus, titleOf } from './chat-data.mjs';
+import { closeCodeFence, loadWorkspace, markdownLabel, projectStatus, readHistory, statusOf, threadStatus, titleOf } from './chat-data.mjs';
 export { loadWorkspace } from './chat-data.mjs';
 
 const PAGE_SIZE = 8;
@@ -54,17 +54,6 @@ export function isProgressQuery(text, state) {
   if (parsed.command === 'status' && !parsed.arg) return true;
   return parsed.command === 'number' && state?.menuVersion === MENU_VERSION &&
     top(state).options[Number(parsed.arg) - 1]?.action === 'status';
-}
-
-function closeCodeFence(body) {
-  let fence = '';
-  for (const line of body.split('\n')) {
-    const match = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
-    if (!match) continue;
-    if (!fence && !(match[1][0] === '`' && match[2].includes('`'))) fence = match[1];
-    else if (fence && match[1][0] === fence[0] && match[1].length >= fence.length && !match[2].trim()) fence = '';
-  }
-  return fence ? body + '\n' + fence : body;
 }
 
 export function withMenu(body, state) {
@@ -173,7 +162,7 @@ async function describe(codex, state, f) {
       f.heading = f.screen === 'talk' ? '对话交互' : '只读对话';
       f.options.push(option('status', '查看进展与已生成内容'), option('history', '阅读对话记录'));
       if (f.screen === 'talk') f.options.push(option('models', '选择模型'));
-      if (f.fresh) return '**新对话 · ' + labelFor(f) + '**\n\n发送第一条消息开始对话。';
+      if (f.fresh) return '**新对话 · ' + labelFor(f) + '**\n\n---\n\n发送第一条消息开始对话。';
       const thread = await client().getThread(f.thread.id, { limit: 1 });
       return statusOf(thread, selectedModel(state, f));
     }
