@@ -588,7 +588,7 @@ function renderScene() {
     <form class="card card-pad scene-settings" id="scene-form">
       <fieldset id="scene-options" disabled><legend>默认场景</legend>
         <label><input type="radio" name="scene" value="pc"><span><strong>PC</strong><small>完整显示主机和状态文字，长标题自动换行。</small></span></label>
-        <label><input type="radio" name="scene" value="mobile"><span><strong>手机</strong><small>按编号列出对话，发送 ? 查看当前页的快捷指令。</small></span></label>
+        <label><input type="radio" name="scene" value="mobile"><span><strong>手机</strong><small>直接显示主菜单和常用操作。其他页面超过三项操作时，发送 ? 展开。</small></span></label>
       </fieldset>
       <div class="card-footer"><span id="scene-feedback" class="form-feedback" role="status">正在读取默认场景…</span>
         <button type="submit" class="button primary" id="scene-save" disabled><i data-icon="save"></i>保存设置</button></div>

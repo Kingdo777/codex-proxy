@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { hasListError, listError, loadRecentChats, projectStatus, readHistory, statusOf, threadStatus, titleOf } from '../src/chat-data.mjs';
+import { withMenu } from '../src/chat.mjs';
 
 function host(id, rows, pageLimit = 100) {
   const calls = [];
@@ -138,11 +139,11 @@ test('recent status lookups limit concurrent hosts and respect the native batch 
   assert.equal(Math.max(...batchSizes),32);
 });
 
-test('mobile reads only unresolved page rows and confirmed errors missing their cause, scoped to each host', async () => {
+test('mobile recent lists need no extra reads for error details or hidden statuses', async () => {
   const first = host('a', [
     {id:'same',updatedAt:9,status:{type:'systemError'}},
     {id:'known',updatedAt:7,status:'notLoaded',lastTurnStatus:'failed',lastTurnError:'Known detail'},
-    {id:'finished',updatedAt:5,status:'idle',lastTurnStatus:'completed'},
+    {id:'not-loaded',updatedAt:5,status:'notLoaded'},
     {id:'off-page',updatedAt:1,status:'systemError'},
   ]);
   first.locationName = 'Location A';
@@ -157,18 +158,36 @@ test('mobile reads only unresolved page rows and confirmed errors missing their 
   };
   const all = registry(first,second);
   all.listConnections = () => [first,second].map(({id,name,locationName})=>({id,name,locationName}));
-  await loadRecentChats(all, 1, 5);
-  assert.deepEqual(calls, []);
   const { chats } = await loadRecentChats(all, 1, 5, 'mobile');
-  assert.deepEqual(calls.sort(), [['a','same'],['b','same']]);
+  assert.deepEqual(calls, []);
   assert.deepEqual(chats.map(row=>[hasListError(row),listError(row)]), [
-    [true,'Failure on a'],[true,'Failure on b'],[true,'Known detail'],[false,''],[false,''],
+    [true,''],[true,''],[true,'Known detail'],[false,''],[false,''],
   ]);
   assert.equal(chats[0].locationName, 'Location A');
   assert.equal(hasListError({status:'notLoaded',lastTurnStatus:'interrupted'}), false);
   assert.equal(hasListError({status:'notLoaded',lastTurnStatus:'interrupted',lastTurnCompletedAt:20}), true);
   for (const lastTurnStatus of ['inProgress','completed','empty',null]) {
     assert.equal(hasListError({status:'notLoaded',lastTurnStatus}), false);
+  }
+});
+
+test('project progress and restored list menus keep error messages in the selected chat only', async () => {
+  const reason = 'Connection rejected for private endpoint';
+  const failed = {id:'a', title:'部署任务', status:'systemError', systemErrorMessage:reason,
+    turns:[{status:'failed', error:reason, assistantText:reason}]};
+  const project = {name:'项目', threads:[failed]};
+  const { entries } = await projectStatus({getThread: async () => failed}, project);
+  assert.equal(entries[0].progress, '—');
+  assert.ok(statusOf(failed).includes(reason));
+  for (const screen of ['recent', 'threads', 'projectStatus']) {
+    const choice = {action:screen === 'recent' ? 'recentThread' : 'thread', label:'部署任务',
+      value:{id:failed.id}, cells:['部署任务', '本机', '系统错误'], errorSummary:reason};
+    if (screen === 'projectStatus') choice.cells.push(reason);
+    for (const scene of ['pc', 'mobile']) {
+      const list = withMenu('对话列表', {menuVersion:4, stack:[{heading:'项目', screen, options:[choice]}]}, scene);
+      assert.ok(list.includes('部署任务'));
+      assert.ok(!list.includes(reason));
+    }
   }
 });
 

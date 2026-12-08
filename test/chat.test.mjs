@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createChatHandler, isChatPrompt, isProgressQuery, withMenu } from '../src/chat.mjs';
-import { contextActionLabel, readHistory, statusOf, threadHeading, threadStatus } from '../src/chat-data.mjs';
+import { contextDetails, readHistory, statusOf, threadHeading, threadStatus } from '../src/chat-data.mjs';
 
 function host(name) {
   const projects = [{ id: 'p', name: name + '项目', roots: ['/projects/sample'] }];
@@ -225,16 +225,16 @@ test('history puts the latest turn status in the heading, preserves streaming Ma
   assert.match(await read(), /^\*\*测试 · 最近一轮（状态未知）\*\*/);
 });
 
-test('opening a chat shows the actual messages, explicit progress adds the draft, and the compact action carries only known usage', () => {
+test('opening a chat shows the actual messages, explicit progress adds the draft, and context details distinguish missing limits', () => {
   const thread = {title:'A | B',status:'active',model:'current',contextUsage:{used:149000,limit:160000},
     turns:[{status:'inProgress',userText:'**请求**',assistantText:'上条可读消息',progress:'运行验证',liveText:'~~~js\ndraft',liveTextPartial:true}]};
   assert.equal(statusOf(thread), '**A \\| B（进行中）**\n\n---\n\n**你**\n\n**请求**\n\n**Codex**\n\n上条可读消息');
   const progress = statusOf(thread,{showProgress:true});
   assert.match(progress, /\*\*任务\*\*[\s\S]*\*\*进展\*\*\n\n运行验证[\s\S]*接入后生成的片段\*\*\n\n~~~js\ndraft\n~~~$/);
   assert.doesNotMatch(progress, /对话模型：|对话状态：|上下文：|149K/);
-  assert.equal(contextActionLabel(null), '压缩上下文');
-  assert.equal(contextActionLabel({used:0,limit:null}), '压缩上下文 · 0 tokens（上限未知）');
-  assert.equal(contextActionLabel(thread.contextUsage,'inProgress'), '压缩上下文 · 149K / 160K tokens（93%） · 压缩中');
+  assert.equal(contextDetails(null), '上下文用量：暂无记录\n\n压缩状态：暂无记录');
+  assert.equal(contextDetails({used:0,limit:null}), '上下文用量：0 tokens（上限未知）\n\n压缩状态：暂无记录');
+  assert.equal(contextDetails(thread.contextUsage,'inProgress'), '上下文用量：149K / 160K tokens（93%）\n\n压缩状态：压缩中');
 });
 
 test('an office project fetches last turns for unread entries on the selected page only', async () => {
@@ -316,7 +316,7 @@ test('recent selections, native renames, and explicit continuation stay bound to
   assert.match(back, /`1` \| 远程周报 \| 远程 · 开发机[\s\S]*`2` \| 本地任务 \| 本机 Codex（本地）/);
   assert.doesNotMatch(back,/远程任务/);
   const talk = await f.sequence(['1','3']);
-  assert.match(menu(talk), /`3` \| 切换模型[\s\S]*`4` \| 重命名对话[\s\S]*\| 文字 \|/);
+  assert.match(menu(talk), /`3` \| 查看\/切换模型[\s\S]*`4` \| 重命名对话[\s\S]*\| 文字 \|/);
   await f.sequence(['4','最终周报']);
   assert.equal(isChatPrompt('写周报',f.sessions.get('test')),true);
   assert.match(await f.send('写周报'), /开发机 \/ 最终周报/);
@@ -454,6 +454,29 @@ test('a new chat requires a project, and project creation validates the director
   assert.deepEqual(f.local.writes.slice(-2), [
     {thread:{projectId:'p',cwd:'/projects/sample'}}, {id:'new-3',text:'已有项目的任务',model:undefined},
   ]);
+});
+
+test('new empty project chats can inspect a model and context before their first turn', async () => {
+  const f = fixture();
+  await f.sequence(['3','1']);
+  assert.match(await f.send('3'), /当前模型：尚未记录[\s\S]*若要切换，选择下列模型。/);
+  await f.send('1');
+  assert.match(await f.send('3'), /当前模型：尚未记录[\s\S]*下轮模型：alpha/);
+  assert.match(await f.sequence(['0','5']), /上下文用量：暂无记录[\s\S]*压缩状态：暂无记录/);
+  assert.deepEqual(f.local.writes,[{thread:{projectId:'p',cwd:'/projects/sample'}}]);
+  await f.sequence(['0','开始任务']);
+  assert.deepEqual(f.local.writes.at(-1),{id:'new-2',text:'开始任务',model:'alpha'});
+});
+
+test('the creation response identifies an empty chat model even while its model catalogue is down', async () => {
+  const f = fixture();
+  const create = f.local.api.createThread;
+  f.local.api.createThread = async input => ({...await create(input),model:'creation-model'});
+  f.local.api.listModels = async () => { throw new Error('模型目录超时'); };
+  const models = await f.sequence(['3','1','3']);
+  assert.match(models,/当前模型：creation-model[\s\S]*无法读取可选模型：模型目录超时/);
+  assert.doesNotMatch(models, /若要切换|\| `1`/);
+  assert.equal(f.local.writes.length,1);
 });
 
 test('retrying chat creation after the project was created writes only the missing chat', async () => {

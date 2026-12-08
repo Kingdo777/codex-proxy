@@ -54,6 +54,19 @@ test('scene settings work before robot configuration, keep callback credentials 
   assert.deepEqual(await (await fetch(api)).json(),{scene:'pc'});
   assert.deepEqual(await (await request(api,'PUT',{scene:'mobile'})).json(),{scene:'mobile'});
   assert.equal(await current('empty'),'mobile');
+  const firstPage = await (await fetch(origin+'/api/simulator/messages?includeScene=1&sessionId=empty')).json();
+  assert.equal(firstPage.menu.collapsed,false);
+  assert.deepEqual(firstPage.menu.actions.map(a=>[a.input,a.label]),[['1','最近对话'],['2','选择对话'],['3','新对话'],['4','显示场景']]);
+  store.enqueue(SIMULATOR_ACCOUNT,'navigating','1');
+  const [navigation] = store.pending(SIMULATOR_ACCOUNT,1);
+  store.startJob(navigation.id);
+  const queuePage = async () => (await fetch(origin+'/api/simulator/messages?includeScene=1&sessionId=navigating')).json();
+  assert.equal((await queuePage()).menuPending,true);
+  store.awaitTurn(navigation,{scene:'mobile'});
+  const background = await queuePage();
+  assert.equal(background.pending,true);
+  assert.equal(background.menuPending,false);
+  store.finishJob(navigation,undefined,[]);
   store.recordSimulatorMessage('empty','assistant','先前的 PC 回复','pc');
   assert.equal(await current('empty'),'mobile');
   store.saveSession({account:SIMULATOR_ACCOUNT,sessionId:'pc-override'},{scene:'pc'});
@@ -76,8 +89,9 @@ test('scene settings work before robot configuration, keep callback credentials 
   assert.equal(sent.body.sessionId,'office-1');
   assert.equal(sent.body.format,'markdown');
   assert.ok(!sent.body.text.includes('| 输入 | 操作 |'));
-  assert.match(sent.body.text,/`\?` 查看快捷指令$/);
-  assert.doesNotMatch(sent.body.text,/最近对话/);
+  assert.doesNotMatch(sent.body.text,/`\?` 查看快捷指令/);
+  assert.match(sent.body.text,/`1` 最近对话/);
+  assert.match(sent.body.text,/`4` 显示场景/);
   await request(configured.callbackUrl,'POST',{sessionId:'office-1',text:'？'});
   await waitFor(()=>calls.length===2);
   assert.match(calls[1].body.text,/`1` 最近对话/);
@@ -130,7 +144,7 @@ test('restart and unhandled errors render and record the session override or the
     assert.equal(recovered.scene,scene);
     assert.match(recovered.text,/代理已重启/);
     assert.equal(recovered.text.includes('| 输入 | 操作 |'),scene==='pc');
-    if (scene==='mobile') assert.match(recovered.text,/`\?` 查看快捷指令$/);
+    if (scene==='mobile') assert.match(recovered.text,/`4` 显示场景/);
     store.enqueue(SIMULATOR_ACCOUNT,id,'00');
     worker.schedule();
     await waitFor(()=>!store.simulatorMessages(id).pending);
@@ -138,7 +152,7 @@ test('restart and unhandled errors render and record the session override or the
     assert.match(error.text,/处理消息时遇到错误/);
     assert.equal(error.scene,scene);
     assert.equal(error.text.includes('| 输入 | 操作 |'),scene==='pc');
-    if (scene==='mobile') assert.match(error.text,/`\?` 查看快捷指令$/);
+    if (scene==='mobile') assert.match(error.text,/`4` 显示场景/);
   }
 });
 

@@ -7,6 +7,7 @@ function renderSimulator() {
   const selectedKey = 'codex-proxy.simulator.selected.v2';
   const drafts = new Map();
   const sending = new Set();
+  const awaitingMenu = new Map();
   const sendErrors = new Map();
   const sessions = new Map();
   let active;
@@ -20,7 +21,7 @@ function renderSimulator() {
       <div class="sim-log" id="sim-log" role="log" aria-label="聊天消息" aria-live="polite" aria-relevant="additions" tabindex="0"></div>
       <div class="sim-notice" id="sim-notice" role="status" hidden></div>
       <form class="sim-compose" id="sim-form">
-        <div class="sim-shortcuts" role="group" aria-label="快捷指令"><button type="button" data-prompt="0" hidden>上一级 · 0</button><button type="button" data-prompt="00" hidden>主菜单 · 00</button><button type="button" data-prompt="/help" hidden>使用帮助</button><button type="button" data-prompt="?" hidden>查看快捷指令</button></div>
+        <div class="sim-shortcuts" id="sim-shortcuts" role="group" aria-label="快捷指令"></div>
         <div class="sim-composer-box"><textarea id="sim-input" rows="2" aria-label="消息" placeholder="输入菜单编号，或在续聊时发送消息…"></textarea>
         <div class="sim-compose-foot"><small>Enter 发送 · Shift + Enter 换行</small><button class="button primary" id="sim-send" type="submit">发送<i data-icon="arrow"></i></button></div></div>
       </form>
@@ -28,7 +29,8 @@ function renderSimulator() {
   paintIcons();
   const log = byId('sim-log'), input = byId('sim-input'), picker = byId('sim-session');
   const sendButton = byId('sim-send'), state = byId('sim-state'), notice = byId('sim-notice');
-  const shortcutButtons = main.querySelectorAll('[data-prompt]');
+  const shortcuts = byId('sim-shortcuts');
+  const pcShortcuts = [{input:'0',label:'上一级 · 0'},{input:'00',label:'主菜单 · 00'},{input:'/help',label:'使用帮助'}];
 
   function addSession(record) {
     sessions.set(record.id,record);
@@ -66,13 +68,30 @@ function renderSimulator() {
     } catch { /* Browser storage may be unavailable. */ }
     return sessions.keys().next().value || makeSession();
   }
+  function renderShortcuts(view) {
+    const mobile = view.scene==='mobile', menu = view.menu;
+    const compact = mobile && menu?.collapsed && view.expanded;
+    let actions = view.scene==='pc' ? pcShortcuts : [];
+    if (mobile) {
+      if (!menu || (menu.collapsed && !view.expanded)) actions = [{ input:'?', label:'查看快捷指令' }];
+      else actions = menu.actions.filter(action=>/^\d+$/.test(action.input));
+    }
+    const key = JSON.stringify([view.scene,compact,actions]);
+    if (view.shortcutKey===key) return;
+    view.shortcutKey=key;
+    shortcuts.replaceChildren(...actions.map(({input:prompt,label})=>{
+      const name = mobile && prompt!=='?' ? prompt+' '+label : label;
+      const button=make('button','',compact ? prompt : name);
+      button.type='button';
+      button.dataset.prompt=prompt;
+      if (compact) { button.title=name; button.setAttribute('aria-label',name); }
+      return button;
+    }));
+  }
   function syncComposer() {
     const isSending = sending.has(active.id);
-    for (const button of shortcutButtons) {
-      const direct = button.dataset.prompt==='?';
-      button.hidden = !active.scene || direct !== (active.scene==='mobile');
-      button.disabled = direct && isSending;
-    }
+    const menuBusy = isSending || active.menuPending || awaitingMenu.has(active.id);
+    for (const button of shortcuts.children) button.disabled = active.scene==='mobile' && Boolean(menuBusy);
     sendButton.disabled = isSending || !input.value.trim();
     sendButton.firstChild.textContent = isSending ? '发送中' : '发送';
     const badge = active.readError ? ['error','连接中断'] : isSending ? ['busy','正在发送'] : active.pending ? ['busy','正在处理消息'] : !active.loaded ? ['loading','正在读取会话'] : ['ready','本地会话'];
@@ -86,7 +105,7 @@ function renderSimulator() {
     log.innerHTML = `<div class="sim-empty"><span class="sim-empty-symbol"><i data-icon="chat"></i></span><h3></h3><p></p></div>`;
     log.querySelector('h3').textContent = loaded ? '从主菜单开始' : '正在读取会话';
     log.querySelector('p').textContent = !loaded ? '正在加载此会话的消息记录。' : active.scene==='mobile'
-      ? '点「查看快捷指令」或发送 ?，查看可用操作。' : '点「使用帮助」或发送 00，查看主菜单。';
+      ? '点击下方的主菜单按钮开始，或直接发送编号。' : '点「使用帮助」或发送 00，查看主菜单。';
     paintIcons(log);
   }
   function openSession(id) {
@@ -103,6 +122,7 @@ function renderSimulator() {
       localStorage.setItem(selectedKey,id);
     } catch { /* The tab retains its selection in memory. */ }
     showEmpty(false);
+    renderShortcuts(active);
     syncComposer();
     readMessages(active);
   }
@@ -255,15 +275,29 @@ function renderSimulator() {
     try {
       do {
         view.readAgain=false;
+        const confirmation=awaitingMenu.get(view.id);
         const query=new URLSearchParams({sessionId:view.id,after:String(view.after),includeScene:'1'});
         const data=await api('/api/simulator/messages?'+query,{signal:view.controller.signal});
         if (view!==active) return;
         const atBottom=!view.loaded || log.scrollHeight-log.scrollTop-log.clientHeight<64;
         view.readError='';
         const messages=data.messages.filter(m=>m.id>view.after);
-        const scene=data.scene || messages.findLast(m=>m.role==='assistant')?.scene || view.scene || 'pc';
+        const lastReply=messages.findLast(m=>m.role==='assistant');
+        const scene=data.scene || lastReply?.scene || view.scene || 'pc';
         const sceneChanged=scene!==view.scene;
         view.scene=scene;
+        view.menu=data.menu;
+        // A GET issued before a POST was accepted cannot unlock that POST's old buttons.
+        if (confirmation===awaitingMenu.get(view.id)) {
+          view.menuPending=Boolean(data.menuPending || data.hasMore);
+          if (!view.menuPending) awaitingMenu.delete(view.id);
+        }
+        if (lastReply) {
+          const divider='\n\n---\n\n', at=lastReply.text.lastIndexOf(divider);
+          view.expanded=lastReply.scene==='mobile' && at>=0 &&
+            lastReply.text.slice(at+divider.length).startsWith('**快捷指令 · ');
+        }
+        renderShortcuts(view);
         if (messages.length) {
           if (!view.after) log.replaceChildren();
           const fragment=document.createDocumentFragment();
@@ -302,6 +336,7 @@ function renderSimulator() {
     syncComposer();
     try {
       await api('/api/simulator/messages',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sessionId:view.id,text:value})});
+      awaitingMenu.set(view.id,Symbol());
       if (clearDraft && active.id===view.id && input.value===value) { input.value=''; drafts.delete(view.id); }
       else if (clearDraft && active.id!==view.id && drafts.get(view.id)===value) drafts.delete(view.id);
       if (active.id===view.id) { active.pending=true; log.scrollTop=log.scrollHeight; }
@@ -329,15 +364,15 @@ function renderSimulator() {
   byId('sim-form').addEventListener('submit',event=>{ event.preventDefault(); sendMessage(input.value,true); });
   byId('sim-new').onclick=()=>{openSession(makeSession()); input.focus();};
   picker.onchange=()=>openSession(picker.value);
-  for (const button of shortcutButtons) {
-    button.onclick=()=>{
-      if (button.dataset.prompt==='?') { sendMessage('?',false); return; }
-      input.value = button.dataset.prompt;
-      input.setSelectionRange(input.value.length, input.value.length);
-      input.dispatchEvent(new Event('input'));
-      input.focus();
-    };
-  }
+  shortcuts.onclick=event=>{
+    const button=event.target.closest('button[data-prompt]');
+    if (!button || button.disabled) return;
+    if (active.scene==='mobile') { sendMessage(button.dataset.prompt,false); return; }
+    input.value = button.dataset.prompt;
+    input.setSelectionRange(input.value.length, input.value.length);
+    input.dispatchEvent(new Event('input'));
+    input.focus();
+  };
   document.addEventListener('visibilitychange',()=>{ if (!document.hidden) readMessages(active); });
   window.addEventListener('storage',event=>{
     if (event.key?.startsWith(recordPrefix) && event.newValue) {

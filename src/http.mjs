@@ -2,7 +2,7 @@ import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { accountKey, SIMULATOR_ACCOUNT } from './store.mjs';
 import { parseSettings } from './office.mjs';
-import { effectiveScene } from './chat.mjs';
+import { effectiveScene, mobileMenuActions } from './chat.mjs';
 import { loadWorkspace, threadStatus } from './chat-data.mjs';
 
 const files = new Map([
@@ -172,7 +172,12 @@ export function adminServer({ store, codex, callbackOrigin, worker, updater }) {
       }
       const page = store.simulatorMessages(sessionId, after);
       if (query.get('includeScene') === '1') {
-        page.scene = effectiveScene(store.session(SIMULATOR_ACCOUNT, sessionId), store.defaultScene());
+        const state = store.session(SIMULATOR_ACCOUNT, sessionId);
+        page.scene = effectiveScene(state, store.defaultScene());
+        if (page.scene === 'mobile') {
+          page.menu = mobileMenuActions(state);
+          page.menuPending = page.pending && store.simulatorMenuPending(sessionId);
+        }
       }
       return json(res, 200, page);
     }

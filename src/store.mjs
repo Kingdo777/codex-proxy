@@ -119,6 +119,12 @@ export class Store {
       row.role === 'assistant' ? { ...row, scene } : row), hasMore: messages.length > 100, pending };
   }
 
+  simulatorMenuPending(sessionId) {
+    // Background turns already released the session's navigation state in awaitTurn().
+    return Boolean(this.db.prepare('SELECT 1 FROM inbox WHERE account=? AND sessionId=? AND running<>2 LIMIT 1')
+      .get(SIMULATOR_ACCOUNT,sessionId));
+  }
+
   pending(account, limit) {
     return this.db.prepare(`SELECT i.* FROM inbox i WHERE account=? AND running=0 AND
       NOT EXISTS(SELECT 1 FROM inbox p WHERE p.account=i.account AND p.sessionId=i.sessionId

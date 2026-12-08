@@ -64,11 +64,10 @@ async function recentOnHost(connections, host, needed) {
   }
 }
 
-export async function hydrateListErrors(client, threads, includeErrors = true) {
-  if (!client?.lastTurnStatuses) return threads;
-  const pending = threads.filter(t => (liveState(t) === 'notLoaded' && !t.lastTurnStatus && !t.turns?.at(-1)?.status) ||
-    (includeErrors && hasListError(t) && !listError(t)));
-  // The native read asks for one turn header, including its error, with no items.
+async function fillListStatuses(client, threads) {
+  if (!client?.lastTurnStatuses) return;
+  const pending = threads.filter(t => liveState(t) === 'notLoaded' && !t.lastTurnStatus && !t.turns?.at(-1)?.status);
+  // The native read asks for one turn header, with no items.
   // It is cached and bounded at the connection; legacy hosts need no full-history fallback here.
   for (let offset = 0; offset < pending.length; offset += 32) {
     const batch = pending.slice(offset, offset + 32);
@@ -80,22 +79,16 @@ export async function hydrateListErrors(client, threads, includeErrors = true) {
       if (update?.lastTurnStatus) {
         row.lastTurnStatus = update.lastTurnStatus;
         row.lastTurnCompletedAt = update.lastTurnCompletedAt ?? null;
-        if (includeErrors) {
-          row.lastTurnId = update.lastTurnId ?? null;
-          row.lastTurnError = codexErrorText(update.lastTurnError) || null;
-        }
       }
-      if (includeErrors && update?.systemErrorMessage && liveState(row) === 'systemError') row.systemErrorMessage = codexErrorText(update.systemErrorMessage);
     }
   }
-  return threads;
 }
 
-async function fillRecentStatuses(chats, clients, scene) {
+async function fillRecentStatuses(chats, clients) {
   const groups = [...Map.groupBy(chats, chat => chat.connectionId)];
   // Preserve the merged page order. A slow host cannot occupy every status-read slot.
   for (let start = 0; start < groups.length; start += 4) {
-    await Promise.allSettled(groups.slice(start, start + 4).map(([id, rows]) => hydrateListErrors(clients.get(id), rows, scene === 'mobile')));
+    await Promise.allSettled(groups.slice(start, start + 4).map(([id, rows]) => fillListStatuses(clients.get(id), rows)));
   }
 }
 
@@ -113,7 +106,7 @@ export async function loadRecentChats(connections, page = 1, pageSize = 8, scene
   all.sort((a, b) => recency(b) - recency(a) ||
     (a.connectionId < b.connectionId ? -1 : a.connectionId > b.connectionId ? 1 : 0));
   const chats = all.slice(end - pageSize, end);
-  await fillRecentStatuses(chats, new Map(hosts.map((host, i) => [host.id, results[i].client])), scene);
+  if (scene !== 'mobile') await fillRecentStatuses(chats, new Map(hosts.map((host, i) => [host.id, results[i].client])));
   return {
     chats,
     hasMore: all.length > end,
@@ -254,8 +247,9 @@ function contextUsageText(usage) {
   return used + ' / ' + tokenCount.format(usage.limit) + ' tokens（' + percent + '%）';
 }
 
-export function contextActionLabel(usage, compactionStatus) {
-  return ['压缩上下文', contextUsageText(usage), compactionStates.get(compactionStatus)].filter(Boolean).join(' · ');
+export function contextDetails(usage, compactionStatus) {
+  return '上下文用量：' + (contextUsageText(usage) || '暂无记录') + '\n\n压缩状态：' +
+    (compactionStates.get(compactionStatus) || '暂无记录');
 }
 
 function conversationBody(heading, sections, emptyText) {
@@ -323,7 +317,8 @@ export async function projectStatus(codex, project) {
     const snapshot = { ...thread, ...details[index].value, id: thread.id };
     const turn = snapshot.turns?.at(-1);
     const status = threadStatus(snapshot);
-    const detail = turn?.progress || turn?.liveText || turn?.assistantText || turn?.userText;
+    const failed = liveState(snapshot) === 'systemError' || (turn?.status ?? snapshot.lastTurnStatus) === 'failed' || Boolean(listError(snapshot));
+    const detail = failed ? '' : turn?.progress || turn?.liveText || turn?.assistantText || turn?.userText;
     return { thread:snapshot, status, progress:markdownLabel(detail, 180) || '—' };
   });
   return {body, entries};

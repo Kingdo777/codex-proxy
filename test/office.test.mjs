@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Store, accountKey } from '../src/store.mjs';
 import { OfficeWorker } from '../src/office.mjs';
-import { withMenu } from '../src/chat.mjs';
+import { createChatHandler, withMenu } from '../src/chat.mjs';
 import { callbackServer, adminServer } from '../src/http.mjs';
 
 async function listen(server) {
@@ -244,14 +244,15 @@ test('413 keeps an office menu together or resends complete rows with their orig
   }), chats);
 });
 
-test('HTTP 413 delivers the complete mobile shortcut hint or expanded commands as the last part', async t => {
+test('HTTP 413 keeps mobile home, collapsed, expanded and already-queued shortcut footers intact', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'office-mobile-limit-'));
   const store = new Store(directory), received = [], rejected = [];
+  const limits = new Map();
   const platform = createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const { sessionId, text, format } = JSON.parse(Buffer.concat(chunks));
-    if (Buffer.byteLength(text) > 240) {
+    if (Buffer.byteLength(text) > limits.get(sessionId)) {
       rejected.push(sessionId);
       res.writeHead(413).end();
       return;
@@ -264,12 +265,26 @@ test('HTTP 413 delivers the complete mobile shortcut hint or expanded commands a
   const settings = {url, appId:'demo', token:'test'}, account = accountKey(settings);
   const worker = new OfficeWorker(store, {});
   const body = '**构建检查**\n\n---\n\n' + '检查项目与文档🐈。'.repeat(55);
-  for (const showShortcuts of [false,true]) {
-    const sessionId = showShortcuts ? 'expanded' : 'collapsed';
-    const message = withMenu(body, undefined, 'mobile', {showShortcuts});
-    const footer = message.slice(body.length + '\n\n---\n\n'.length);
-    assert.ok(showShortcuts ? footer.includes('**快捷指令 · Codex 主菜单**') && footer.includes('`4` 显示场景') :
-      footer === '`?` 查看快捷指令');
+  let state;
+  const selectScene = createChatHandler({codex:{},getSession:()=>null,getDefaultScene:()=>'mobile',
+    saveSession:(_id,value)=>{state=value;},send:()=>{}});
+  await selectScene({sessionId:'fixture',text:'/scene'});
+  const divider = '\n\n---\n\n', hint = '`?` 查看快捷指令';
+  const home = withMenu(body, undefined, 'mobile');
+  const collapsed = withMenu(body, state, 'mobile');
+  const expanded = withMenu(body, state, 'mobile', {showShortcuts:true});
+  const footerOf = text => text.slice(text.lastIndexOf(divider) + divider.length);
+  assert.match(footerOf(home), /^\*\*快捷指令 · Codex 主菜单\*\*[\s\S]+`4` 显示场景$/);
+  assert.equal(footerOf(collapsed), hint);
+  assert.match(footerOf(expanded), /^\*\*快捷指令 · 显示场景\*\*[\s\S]+`3` 跟随默认设置/);
+  for (const [sessionId, message] of [
+    ['home', home], ['collapsed', collapsed], ['expanded', expanded],
+    // Outbox entries written before the home menu started showing its actions.
+    ['previous-home', body + divider + hint],
+  ]) {
+    const footer = footerOf(message);
+    const limit = footer === hint ? 240 : Buffer.byteLength(footer);
+    limits.set(sessionId, limit);
     store.addReply({account,sessionId}, message);
     for (let i=0; i<100; i++) {
       const [reply] = store.dueReplies(account,1);
@@ -280,6 +295,7 @@ test('HTTP 413 delivers the complete mobile shortcut hint or expanded commands a
     assert.ok(rejected.includes(sessionId));
     const parts = received.filter(r => r.sessionId===sessionId);
     assert.ok(parts.length>2 && parts.every(r => r.format==='markdown'));
+    assert.ok(parts.every(r => Buffer.byteLength(r.text) <= limit));
     assert.equal(parts.pop().text,footer);
     assert.equal(parts.map(part => part.text).join(''),body);
   }
