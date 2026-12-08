@@ -107,7 +107,7 @@ try {
         "/reference:$stage\Microsoft.Web.WebView2.Core.dll","/reference:$stage\Microsoft.Web.WebView2.WinForms.dll")
     $icon = Join-Path $root 'desktop/CodexProxy.ico'
     if (Test-Path -LiteralPath $icon) { $compilerArgs += "/win32icon:$icon" }
-    & $compiler @compilerArgs $attributes (Join-Path $root 'desktop/CodexProxy.cs')
+    & $compiler @compilerArgs $attributes (Join-Path $root 'desktop/CodexProxy.cs') (Join-Path $root 'desktop/TaskbarIdentity.cs')
     if ($LASTEXITCODE -ne 0) { throw 'Desktop compilation failed.' }
 
     Write-Zip $stage (Join-Path $artifacts CodexProxy-app-update.zip)

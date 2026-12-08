@@ -88,13 +88,14 @@ async function packageVersion(directory) {
   return version(json.version);
 }
 
-async function powershell(operation, source, destination, maximum) {
+async function powershell(operation, source, destination, maximum, signal) {
+  signal?.throwIfAborted();
   const binary = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   const args = ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', helper, operation, source];
   if (destination) args.push('-Destination', destination);
   if (maximum) args.push('-Maximum', String(maximum));
   const metadata = operation === 'metadata' || operation === 'checksums';
-  const output = await run(binary, args, { windowsHide: true, timeout: metadata ? 45_000 : 240_000,
+  const output = await run(binary, args, { signal, windowsHide: true, timeout: metadata ? 45_000 : 240_000,
     maxBuffer: 2 * 1024 * 1024, encoding: 'utf8' });
   return output.stdout;
 }
@@ -194,7 +195,7 @@ async function readOptional(path) {
 export class WindowsUpdater {
   constructor({ installRoot = process.env.CODEX_PROXY_INSTALL_ROOT,
     appRoot = fileURLToPath(new URL('../', import.meta.url)), repository = 'Kingdo777/codex-proxy',
-    transport, runHelper = powershell, platform = process.platform } = {}) {
+    transport, runHelper, platform = process.platform } = {}) {
     if (!/^[a-zA-Z0-9_-]+\/[a-zA-Z0-9_-]+$/.test(repository)) throw new Error('Invalid update repository');
     this.appRoot = resolve(appRoot);
     this.installRoot = installRoot && resolve(installRoot);
@@ -202,9 +203,16 @@ export class WindowsUpdater {
     this.directory = this.installRoot && join(this.installRoot, '.codex-proxy-updates');
     this.api = 'https://api.github.com/repos/' + repository;
     this.releases = 'https://github.com/' + repository + '/releases';
-    this.transport = { ...nativeTransport(runHelper), ...transport };
+    this.shutdown = new AbortController();
+    this.transport = { ...nativeTransport(runHelper || ((op, source, destination, maximum) =>
+      powershell(op, source, destination, maximum, this.shutdown.signal))), ...transport };
     this.phase = 'idle';
     this.available = null;
+  }
+
+  stop() {
+    this.shutdown.abort();
+    return this.pending;
   }
 
   async status() {

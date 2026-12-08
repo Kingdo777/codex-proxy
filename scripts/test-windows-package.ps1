@@ -70,6 +70,10 @@ try {
         Check (Test-Path -LiteralPath $shortcut) 'Start Menu shortcut was not installed.'
         $link = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut)
         Check ($link.TargetPath -eq (Join-Path $install CodexProxy.exe)) 'Incorrect Start Menu target.'
+        $shell = New-Object -ComObject Shell.Application
+        $programs = $shell.NameSpace([IO.Path]::GetDirectoryName($shortcut))
+        $entry = $programs.ParseName([IO.Path]::GetFileName($shortcut))
+        Check ($entry.ExtendedProperty('System.AppUserModel.ID') -ceq 'Kingdo.CodexProxy.Desktop') 'Incorrect Start Menu AppUserModelID.'
         foreach ($file in [IO.Directory]::GetFiles($portable,'*','AllDirectories')) {
             $rel = $file.Substring($portable.Length + 1)
             Check ((Get-FileHash -LiteralPath $file).Hash -eq (Get-FileHash -LiteralPath (Join-Path $install $rel)).Hash) "Installed file differs: $rel"

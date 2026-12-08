@@ -61,6 +61,10 @@ Section "Codex Proxy" SEC_APP
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   SetShellVarContext current
   CreateShortCut "$SMPROGRAMS\Codex Proxy.lnk" "$INSTDIR\CodexProxy.exe" "" "$INSTDIR\CodexProxy.exe"
+  ExecWait '"$INSTDIR\CodexProxy.exe" --register-start-menu' $1
+  ${If} $1 != 0
+    DetailPrint "Could not set the Start menu shortcut identity. Codex Proxy will retry on launch."
+  ${EndIf}
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "Codex Proxy"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "${APP_VERSION}"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "Publisher" "Codex Proxy contributors"

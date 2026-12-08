@@ -1,5 +1,6 @@
 import { homedir, networkInterfaces } from 'node:os';
 import { join } from 'node:path';
+import { createInterface } from 'node:readline';
 import { createLocalCodexClient, localCodexExecutable } from './src/windows-codex.mjs';
 import { WindowsUpdater } from './src/windows-updater.mjs';
 import { CodexConnections } from './src/connections.mjs';
@@ -41,6 +42,13 @@ function close(server) {
   });
 }
 
+async function waitForShutdown(pending, milliseconds) {
+  let timer;
+  try {
+    await Promise.race([pending, new Promise(resolve => { timer = setTimeout(resolve, milliseconds); })]);
+  } finally { clearTimeout(timer); }
+}
+
 async function main() {
   const adminPort = port('CODEX_PROXY_PORT', 4317);
   const webhookPort = port('CODEX_PROXY_CALLBACK_PORT', 4318);
@@ -67,22 +75,34 @@ async function main() {
   console.log('Codex Proxy 设置页 http://127.0.0.1:' + adminPort + '/settings/robot');
   console.log('办公软件回调端口 ' + webhookPort + '，完整地址可在设置页复制。');
   let stopping = false;
+  const desktopOwned = process.env.CODEX_PROXY_DESKTOP_HOST === '1';
   async function stop(drain = false) {
     if (stopping) return;
     stopping = true;
     const stopped = worker.stop();
-    // Desktop owns this process through its stdin pipe. Let its in-flight turns
-    // finish before closing their Codex connections when the window goes away.
-    await Promise.all([close(admin), close(callback), stopped, drain ? undefined : connections.close()]);
-    if (drain) await connections.close();
-    store.close();
+    const serversClosed = Promise.all([close(admin), close(callback)]);
+    const updateStopped = updater.stop();
+    try {
+      // Give almost-finished jobs time to save replies. Unconfirmed jobs are
+      // already durable and Store.recover() reconciles them without replay.
+      if (drain) await waitForShutdown(stopped, 1500);
+      const cleanup = Promise.all([serversClosed, connections.close(), stopped, updateStopped]);
+      if (desktopOwned) await waitForShutdown(cleanup, 2500);
+      else await cleanup;
+    } finally {
+      store.close();
+      // This is our dedicated desktop child. An unrelated HTTP request or OS
+      // pipe must not hold the window open after the queues have been flushed.
+      if (desktopOwned) process.exit(0);
+    }
   }
   process.on('SIGINT', () => stop());
   process.on('SIGTERM', () => stop());
-  if (process.env.CODEX_PROXY_DESKTOP_HOST === '1') {
-    process.stdin.once('end', () => stop(true));
+  if (desktopOwned) {
+    const control = createInterface({ input: process.stdin, crlfDelay: Infinity });
+    control.on('line', line => { if (line.trim() === 'shutdown') void stop(true); });
+    control.once('close', () => stop(true));
     process.stdin.once('error', () => stop(true));
-    process.stdin.resume();
   }
 }
 

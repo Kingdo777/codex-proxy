@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Net;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -103,13 +104,16 @@ internal static class DesktopApp
     }
 
     [STAThread]
-    private static int Main()
+    private static int Main(string[] args)
     {
+        bool registerShortcut = args.Length == 1 && args[0] == "--register-start-menu";
         try {
+            if (registerShortcut) { TaskbarIdentity.UpdateStartMenuShortcut(); return 0; }
+            TaskbarIdentity.SetProcess();
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             var selected = Selected();
-            if (App.Equals(Install, StringComparison.OrdinalIgnoreCase) && !selected.Equals(App, StringComparison.OrdinalIgnoreCase)) {
+            if (!selected.Equals(App, StringComparison.OrdinalIgnoreCase)) {
                 Launch(selected);
                 return 0;
             }
@@ -118,6 +122,9 @@ internal static class DesktopApp
             using (var activate = new EventWaitHandle(false, EventResetMode.AutoReset, key + "-show"))
             using (var gate = new Mutex(true, key, out owner)) {
                 if (!owner) { activate.Set(); return 0; }
+                // An in-app update can start here with a shortcut created by an older installer.
+                try { TaskbarIdentity.UpdateStartMenuShortcut(); }
+                catch (Exception ex) when (ex is COMException || ex is IOException || ex is UnauthorizedAccessException) { TraceError(ex); }
                 Trace("starting version "+VersionOf(App)+"; x64="+Environment.Is64BitProcess+"; userInteractive="+Environment.UserInteractive);
                 CoreWebView2Environment.SetLoaderDllFolderPath(App);
                 using (var window = new ProxyWindow()) {
@@ -132,6 +139,7 @@ internal static class DesktopApp
             return 0;
         } catch (Exception ex) {
             TraceError(ex);
+            if (registerShortcut) return 1;
             MessageBox.Show(ex.GetBaseException().Message, Name, MessageBoxButtons.OK, MessageBoxIcon.Error);
             return 1;
         }
@@ -147,6 +155,20 @@ internal sealed class ProxyWindow : Form
     private Uri navigationTarget;
     private bool closing, finished, updateWaiting;
     internal bool Restart { get; private set; }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        try { TaskbarIdentity.SetWindow(Handle, false); }
+        catch (COMException ex) { DesktopApp.TraceError(ex); }
+    }
+
+    protected override void OnHandleDestroyed(EventArgs e)
+    {
+        try { TaskbarIdentity.SetWindow(Handle, true); }
+        catch (COMException ex) { DesktopApp.TraceError(ex); }
+        base.OnHandleDestroyed(e);
+    }
 
     internal ProxyWindow()
     {
@@ -236,7 +258,6 @@ internal sealed class ProxyWindow : Form
             }
             if (closing) return;
             if (service.HasExited) {
-                service.WaitForExit();
                 throw new InvalidOperationException(error ?? "本机服务未能启动。请检查管理端口、回调端口和数据目录是否已被占用。");
             }
             await Task.Delay(160);
@@ -416,10 +437,21 @@ internal sealed class ProxyWindow : Form
         var owned = service;
         service = null;
         if (owned == null) return;
-        try {
-            try { owned.StandardInput.Close(); } catch (InvalidOperationException) { } catch (IOException) { }
-            await Task.Run(delegate { owned.WaitForExit(); });
-        } finally { owned.Dispose(); }
+        await Task.Run(delegate {
+            using (owned) {
+                try {
+                    owned.StandardInput.WriteLine("shutdown");
+                    owned.StandardInput.Close();
+                } catch (InvalidOperationException) { } catch (IOException) { }
+                // The parameterless overload can wait forever for inherited
+                // stdout/stderr handles even after this Node process has exited.
+                if (owned.WaitForExit(6500)) return;
+                DesktopApp.Trace("owned backend exceeded its shutdown deadline");
+                try { owned.Kill(); owned.WaitForExit(750); }
+                catch (InvalidOperationException) { } // Exited between the wait and Kill.
+                catch (System.ComponentModel.Win32Exception ex) { DesktopApp.TraceError(ex); }
+            }
+        });
     }
 
     private void Fail(string message)
@@ -438,8 +470,9 @@ internal sealed class ProxyWindow : Form
         if (closing) return;
         closing = true;
         browser.Visible = false; notice.Visible = true;
-        notice.Text = "正在完成当前请求并关闭本机服务…";
+        notice.Text = "正在关闭本机服务…";
         try { await ReleaseService(); }
+        catch (Exception ex) { DesktopApp.TraceError(ex); }
         finally { finished = true; BeginInvoke((Action)Close); }
     }
 }

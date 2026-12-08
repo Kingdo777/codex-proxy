@@ -4,6 +4,7 @@ import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSyn
 import { createServer, connect } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 
 const [app, temp] = process.argv.slice(2);
 assert.ok(app && temp && process.platform === 'win32');
@@ -54,6 +55,34 @@ async function json(url) {
   return response.json();
 }
 const status=()=>json(home+'/api/desktop/status');
+const identityProbe=fileURLToPath(new URL('./read-window-identity.ps1',import.meta.url));
+function windowIdentity(pid) {
+  return JSON.parse(execFileSync('powershell.exe',['-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass',
+    '-File',identityProbe,'-ProcessId',String(pid)],{windowsHide:true,encoding:'utf8',timeout:10000}));
+}
+
+async function verifyTaskbarActivation(windowPid,backendPid) {
+  const current=windowIdentity(windowPid);
+  assert.equal(current.appId,'Kingdo.CodexProxy.Desktop','Unexpected taskbar AppUserModelID');
+  const command=current.relaunch?.trim().toLowerCase();
+  const stable=exe.toLowerCase();
+  assert.ok(command==='"'+stable+'"' || (!/\s/.test(stable) && command===stable),
+    'The taskbar relaunch command should run the installation-root CodexProxy.exe');
+  assert.match(current.handle,/^[1-9]\d*$/);
+  const minimize=`Add-Type -Name TestedWindow -Namespace Smoke -MemberDefinition '[DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hwnd, int command);'
+if (-not [Smoke.TestedWindow]::ShowWindowAsync([IntPtr][long]'`+current.handle+`',6)) { throw 'Could not minimize the tested window.' }`;
+  execFileSync('powershell.exe',['-NoProfile','-NonInteractive','-Command',minimize],{windowsHide:true,timeout:10000});
+  await until('tested window minimized',()=>windowIdentity(windowPid).minimized);
+  const duplicate=launch(exe);
+  await until('duplicate launcher exit',()=>duplicate.exitCode!==null);
+  assert.equal(duplicate.exitCode,0);
+  await until('original window restored',()=>{
+    const active=windowIdentity(windowPid);
+    return active.handle===current.handle && !active.minimized;
+  });
+  assert.equal((await status()).pid,backendPid);
+}
+
 function listening(port) {
   return new Promise(resolve=>{
     const socket=connect(port,'127.0.0.1');
@@ -121,12 +150,9 @@ try {
   await checkpoint(owned.pid,'version-and-check');
   assert.ok(trace().includes(' '+owned.pid+' WebView2 status bar enabled=False'));
   await checkpoint(owned.pid,'chat-menu');
-  const second=launch(exe);
-  await until('duplicate activation',()=>second.exitCode!==null);
-  assert.equal(second.exitCode,0);
-  assert.equal((await status()).pid,first.pid);
+  await verifyTaskbarActivation(owned.pid,first.pid);
   closeWindow(owned.pid);
-  await until('owned desktop exit',()=>owned.exitCode!==null);
+  await until('owned desktop exit',()=>owned.exitCode!==null,12000);
   await until('release of both ports',async()=>!(await listening(admin)) && !(await listening(callback)));
   console.log('Native WebView2 loaded settings and a real simulator reply. Duplicate launch and owned service shutdown passed.');
 
@@ -153,6 +179,7 @@ try {
   assert.ok(Number.isSafeInteger(pid) && pid>0);
   updatedWindow=pid;
   await checkpoint(updatedWindow,'updated-version');
+  await verifyTaskbarActivation(updatedWindow,after.pid);
   closeWindow(updatedWindow);
   await until('updated desktop shutdown',async()=>!(await listening(admin)) && !(await listening(callback)));
   updatedWindow=null;
