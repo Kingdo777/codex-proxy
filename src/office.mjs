@@ -1,7 +1,8 @@
 import { validateHeaderValue } from 'node:http';
 import { accountKey, SIMULATOR_ACCOUNT } from './store.mjs';
-import { createChatHandler, effectiveScene, withMenu } from './chat.mjs';
-import { completionInterval, scanHostCompletions } from './completion-reminders.mjs';
+import { createChatHandler, effectiveScene, isCompletionNumber, withMenu } from './chat.mjs';
+import { completionInterval, scanUnreadCompletions } from './completion-reminders.mjs';
+import { withCompletionChoices } from './completion-menu.mjs';
 
 function menuReply(body, state, defaultScene) {
   return {text:withMenu(body, state, defaultScene), scene:effectiveScene(state, defaultScene)};
@@ -84,7 +85,6 @@ export class OfficeWorker {
     this.waitingTurns = new Set();
     this.waitingSimulatorTurns = new Set();
     this.deliveries = new Map();
-    this.completionReads = new Map();
     this.stopSignal = new AbortController();
   }
 
@@ -116,30 +116,15 @@ export class OfficeWorker {
     }
   }
 
-  async scanCompletions(until = Date.now()) {
+  scanCompletions(until = Date.now()) {
     const signal = this.stopSignal.signal;
-    if (signal.aborted) return;
-    const targets = this.store.completionTargets();
-    if (!targets.length) return;
-    const listHosts = () => this.codex.listConnections?.() ?? [{id:'local', name:'本机'}];
-    const hosts = await listHosts();
-    if (signal.aborted) return;
-    await Promise.all(hosts.filter(host => !host.unavailableReason).map(host => {
-      if (this.completionReads.has(host.id)) return this.completionReads.get(host.id);
-      const scan = async () => {
-        const client = this.codex.forConnection ? this.codex.forConnection(host.id) : this.codex;
-        if (!client.scanCompletedTurns) return;
-        await scanHostCompletions({store:this.store, client, host, targets, until, signal,
-          isCurrent:async () => (await listHosts()).some(current =>
-            current.id === host.id && current.revision === host.revision && !current.unavailableReason)});
-      };
-      const pending = scan().catch(() => {
-        if (!signal.aborted) console.warn('有 Codex 连接暂时无法检查完成提醒，将在下次扫描时重试。');
-      }).finally(() => this.completionReads.delete(host.id));
-      this.completionReads.set(host.id, pending);
-      return pending;
-    }));
-    if (this.timer && !signal.aborted) this.schedule();
+    if (!this.completionScan) {
+      this.completionScan = scanUnreadCompletions(this.store, this.codex, until, signal).finally(() => {
+        this.completionScan = null;
+        if (this.timer && !signal.aborted) this.schedule();
+      });
+    }
+    return this.completionScan;
   }
 
   startPending(account, pool, waiting) {
@@ -169,11 +154,21 @@ export class OfficeWorker {
 
   async runJob(job, waiting) {
     let state;
+    let consumeId;
+    let choosing = false;
     const replies = [];
     const getSession = () => this.store.session(job.account, job.sessionId);
     const getDefaultScene = () => this.store.defaultScene();
     const currentState = () => waiting.has(job.id) ? getSession() : state ?? getSession();
     const replyScene = scene => scene ?? effectiveScene(currentState(), getDefaultScene());
+    const action = this.store.completionForJob(job);
+    const expired = () => this.store.finishJob(job, undefined, [
+      menuReply('这条提醒已处理或已失效。请按当前菜单继续。', getSession(), getDefaultScene()),
+    ]);
+    if (job.completionActionId && !action && isCompletionNumber(job.text)) {
+      expired();
+      return;
+    }
     const handler = createChatHandler({
       codex: this.codex,
       getSession,
@@ -183,10 +178,17 @@ export class OfficeWorker {
         : this.store.setCompletionEnabled(job.account, job.sessionId, enabled),
       // Explicit views are reported after send() has attached the rendered body.
       onTurnRead: (_id, turn) => { replies.at(-1).readTurn = turn; },
+      onCompletionActionHandled: (_id, handled, disposition) => {
+        consumeId = handled.id;
+        choosing = disposition !== 'superseded';
+      },
       saveSession: (_id, updated) => { state = updated; },
       runPrompt: operation => {
         if (waiting.size >= CONCURRENCY) throw new Error('同时生成的对话已满，请稍后再发送。');
-        this.store.awaitTurn(job, state);
+        // A new notice can arrive during a host lookup. The user's ordinary
+        // prompt still belongs to the selected chat, even if the old card moved.
+        if (!this.store.awaitTurn(job, state, consumeId)) this.store.awaitTurn(job, state);
+        consumeId = undefined;
         waiting.add(job.id);
         this.schedule();
         return operation();
@@ -197,20 +199,27 @@ export class OfficeWorker {
       }
     });
     try {
-      await handler({ sessionId: job.sessionId, text: job.text });
+      await handler({ sessionId:job.sessionId, text:job.text, completionAction:action });
     } catch {
       replies.push(menuReply('处理消息时遇到错误。', currentState(), getDefaultScene()));
     }
-    this.store.finishJob(job, waiting.has(job.id) ? undefined : state, replies);
+    const nextState = waiting.has(job.id) ? undefined : state;
+    if (!this.store.finishJob(job, nextState, replies, consumeId)) {
+      if (choosing) expired();
+      else this.store.finishJob(job, nextState, replies);
+    }
   }
 
   async sendReply(settings, reply) {
+    const action = !reply.completionId && this.store.activeCompletion(reply.account, reply.sessionId);
+    const scene = action && effectiveScene(this.store.session(reply.account,reply.sessionId), this.store.defaultScene());
+    const text = action ? withCompletionChoices(reply.text, action, scene) : reply.text;
     try {
       const signal = AbortSignal.any([this.stopSignal.signal, AbortSignal.timeout(15_000)]);
-      await this.deliver(settings, reply.sessionId, reply.text, signal);
+      await this.deliver(settings, reply.sessionId, text, signal);
     } catch (error) {
       if (error.status === 413) {
-        const parts = splitRejectedReply(reply.text);
+        const parts = splitRejectedReply(text);
         if (parts.length) {
           this.store.replaceParts(reply.id, [...parts, ...JSON.parse(reply.remainder)]);
           return;
@@ -234,6 +243,6 @@ export class OfficeWorker {
   async stop() {
     clearInterval(this.timer);
     this.stopSignal.abort();
-    await Promise.allSettled([...this.jobs, ...this.simulatorJobs, ...this.deliveries.values(), ...this.completionReads.values()]);
+    await Promise.allSettled([...this.jobs, ...this.simulatorJobs, ...this.deliveries.values(), this.completionScan]);
   }
 }

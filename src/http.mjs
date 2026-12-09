@@ -81,15 +81,24 @@ function requireSessionId(sessionId) {
   return sessionId;
 }
 
-async function readMessage(request) {
-  const { sessionId, text } = await readBody(request);
+async function readMessage(request, simulator = false) {
+  const { sessionId, text, expectedCompletionId } = await readBody(request);
   requireSessionId(sessionId);
   if (typeof text !== 'string' || !text.trim()) throw new HttpError(400, 'text 必须是非空字符串。');
+  if (simulator && expectedCompletionId !== undefined) {
+    if (!Number.isSafeInteger(expectedCompletionId) || expectedCompletionId <= 0 ||
+        !/^[1-9]\d*$/.test(text.trim()) || !Number.isSafeInteger(Number(text.trim()))) {
+      throw new HttpError(400, '完成提醒操作需提供有效的提醒编号和正整数选项。');
+    }
+    return { sessionId, text, expectedCompletionId };
+  }
   return { sessionId, text };
 }
 
-function acceptMessage(store, worker, response, account, { sessionId, text }) {
-  store.enqueue(account, sessionId, text);
+function acceptMessage(store, worker, response, account, { sessionId, text, expectedCompletionId }) {
+  if (store.enqueue(account, sessionId, text, expectedCompletionId) === false) {
+    throw new HttpError(409, '这条提醒已处理或已更新，请使用当前显示的操作。');
+  }
   json(response, 202, { accepted: true });
   worker.schedule();
 }
@@ -161,7 +170,7 @@ export function adminServer({ store, codex, callbackOrigin, worker, updater }) {
     if (path === '/api/simulator/messages') {
       only(req, res, 'POST', 'GET');
       if (req.method === 'POST') {
-        return acceptMessage(store, worker, res, SIMULATOR_ACCOUNT, await readMessage(req));
+        return acceptMessage(store, worker, res, SIMULATOR_ACCOUNT, await readMessage(req, true));
       }
       const query = new URL(req.url, 'http://localhost').searchParams;
       const sessionId = requireSessionId(query.get('sessionId'));
@@ -174,10 +183,14 @@ export function adminServer({ store, codex, callbackOrigin, worker, updater }) {
       if (query.get('includeScene') === '1') {
         const state = store.session(SIMULATOR_ACCOUNT, sessionId);
         page.scene = effectiveScene(state, store.defaultScene());
-        if (page.scene === 'mobile') {
-          page.menu = mobileMenuActions(state);
-          page.menuPending = page.pending && store.simulatorMenuPending(sessionId);
-        }
+        const completion = store.activeCompletion(SIMULATOR_ACCOUNT, sessionId);
+        if (completion) page.completionAction = {
+          id:completion.id,
+          items:(completion.items ?? [completion]).map(item=>({title:item.title || '未命名对话',
+            projectName:item.projectName ?? '', host:item.host ?? '', connectionId:item.connectionId})),
+        };
+        if (page.scene === 'mobile') page.menu = mobileMenuActions(state);
+        if (completion || page.scene === 'mobile') page.menuPending = page.pending && store.simulatorMenuPending(sessionId);
       }
       return json(res, 200, page);
     }

@@ -7,9 +7,10 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { runInNewContext } from 'node:vm';
 import { withMenu } from '../src/chat.mjs';
+import { formatCompletionDigest } from '../src/completion-menu.mjs';
 import { adminServer, callbackServer } from '../src/http.mjs';
 import { OfficeWorker } from '../src/office.mjs';
-import { SIMULATOR_ACCOUNT, Store } from '../src/store.mjs';
+import { completionEventKey, SIMULATOR_ACCOUNT, Store } from '../src/store.mjs';
 
 async function listen(server) {
   await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
@@ -69,6 +70,11 @@ test('mobile shortcut expansion follows the last menu across reminder messages a
   assert.equal(expanded([menu('mobile', true), reminder, user], false), true);
   assert.equal(expanded([menu('mobile', true), reminder, menu('mobile', false), reminder], true), false);
   assert.equal(expanded([menu('mobile', true), menu('pc', false), reminder], true), false);
+  for (const scene of ['pc','mobile']) {
+    const notice={role:'assistant',scene,text:formatCompletionDigest([{title:'测试对话',connectionId:'local'}],scene)};
+    assert.equal(expanded([menu('mobile', false),notice],true),false);
+    assert.equal(expanded([menu('mobile', true),notice],false),true);
+  }
 });
 
 test('reading targets exclude a scene prefix, the conversation heading and menu even when those are the only visible blocks', async () => {
@@ -83,6 +89,24 @@ test('reading targets exclude a scene prefix, the conversation heading and menu 
   const final=[heading,answer,divider,navigation];
   assert.deepEqual([...targets({children:final},'**Codex 回复 · 测试（已完成）**\n\n实际结果'+footer)],[answer]);
   assert.deepEqual([...targets({children:[heading,divider,navigation]},'仅标题'+footer)],[]);
+});
+
+test('duplicate unread chat titles on separate hosts keep matching, distinguishable numbers in both the mobile message and shortcuts', async () => {
+  const script=await readFile(new URL('../public/simulator.js',import.meta.url),'utf8');
+  const choices=runInNewContext(script+'\ncompletionShortcuts');
+  const items=[{title:'同名测试', projectName:'同一项目', connectionId:'local',host:'本机'},
+    {title:'同名测试',projectName:'同一项目',connectionId:'remote',host:'Ubuntu'}];
+  const message=formatCompletionDigest(items,'mobile');
+  const actions=choices({id:42,items});
+  for (const [index,item] of items.entries()) {
+    const number=String(index+1);
+    assert.equal(actions[index].input,number);
+    assert.ok(actions[index].label.includes(item.title) && actions[index].label.includes(item.host));
+    assert.ok(message.split('\n').find(line=>line.startsWith('`'+number+'` ')).includes(item.host));
+  }
+  assert.equal(actions[2].input,'3');
+  assert.equal(actions[2].label,'忽略并继续');
+  assert.match(message,/`3` 忽略并继续/);
 });
 
 test('desktop updates accept only the local admin JSON actions', async t => {
@@ -128,6 +152,66 @@ test('only an explicit local acknowledgment consumes an eligible simulator resul
   assert.equal((await request(path,'POST',payload)).status,200);
   assert.equal((await history(app,room)).messages[0].canAcknowledge,undefined);
   assert.equal((await history(app,'other')).messages[0].canAcknowledge,true);
+});
+
+test('simulator shortcut state follows the actionable reminder in either scene and stale button clicks never reach the ordinary menu', async t => {
+  const rows=['校对测试文档','检查示例页面','整理测试报告','检查测试回执'].map((title,i)=>
+    ({id:'sample-'+i,title,projectId:'p',cwd:'/sample',status:'idle'}));
+  const codex={
+    listProjects:async()=>[{id:'p',name:'测试项目',roots:['/sample']}],
+    listThreads:async()=>rows, isVisibleThread:async id=>rows.some(t=>t.id===id),
+    getThread:async id=>{
+      const thread=rows.find(t=>t.id===id);
+      return {...thread, turns:[{id:'turn-'+id,status:'completed',assistantText:'测试正文 · '+thread.title}]};
+    },
+  };
+  const env=await fixture(t,{codex});
+  const sessionId='action-preview', selection={account:SIMULATOR_ACCOUNT,sessionId};
+  const controls=async()=> (await fetch(env.app.api+'?'+new URLSearchParams({sessionId,includeScene:'1'}))).json();
+  const sendAction=(text,expectedCompletionId)=>request(env.app.api,'POST',{sessionId,text,expectedCompletionId});
+  const start=Date.now()-6000;
+  env.app.store.setCompletionEnabled(SIMULATOR_ACCOUNT,sessionId,true,start);
+  const [target]=env.app.store.completionTargets();
+  const items=rows.map((thread,i)=>({connectionId:'local',threadId:thread.id,title:thread.title,host:'本机',projectKey:'project:p',projectName:'测试项目',
+    events:[{connectionId:'local',threadId:thread.id,turnId:'turn-'+thread.id,title:thread.title,completedAt:start+1000+i}]}));
+  const notice=(unread,fresh)=>env.app.store.enqueueCompletionDigest(target,unread,new Set(fresh.flatMap(item=>item.events.map(completionEventKey))),
+    formatCompletionDigest,env.app.store.defaultScene());
+  for (const [value,id] of [['1',-1],['2','1'],['0',1],['帮助',1],['9007199254740992',1]]) {
+    assert.equal((await sendAction(value,id)).status,400);
+  }
+  assert.equal((await controls()).completionAction,undefined);
+  notice(items.slice(0,1),items.slice(0,1));
+  const pc=await controls(), first=pc.completionAction.id;
+  assert.equal(pc.scene,'pc');
+  assert.ok(Number.isSafeInteger(first) && first>0);
+  env.app.store.addReply(selection,'后台对话已结束','pc');
+  const dto=item=>({title:item.title,projectName:item.projectName,host:item.host,connectionId:item.connectionId});
+  assert.deepEqual(pc.completionAction,{id:first,items:[dto(items[0])]});
+  assert.deepEqual((await controls()).completionAction,pc.completionAction);
+  const other=await (await fetch(env.app.api+'?includeScene=1&sessionId=separate-session')).json();
+  assert.equal(other.completionAction,undefined);
+  await env.restart();
+  assert.deepEqual((await controls()).completionAction,pc.completionAction);
+  assert.equal((await sendAction('2',first)).status,202);
+  await waitFor(async()=>{ const page=await controls(); return !page.pending && !page.completionAction; }, 'ignore action to restore PC shortcuts');
+  assert.equal((await sendAction('1',first)).status,409);
+  env.app.store.saveDefaultScene('mobile');
+  notice(items.slice(1,3),items.slice(1,3));
+  const mobile=await controls(), second=mobile.completionAction.id;
+  assert.notEqual(second,first);
+  assert.equal(mobile.scene,'mobile');
+  assert.deepEqual(mobile.completionAction.items.map(i=>i.title).sort(),items.slice(1,3).map(i=>i.title).sort());
+  notice(items.slice(1),items.slice(3));
+  const latestAction=(await controls()).completionAction, latest=latestAction.id;
+  assert.notEqual(latest,second);
+  assert.equal((await sendAction('2',second)).status,409);
+  assert.deepEqual(latestAction.items.map(i=>i.title).sort(),items.slice(1).map(i=>i.title).sort());
+  assert.deepEqual((await controls()).completionAction,latestAction);
+  assert.equal((await sendAction('3',latest)).status,202);
+  const opened=await waitFor(async()=>{const page=await controls(); return !page.pending && !page.completionAction && page;}, 'view action to open detail');
+  assert.ok(opened.messages.at(-1).text.includes('测试正文 · '+latestAction.items[2].title));
+  assert.ok(opened.menu.actions.some(a=>a.label==='继续对话'));
+  assert.deepEqual(opened.messages.filter(m=>m.role==='user').map(m=>m.text),['2','3']);
 });
 
 async function send(url, sessionId, text) {

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createChatHandler, isChatPrompt, isProgressQuery, withMenu } from '../src/chat.mjs';
 import { contextDetails, readHistory, statusOf, threadHeading, threadStatus } from '../src/chat-data.mjs';
+import { formatCompletionDigest } from '../src/completion-menu.mjs';
 
 function host(name) {
   const projects = [{ id: 'p', name: name + '项目', roots: ['/projects/sample'] }];
@@ -83,10 +84,11 @@ function fixture(getDefaultScene = () => 'pc', callbacks = {}) {
     runPrompt: operation => operation(),
     ...callbacks,
   });
-  async function send(text, sessionId = 'test') {
-    await handler({ text, sessionId });
+  async function send(text, sessionId = 'test', completionAction) {
+    await handler({ text, sessionId, completionAction });
     const result = messages.at(-1);
     assert.equal(result.id, sessionId);
+    if (completionAction?.text === result.text) return result.text;
     if (result.scene === 'mobile') assert.doesNotMatch(menu(result.text), /\| 输入 \| 操作 \|/);
     else assert.match(result.text, /\n\n---\n\n\*\*可输入 · [^\r\n]+\*\*\n\n\| 输入 \| 操作 \|\n\| --- \| --- \|\n/);
     return result.text;
@@ -100,6 +102,160 @@ function fixture(getDefaultScene = () => 'pc', callbacks = {}) {
 }
 
 const menu = text => text.slice(text.lastIndexOf('\n\n---\n\n'));
+
+function reminder(scene = 'pc', changes = {}) {
+  const items = [{connectionId:'remote', threadId:'t', projectKey:'project:p', projectName:'远程项目', title:'远程任务', ...changes}];
+  return {id:42, items, text:formatCompletionDigest(items, scene), scene};
+}
+
+test('numbered digests use the posted order across hosts; out-of-range numbers replay it and ignoring marks nothing read', async () => {
+  const receipts = [], decisions = [];
+  const f = fixture(() => 'pc', { onTurnRead:(_s, turn) => receipts.push(turn),
+    onCompletionActionHandled:(_s, action, result) => decisions.push([action.id, result]) });
+  await f.send('3'); // In the underlying menu selecting a project would create a chat.
+  const origin = structuredClone(f.sessions.get('test'));
+  const title = '同名任务';
+  f.local.threads[0].title = f.remote.threads[0].title = title;
+  Object.assign(f.local.turns.at(-1), {id:'same-turn',status:'completed',assistantText:'本地答复'});
+  Object.assign(f.remote.turns.at(-1), {id:'same-turn',status:'completed',assistantText:'远程答复'});
+  const items = ['remote','local'].map(connectionId => ({connectionId, threadId:'t', title,
+    host:connectionId === 'remote' ? '开发机' : '本地', projectKey:'project:p', projectName:'同名项目'}));
+  const action = {id:52, items, scene:'mobile', text:formatCompletionDigest(items,'mobile')};
+  for (const text of ['?', '4', '03', '999999999999999999999']) {
+    assert.equal(await f.send(text, 'test', action), action.text);
+    assert.equal(f.messages.at(-1).scene, 'mobile');
+  }
+  assert.equal(await f.send('4', 'test', {...action,text:undefined}), action.text);
+  assert.deepEqual(f.sessions.get('test'), origin);
+  assert.deepEqual(decisions, []);
+  assert.match(await f.send('2', 'test', action), /本地答复/);
+  assert.deepEqual(receipts.map(read => read.connectionId), ['local']);
+  assert.equal(f.sessions.get('test').stack.at(-1).screen, 'detail');
+  assert.match(await f.send('0'), /可输入 · 新对话/);
+  assert.match(await f.send('1', 'test', {...action,id:53}), /远程答复/);
+  assert.deepEqual(receipts.map(read => read.connectionId), ['local','remote']);
+  assert.match(await f.send('0'), /可输入 · 新对话/);
+  assert.match(await f.send('3', 'test', {...action,id:54}), /已忽略本次提醒清单/);
+  assert.deepEqual(receipts.map(read => read.connectionId), ['local','remote']);
+  assert.deepEqual(f.sessions.get('test'), origin);
+  assert.deepEqual(decisions, [[52,'opened'],[53,'opened'],[54,'ignored']]);
+  assert.deepEqual([...f.local.writes,...f.remote.writes], []);
+});
+
+test('a single target from a pre-digest delivery still uses its original two choices', async () => {
+  const f = fixture();
+  const {items, ...snapshot} = reminder();
+  const legacy = {...snapshot, ...items[0], text:'旧版提醒\n\n1 查看具体进展\n2 忽略'};
+  assert.equal(await f.send('?', 'test', legacy), legacy.text);
+  assert.match(await f.send('1', 'test', legacy), /远程任务/);
+  await f.send('0');
+  assert.match(await f.send('2', 'test', legacy), /已忽略本次提醒清单/);
+  assert.equal(f.sessions.get('test').stack.at(-1).screen, 'home');
+});
+
+test('reminder choices open the exact remote progress and keep the original interactive chat available on return', async () => {
+  const handled = [], reads = [];
+  const f = fixture(() => 'mobile', {
+    onCompletionActionHandled:(session, action, disposition) => handled.push([session,action.id,disposition]),
+    onTurnRead:(_session, turn) => reads.push(turn),
+  });
+  const action = reminder('mobile');
+  await f.sequence(['2','1','1','3']);
+  const original = structuredClone(f.sessions.get('test'));
+  assert.equal(await f.send('?', 'test', action), action.text);
+  assert.deepEqual(handled, []);
+  Object.assign(f.remote.turns.at(-1), {id:'remote-finished',status:'completed',assistantText:'远程运行成功'});
+  const progress = await f.send('1', 'test', action);
+  assert.match(progress, /远程任务[\s\S]*\*\*任务\*\*[\s\S]*\*\*已生成的内容\*\*[\s\S]*远程运行成功/);
+  assert.deepEqual(handled, [['test',42,'opened']]);
+  assert.deepEqual(reads, [{connectionId:'remote',threadId:'t',turnId:'remote-finished',readThrough:true}]);
+  assert.equal(f.sessions.get('test').stack.at(-1).screen, 'detail');
+  await f.send('3');
+  await f.send('只接续远程任务');
+  assert.equal(f.remote.writes.at(-1).text, '只接续远程任务');
+  assert.deepEqual(f.local.writes, []);
+  await f.sequence(['0','0']);
+  assert.deepEqual(f.sessions.get('test'), original);
+  await f.send('继续原任务');
+  assert.equal(f.local.writes.at(-1).text, '继续原任务');
+});
+
+test('ignore works offline and other input consumes only the reminder binding before continuing the original command or prompt', async () => {
+  const log = [];
+  const f = fixture(() => 'pc', {
+    onCompletionActionHandled:(_s,_a,why) => log.push(why),
+    runPrompt:op => {log.push('start'); return op();},
+  });
+  await f.sequence(['2','1','1','3']);
+  const original = structuredClone(f.sessions.get('test'));
+  const list = f.local.api.listThreads;
+  f.local.api.listThreads = f.remote.api.listThreads = () => assert.fail('offline');
+  const action = reminder();
+  assert.match(await f.send('2', 'test', action), /已忽略[\s\S]*本地任务[\s\S]*可输入 · 对话交互/);
+  assert.deepEqual(f.sessions.get('test'), original);
+  assert.deepEqual(log, ['ignored']);
+  f.local.api.listThreads = list;
+  await f.send('/say 2', 'test', action);
+  assert.deepEqual(log, ['ignored','superseded','start']);
+  assert.equal(f.local.writes.at(-1).text, '2');
+  assert.match(await f.send('0', 'test', action), /可输入 · 只读对话/);
+  assert.match(await f.send('00', 'test', action), /可输入 · Codex 主菜单/);
+  assert.deepEqual(log.slice(-2), ['superseded','superseded']);
+});
+
+test('opening a reminder while the original turn runs keeps the turn, its reply destination and the new navigation independent', async () => {
+  const f = fixture();
+  await f.sequence(['2','1','1','3']);
+  const started = Promise.withResolvers(), finished = Promise.withResolvers();
+  const running = [];
+  f.local.api.sendTurn = async (id, text) => {
+    running.push([id,text]);
+    started.resolve();
+    return finished.promise;
+  };
+  const background = f.send('原对话的任务');
+  await started.promise;
+  try {
+    const progress = await f.send('1', 'test', reminder());
+    assert.match(progress, /远程任务/);
+    assert.equal(f.sessions.get('test').stack.at(-1).connectionId, 'remote');
+  } finally { finished.resolve('后台原任务已完成。'); }
+  assert.match(await background, /Codex 回复 · 本机 \/ 本地项目 \/ 本地任务[\s\S]*后台原任务已完成/);
+  assert.equal(f.sessions.get('test').stack.at(-1).connectionId, 'remote');
+  assert.deepEqual(running, [['t','原对话的任务']]);
+  assert.deepEqual(f.remote.writes, []);
+  await f.send('0');
+  assert.equal(f.sessions.get('test').stack.at(-1).screen, 'talk');
+});
+
+test('an archived or moved reminder target, a replaced host in flight and a removed open project all return to the original menu', async () => {
+  const reads = [], results = [];
+  const f = fixture(() => 'pc', {onTurnRead:(_s,turn)=>reads.push(turn),
+    onCompletionActionHandled:(_s,_a,why)=>results.push(why)});
+  await f.sequence(['2','1','1','3']);
+  const original = structuredClone(f.sessions.get('test'));
+  const action = reminder();
+  assert.match(await f.send('1', 'test', reminder('pc', {projectKey:'project:former'})), /已移除、归档或不可用[\s\S]*对话交互/);
+  assert.match(await f.send('1', 'test', reminder('pc', {threadId:'archived'})), /已移除、归档或不可用/);
+  assert.match(await f.send('1', 'test', reminder('pc', {connectionId:'gone'})), /已移除、归档或不可用/);
+  const read = f.remote.api.getThread;
+  f.remote.api.getThread = async (...args) => {
+    f.connections[1].revision = 'replaced';
+    return read(...args);
+  };
+  Object.assign(f.remote.turns.at(-1), {status:'completed',assistantText:'私有远端内容'});
+  assert.doesNotMatch(await f.send('1', 'test', action), /私有远端内容/);
+  assert.deepEqual(f.sessions.get('test'), original);
+  assert.deepEqual(reads, []);
+  assert.deepEqual(results, Array(4).fill('unavailable'));
+  f.remote.api.getThread = read;
+  await f.send('1', 'test', action);
+  await f.send('3');
+  f.remote.projects.length = 0;
+  assert.match(await f.send('不要写到已删除的项目'), /提醒中的连接、项目或对话已不可用[\s\S]*本地任务/);
+  assert.deepEqual(f.sessions.get('test'), original);
+  assert.deepEqual(f.remote.writes, []);
+});
 
 test('a chat can query, enable and disable its own completion reminders without changing its selected menu or sending a prompt', async () => {
   const subscriptions = new Map();

@@ -21,13 +21,17 @@ async function* pages(request, method, params, signal) {
 }
 
 async function completedOnThread(request, thread, receipt, window) {
-  const { since, until, signal } = window;
+  const { until, signal, inventorySince } = window;
   const first = receipt?.firstUnread;
   // The list receipt already covers every turn, even on an unloaded remote chat.
   if (first == null && typeof receipt?.revision === 'string' && receipt.revision.trim()) return [];
   const boundary = first?.type === 'turn' && first.turnId;
   const knownUnread = first?.type === 'threadStart' ? true : null;
+  // Older hosts have no native read cursor. Limit their fallback inventory to
+  // the interval during which this proxy could actually observe work.
+  const since = inventorySince !== undefined && !boundary && !knownUnread ? inventorySince : window.since;
   let foundBoundary = false;
+  let boundarySecond;
   const events = [];
   const seen = new Set();
   for await (const page of pages(request, 'thread/turns/list', {
@@ -47,7 +51,10 @@ async function completedOnThread(request, thread, receipt, window) {
       // A read receipt identifies a transcript position. Its boundary turn and
       // all later turns are unread, even when they share a completion timestamp.
       const nativeUnread = boundary ? !foundBoundary : knownUnread;
-      if (turn.id === boundary) foundBoundary = true;
+      if (turn.id === boundary) {
+        foundBoundary = true;
+        boundarySecond = turn.completedAt ?? turn.startedAt;
+      }
       const completedAt = appServerMilliseconds(turn.completedAt);
       if (completedAt === null) continue;
       if (completedAt < since) pastWindow = true;
@@ -55,6 +62,10 @@ async function completedOnThread(request, thread, receipt, window) {
       events.push({ threadId: thread.id, turnId: turn.id, title: thread.title, cwd: thread.cwd,
         projectId: thread.projectId, standalone: Boolean(thread.standalone), completedAt, nativeUnread });
     }
+    // Keep any same-second predecessors to preserve orderAtTime at the cursor.
+    const lastSecond = page.data.at(-1)?.completedAt;
+    if (inventorySince !== undefined && Number.isSafeInteger(boundarySecond) &&
+        Number.isSafeInteger(lastSecond) && lastSecond < boundarySecond) break;
     if (pastWindow && (!boundary || foundBoundary || !events.length)) break;
   }
   // Native timestamps have one-second precision. Count from the oldest
@@ -91,6 +102,9 @@ export async function scanCompletions(request, listParams, selectThread, window 
           continue;
         }
         if (seen.has(raw.id)) continue;
+        const first = page.readStates?.[raw.id]?.firstUnread;
+        if (window.inventorySince !== undefined && updated !== null && updated < Math.floor(window.inventorySince / 1000) * 1000 &&
+            first?.type !== 'turn' && first?.type !== 'threadStart') continue;
         const thread = selectThread(raw);
         if (!thread || thread.status === 'active' || thread.status === 'systemError') continue;
         seen.add(thread.id);

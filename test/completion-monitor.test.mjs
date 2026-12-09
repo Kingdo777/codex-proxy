@@ -63,14 +63,15 @@ test('the normal heartbeat polls each host once for all recipients every five mi
   assert.deepEqual(inbox('a'),[]);
   t.mock.timers.tick(1000);
   await new Promise(resolve=>setImmediate(resolve));
-  assert.equal(local.windows.length,2);
+  assert.deepEqual(local.windows.slice(1),[[start,start+5*minute],[0,start+5*minute]]);
   assert.equal(inbox('a').length,1);
   assert.equal(inbox('b').length,1);
 });
 
-test('each host poll groups newly completed turns, excludes earlier and natively read tasks and never replays a turn ID', async t => {
+test('only fresh results trigger a digest, which includes older unread chats and groups each chat once', async t => {
   const local = host('local','Study',[
-    event('Already old','past',-1), event('Viewed in Codex','read',3,{nativeUnread:false}),
+    event('Already old','past',-1), event('Legacy old','unknown',-1,{nativeUnread:null}),
+    event('Viewed in Codex','read',3,{nativeUnread:false}),
     event('Report','one',2), event('Report','two',4,{nativeUnread:null}),
   ]);
   const {store,worker,enable,inbox} = await setup(t,[local]);
@@ -81,14 +82,20 @@ test('each host poll groups newly completed turns, excludes earlier and natively
   assert.equal(inbox('chat').length,1);
   assert.match(message.text,/Study/);
   assert.match(message.text,/Report/);
-  assert.doesNotMatch(message.text,/Already old|Viewed in Codex/);
+  assert.match(message.text,/`1` Report/);
+  assert.match(message.text,/`2` Already old/);
+  assert.match(message.text,/`3` 忽略/);
+  assert.doesNotMatch(message.text,/Legacy old|Viewed in Codex/);
   assert.equal(message.scene,'mobile');
 
   await worker.scanCompletions(start+6*minute);
   assert.equal(inbox('chat').length,1);
+  assert.equal(local.windows.filter(([since]) => since === 0).length,1);
+  local.events[0].nativeUnread=false;
   local.events.push(event('Report','three',7));
   await worker.scanCompletions(start+8*minute);
   assert.equal(inbox('chat').length,2);
+  assert.doesNotMatch(inbox('chat')[1].text,/Already old/);
   await worker.scanCompletions(start+9*minute);
   assert.equal(inbox('chat').length,2);
 });
@@ -105,17 +112,15 @@ test('a fallback read belongs to the viewing account and session; real office re
   enable(SIMULATOR_ACCOUNT,'another-session');
   store.markCompletionSeen(SIMULATOR_ACCOUNT,'same-session',{...current,connectionId:'local'});
   await worker.scanCompletions(start+5*minute);
-  assert.deepEqual([inbox('same-session').length,inbox('another-session').length],[1,2]);
+  assert.deepEqual([inbox('same-session').length,inbox('another-session').length],[1,1]);
   assert.match(inbox('same-session')[0].text,/Remote project/);
   assert.doesNotMatch(inbox('same-session')[0].text,/Local project/);
-  assert.equal(local.windows.length,1);
-  assert.equal(remote.windows.length,1);
-  for (let i = 0; i < 2; i++) {
-    const [reply] = store.dueReplies(office,4);
-    assert.equal(reply.sessionId,'same-session');
-    await worker.sendReply(store.settings(),reply);
-  }
-  assert.equal(delivered.length,2);
+  assert.equal(local.windows.length,2);
+  assert.equal(remote.windows.length,2);
+  const [reply] = store.dueReplies(office,4);
+  assert.equal(reply.sessionId,'same-session');
+  await worker.sendReply(store.settings(),reply);
+  assert.equal(delivered.length,1);
   assert.ok(delivered.some(m=>m.text.includes('Local project') && m.text.includes('Review')));
   assert.ok(delivered.some(m=>m.text.includes('Remote project') && m.text.includes('Remote review')));
   assert.deepEqual(store.dueReplies(office,4),[]);
@@ -125,7 +130,7 @@ test('a fallback read belongs to the viewing account and session; real office re
   local.events.push(event('New work','next',7));
   await worker.scanCompletions(start+8*minute);
   assert.equal(inbox('same-session').length,1);
-  assert.equal(inbox('another-session').length,3);
+  assert.equal(inbox('another-session').length,2);
   assert.deepEqual(store.dueReplies(office,4),[]);
   assert.deepEqual(store.dueReplies(store.activeOfficeAccount(),4),[]);
 });

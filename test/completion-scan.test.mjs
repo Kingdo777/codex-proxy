@@ -71,6 +71,21 @@ test('scans fresh native receipts by transcript position over paged threads and 
   assert.deepEqual(calls.filter(([method])=>method==='thread/turns/list').map(([,id])=>id),['other']);
 });
 
+test('the full inventory includes old native unread positions and skips legacy history from before enablement', async () => {
+  const client = wire(new CodexClient(), (method, {threadId,cursor}) => {
+    if (method === 'thread/list') return page([thread('legacyNew'),thread('nativeOld',{updatedAt:7}),
+      thread('legacyOld',{updatedAt:5}),thread('nativeRead',{updatedAt:4})],null,
+      {readStates:{nativeOld:{revision:'1',firstUnread:{type:'turn',turnId:'boundary'}},nativeRead:{revision:'2'}}});
+    assert.equal(cursor,null,'older pages cannot add unread positions');
+    if (threadId === 'nativeOld') return page([turn('recent',7),turn('boundary',6),turn('seen',5)],'past-boundary');
+    assert.equal(threadId,'legacyNew');
+    return page([turn('new',12),turn('before-enabled',4)]);
+  });
+  const events=await client.scanCompletedTurns({since:0,until:20_000,inventorySince:10_000});
+  assert.deepEqual(events.filter(e=>e.nativeUnread!==false).map(e=>[e.turnId,e.nativeUnread]),
+    [['boundary',true],['recent',true],['new',null]]);
+});
+
 test('same-second ordinals follow transcript order across pages and stay stable when another turn completes', async () => {
   let appended = false;
   const client = wire(new CodexClient(), (method,{cursor}) => {

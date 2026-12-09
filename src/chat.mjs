@@ -1,4 +1,5 @@
 import { closeCodeFence, completedReadPosition, contextDetails, loadRecentChats, loadWorkspace, markdownLabel, projectStatus, readHistory, statusOf, threadHeading, threadStatus, titleOf } from './chat-data.mjs';
+import { formatCompletionDigest } from './completion-menu.mjs';
 export { loadWorkspace } from './chat-data.mjs';
 
 const PAGE_SIZE = 8;
@@ -40,6 +41,11 @@ const aliases = new Map(Object.entries({
   选择对话: 'chat', 状态: 'status', 进展: 'status', 记录: 'history', 模型: 'models', 查看模型: 'models', 切换模型: 'models', '查看/切换模型': 'models', 选择模型: 'model',
 }));
 const notificationCommands = new Map([['开启提醒','on'], ['关闭提醒','off'], ['查看提醒',''], ['提醒状态','']]);
+
+export function isCompletionNumber(text) {
+  const input = text.trim();
+  return /^\d+$/.test(input) && input !== '0' && input !== '00';
+}
 
 export function parseMessage(text) {
   const trimmed = text.trim();
@@ -234,6 +240,8 @@ function prefixBody(prefix, reply) {
 
 async function describeConversation(codex, state, frame, showProgress = false) {
   const thread = await getClient(codex, frame).getThread(frame.thread.id, { limit: 1, includeContextUsage:false });
+  if (frame.completionDetail && thread.id !== frame.thread.id) throw new Error('提醒中的对话身份已变更。');
+  if (frame.completionDetail && thread.title) frame.thread = {...frame.thread, title:thread.title};
   const latest = thread.turns?.at(-1);
   frame.info = { model:thread.model, status:thread.status?.type ?? thread.status,
     lastTurnStatus:latest?.status ?? thread.lastTurnStatus,
@@ -388,7 +396,7 @@ async function describe(codex, state, f) {
         setConversationOptions(f);
         return '**' + threadHeading({ ...f.thread, lastTurnStatus:'empty' }) + '**\n\n---\n\n发送第一条消息开始对话。';
       }
-      return describeConversation(codex, state, f);
+      return describeConversation(codex, state, f, f.completionDetail === true);
     }
     case 'rename':
       f.heading = '重命名对话';
@@ -446,6 +454,35 @@ async function open(codex, state, screen, changes = {}, replace = false) {
   if (replace) state.stack.pop();
   state.stack.push(f);
   return body;
+}
+
+function originalMenuNotice(state, message) {
+  const frame = top(state);
+  const name = frame.thread?.title ? '「' + titleOf(frame.thread) + '」的' : '';
+  return message + '已返回' + name + '「' + markdownLabel(frame.heading) + '」。';
+}
+
+async function openCompletion(connections, state, action, defaultScene) {
+  const codex = menuRequest(connections, state, defaultScene);
+  const host = codex.listConnections().find(h => h.id === action.connectionId);
+  if (!host || host.unavailableReason || !action.threadId) return null;
+  const revision = host.revision;
+  const client = codex.forConnection(host.id);
+  let project = null;
+  if (action.projectKey) {
+    const projects = await loadWorkspace(client, {includedThreadIds:[action.threadId], includeTurnStatus:false});
+    const match = projects.find(p => p.key === action.projectKey && p.threads.some(t => t.id === action.threadId));
+    if (!match) return null;
+    project = {key:match.key, name:match.name};
+  } else if (!await visibleThread(client, action.threadId)) return null;
+  // Keep the same client for membership validation and the detail read if the
+  // connection registry is refreshed between the two asynchronous operations.
+  const reply = await open({...codex, forConnection:() => client}, state, 'detail', {completionDetail:true, mode:'view', connectionId:host.id,
+    host:host.name, project, thread:{id:action.threadId, title:action.title}});
+  // Revisions identify a live connection only for this process and lookup.
+  const hosts = await (connections.listConnections?.() ?? codex.listConnections());
+  if (!hosts.some(h => h.id === action.connectionId && h.revision === revision && !h.unavailableReason)) return null;
+  return reply;
 }
 
 async function refreshAfterCreate(codex, state, frame, createdThread) {
@@ -530,8 +567,16 @@ async function refreshScene(codex, state) {
 async function reconcileMenu(codex, state) {
   const f = top(state);
   if (f.screen === 'scene') return;
+  const completionRoot = f.thread ? state.stack.findLastIndex(frame => frame.completionDetail &&
+    frame.connectionId === f.connectionId && frame.thread?.id === f.thread.id) : -1;
+  const restoreCompletionOrigin = () => {
+    state.stack.splice(completionRoot);
+    codex.restoredCompletionOrigin = true;
+    return originalMenuNotice(state, '提醒中的连接、项目或对话已不可用。');
+  };
   const hosts = codex.listConnections();
   if (f.connectionId !== 'local' && !hosts.some(host => host.id === f.connectionId)) {
+    if (completionRoot > 0) return restoreCompletionOrigin();
     while (state.stack.length > 1 && top(state).connectionId !== 'local') state.stack.pop();
     const parent = top(state);
     if (parent.screen === 'recent') return '原连接已移除。\n\n' + await open(codex, state, 'recent', { page:parent.page }, true);
@@ -564,6 +609,7 @@ async function reconcileMenu(codex, state) {
     }
   }
   if (f.thread && !f.project && !await visibleThread(getClient(codex, f), f.thread.id)) {
+    if (completionRoot > 0) return restoreCompletionOrigin();
     while (state.stack.length > 1 && top(state).screen !== 'recent') state.stack.pop();
     return '这条对话已不在可见列表中。\n\n' + await open(codex, state, 'recent', {
       mode:'view', page:top(state).page || 1, project:null, thread:null,
@@ -576,6 +622,7 @@ async function reconcileMenu(codex, state) {
   const missingOption = f.screen === 'projects' && f.options.some(o =>
     o.action === 'project' && !byKey.has(o.value.key));
   if ((f.project && !project) || missingOption) {
+    if (completionRoot > 0) return restoreCompletionOrigin();
     while (state.stack.length > 1 && top(state).project) state.stack.pop();
     const scope = { project: null, thread: null, mode: top(state).mode === 'create' ? 'create' : 'view', connectionId: f.connectionId, host: f.host };
     const body = await open(codex, state, 'projects', scope, top(state).screen === 'projects');
@@ -595,6 +642,7 @@ async function reconcileMenu(codex, state) {
   const changedChoices = ['threads','projectStatus'].includes(f.screen) && f.options.some(o =>
     (o.action === 'thread' && !threadIds.has(o.value.id)) || o.action === 'newThread');
   if (missingThread || changedChoices) {
+    if (completionRoot > 0) return restoreCompletionOrigin();
     while (state.stack.length > 1 && top(state).thread) state.stack.pop();
     const screen = top(state).screen === 'projectStatus' ? 'projectStatus' : 'threads';
     const body = await open(codex, state, screen, { project: f.project, thread: null }, top(state).screen === screen);
@@ -699,9 +747,12 @@ async function command(codex, state, { command, arg }) {
     const body = back(state);
     const refreshed = await reconcileMenu(codex, state);
     if (refreshed) return refreshed;
+    if (f.completionDetail) return body;
     const current = top(state);
     if (current.screen === 'recent') return open(codex, state, 'recent', { page:current.page }, true);
-    if (isConversation(current)) return open(codex, state, current.screen, {fresh:current.fresh, info:current.info}, true);
+    if (isConversation(current)) return open(codex, state, current.screen, {
+      fresh:current.fresh, info:current.info, completionDetail:current.completionDetail,
+    }, true);
     return await refreshScene(codex, state) || body;
   }
   if (command === 'interact' && !arg && f.screen === 'detail') return act(codex, state, option('continue'));
@@ -772,18 +823,12 @@ async function notificationReply(configure, sessionId, arg) {
 }
 
 export function createChatHandler({ codex: connections, getSession, saveSession, send, sendProgress, runPrompt,
-  getDefaultScene = () => 'pc', completionNotifications, onTurnRead }) {
-  return async ({ sessionId, text }) => {
+  getDefaultScene = () => 'pc', completionNotifications, onTurnRead, onCompletionActionHandled, completionAction:defaultAction }) {
+  return async ({ sessionId, text, completionAction = defaultAction }) => {
     const stored = await getSession(sessionId);
     const state = restore(stored);
     const defaultScene = await getDefaultScene();
     let parsed = parseMessage(text);
-    if (parsed.command === 'notify') {
-      const reply = await notificationReply(completionNotifications, sessionId, parsed.arg);
-      await send(sessionId, withMenu(reply, state, defaultScene), effectiveScene(state, defaultScene));
-      return;
-    }
-    const codex = menuRequest(connections, state, defaultScene);
     const deliver = async (sender, body, menu, fallback, options) => {
       const scene = effectiveScene(menu, fallback);
       const message = typeof body === 'function' ? body(scene) : body;
@@ -792,6 +837,52 @@ export function createChatHandler({ codex: connections, getSession, saveSession,
       else await sender(sessionId, formatted, scene);
       if (message?.read) await onTurnRead?.(sessionId, message.read);
     };
+    if (completionAction) {
+      const handled = result => onCompletionActionHandled?.(sessionId, completionAction, result);
+      // Preserve the posted order. A reminder saved by an older version has one item.
+      const items = completionAction.items ?? [completionAction];
+      const input = text.trim();
+      const numbered = isCompletionNumber(input);
+      const number = numbered && /^[1-9]\d*$/.test(input) ? Number(input) : 0;
+      if ((parsed.command === 'shortcuts' && !parsed.arg) || (numbered && (number < 1 || number > items.length + 1))) {
+        const scene = completionAction.scene ?? effectiveScene(state, defaultScene);
+        const message = completionAction.text || formatCompletionDigest(items, scene);
+        await send(sessionId, message, scene);
+        return;
+      }
+      if (number === items.length + 1) {
+        await handled('ignored');
+        await deliver(send, originalMenuNotice(state, '已忽略本次提醒清单。'), state, defaultScene, {showShortcuts:true});
+        return;
+      }
+      if (number > 0) {
+        const candidate = structuredClone(state);
+        let reply, failure = '提醒中的连接、项目或对话已移除、归档或不可用。';
+        try {
+          if (stored && stored.menuVersion !== MENU_VERSION) {
+            await restoreSelectedThread(menuRequest(connections, candidate, defaultScene), candidate, stored).catch(() => false);
+          }
+          reply = await openCompletion(connections, candidate, items[number - 1], defaultScene);
+        } catch { failure = '暂时无法读取提醒中的连接或对话。'; }
+        if (!reply) {
+          await handled('unavailable');
+          await deliver(send, originalMenuNotice(state, failure), state, defaultScene, {showShortcuts:true});
+          return;
+        }
+        await saveSession(sessionId, candidate);
+        await handled('opened');
+        await deliver(send, reply, candidate, defaultScene);
+        return;
+      }
+      // Release the old numbers before a normal prompt releases its session's input queue.
+      await handled('superseded');
+    }
+    if (parsed.command === 'notify') {
+      const reply = await notificationReply(completionNotifications, sessionId, parsed.arg);
+      await deliver(send, reply, state, defaultScene);
+      return;
+    }
+    const codex = menuRequest(connections, state, defaultScene);
     const primary = codex.listConnections?.().find(conn => conn.id === 'local');
     if (primary) state.stack[0].host = primary.name;
     if (stored && stored.menuVersion !== MENU_VERSION) {
@@ -897,7 +988,8 @@ export function createChatHandler({ codex: connections, getSession, saveSession,
     }
     if (!turnStarted) {
       if (reply === invalid) reply = await refreshScene(codex, state).catch(() => null) || savedBody(top(state)) || invalid;
-      else if (!showShortcuts && top(state).mode === 'view' && !(f.screen === 'scene' && f !== top(state))) rememberBody(top(state), reply);
+      else if (!showShortcuts && !codex.restoredCompletionOrigin && top(state).mode === 'view' &&
+          !(f.screen === 'scene' && f !== top(state))) rememberBody(top(state), reply);
       await saveSession(sessionId, state);
     }
     const menu = turnStarted ? restore(await currentMenu()) : state;

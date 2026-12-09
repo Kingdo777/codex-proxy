@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { chmodSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { formatCompletionDigest, withCompletionChoices } from './completion-menu.mjs';
 
 // Office account keys are JSON arrays. The local simulator has a separate namespace.
 export const SIMULATOR_ACCOUNT = 'local-simulator';
@@ -24,6 +25,33 @@ function validCompletion(event) {
 
 function completionOrder(event) {
   return Number.isSafeInteger(event.orderAtTime) && event.orderAtTime >= 0 ? event.orderAtTime : null;
+}
+
+export function completionEventKey({connectionId,threadId,turnId}) {
+  return JSON.stringify([connectionId,threadId,turnId]);
+}
+
+function coveredByRead(cutoff, event) {
+  if (!cutoff) return false;
+  if (event.completedAt !== cutoff.completedAt) return event.completedAt < cutoff.completedAt;
+  const order = completionOrder(event);
+  return order !== null && cutoff.orderAtTime !== null && order < cutoff.orderAtTime;
+}
+
+function inventoryGroups(items) {
+  const groups = new Map();
+  for (const {events, ...item} of items) {
+    const key = JSON.stringify([item.connectionId,item.threadId]);
+    if (!groups.has(key)) groups.set(key,{item, turns:new Map()});
+    const group = groups.get(key);
+    for (const source of events || []) {
+      const event = {connectionId:item.connectionId,threadId:item.threadId,...source};
+      if (!validCompletion(event) || event.connectionId !== item.connectionId || event.threadId !== item.threadId ||
+          !Number.isSafeInteger(event.completedAt) || event.completedAt < 0) continue;
+      if (group.turns.get(event.turnId)?.nativeUnread !== false) group.turns.set(event.turnId,event);
+    }
+  }
+  return groups.values();
 }
 
 export class Store {
@@ -65,7 +93,7 @@ export class Store {
       );
       CREATE TABLE IF NOT EXISTS inbox (
         id INTEGER PRIMARY KEY, account TEXT NOT NULL, sessionId TEXT NOT NULL,
-        text TEXT NOT NULL, running INTEGER NOT NULL DEFAULT 0
+        text TEXT NOT NULL, running INTEGER NOT NULL DEFAULT 0, completionActionId INTEGER
       );
       CREATE TABLE IF NOT EXISTS simulator_messages (
         id INTEGER PRIMARY KEY, sessionId TEXT NOT NULL,
@@ -76,6 +104,13 @@ export class Store {
         subscriptionId INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL, sessionId TEXT NOT NULL,
         enabledAt INTEGER NOT NULL, UNIQUE(account,sessionId)
       );
+      CREATE TABLE IF NOT EXISTS completion_actions (
+        id INTEGER PRIMARY KEY, account TEXT NOT NULL, sessionId TEXT NOT NULL, choice TEXT NOT NULL,
+        text TEXT NOT NULL, scene TEXT NOT NULL, phase TEXT NOT NULL CHECK(phase IN ('sending','active')),
+        members TEXT, issued INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS completion_action_session ON completion_actions(account,sessionId);
+      CREATE UNIQUE INDEX IF NOT EXISTS completion_active_session ON completion_actions(account,sessionId) WHERE phase='active';
       CREATE TABLE IF NOT EXISTS completion_binding_decisions (
         account TEXT PRIMARY KEY
       );
@@ -119,6 +154,9 @@ export class Store {
     if (!this.db.prepare('PRAGMA table_info(completion_receipts)').all().some(column => column.name === 'orderAtTime')) {
       this.db.exec('ALTER TABLE completion_receipts ADD COLUMN orderAtTime INTEGER');
     }
+    if (!this.db.prepare('PRAGMA table_info(inbox)').all().some(column => column.name === 'completionActionId')) {
+      this.db.exec('ALTER TABLE inbox ADD COLUMN completionActionId INTEGER');
+    }
     this.db.prepare('INSERT OR IGNORE INTO settings(id,secret) VALUES(1,?)').run(randomBytes(32).toString('hex'));
     this.transaction(() => this.bindSoleOfficeSession(this.activeOfficeAccount()));
   }
@@ -144,6 +182,7 @@ export class Store {
       if (changed) {
         const previous = accountKey(before);
         this.db.prepare('DELETE FROM completion_targets WHERE account=?').run(previous);
+        this.db.prepare('DELETE FROM completion_actions WHERE account=?').run(previous);
         this.db.prepare('DELETE FROM outbox WHERE account=? AND completionId IS NOT NULL').run(previous);
       }
       this.bindSoleOfficeSession(this.activeOfficeAccount());
@@ -192,6 +231,7 @@ export class Store {
           ON CONFLICT(account,sessionId) DO NOTHING`).run(account,sessionId,now);
       } else {
         this.db.prepare('DELETE FROM completion_targets WHERE account=? AND sessionId=?').run(account,sessionId);
+        this.db.prepare('DELETE FROM completion_actions WHERE account=? AND sessionId=?').run(account,sessionId);
         this.db.prepare('DELETE FROM outbox WHERE account=? AND sessionId=? AND completionId IS NOT NULL').run(account,sessionId);
       }
       return enabled;
@@ -215,17 +255,67 @@ export class Store {
         event.completedAt ?? null, completionOrder(event), Number(seen), Number(seen && event.readThrough === true))?.id;
   }
 
+  activeCompletion(account, sessionId) {
+    const row = this.db.prepare("SELECT id,choice,text,scene FROM completion_actions WHERE account=? AND sessionId=? AND phase='active'")
+      .get(account,sessionId);
+    return row ? { ...JSON.parse(row.choice), id:row.id, text:row.text, scene:row.scene } : null;
+  }
+
+  completionForJob(job) {
+    if (!job.completionActionId) return null;
+    const active = this.activeCompletion(job.account,job.sessionId);
+    return active?.id === job.completionActionId ? active : null;
+  }
+
+  // The previous card keeps its numeric choices until the new one has been
+  // fully delivered. A canceled or pre-upgrade outbox row has no action.
+  activateCompletion(account, sessionId, id) {
+    if (!this.db.prepare("SELECT 1 FROM completion_actions WHERE id=? AND account=? AND sessionId=? AND phase='sending'")
+      .get(id,account,sessionId)) return;
+    this.db.prepare("DELETE FROM completion_actions WHERE account=? AND sessionId=? AND phase='active'").run(account,sessionId);
+    this.db.prepare("UPDATE completion_actions SET phase='active' WHERE id=?").run(id);
+  }
+
+  consumeCompletion(job, id) {
+    const removed = this.db.prepare(`DELETE FROM completion_actions WHERE id=? AND account=? AND sessionId=? AND phase='active'
+      AND EXISTS (SELECT 1 FROM inbox WHERE id=? AND account=? AND sessionId=? AND completionActionId=?)`)
+      .run(id,job.account,job.sessionId,job.id,job.account,job.sessionId,id);
+    return Boolean(removed.changes);
+  }
+
   cancelReadDeliveries(account, sessionId) {
     this.db.prepare(`DELETE FROM outbox WHERE account=? AND sessionId=? AND completionId IS NOT NULL
       AND NOT EXISTS (SELECT 1 FROM completion_receipts WHERE deliveryId=outbox.completionId AND seen=0)`)
       .run(account, sessionId);
+    this.db.prepare(`DELETE FROM completion_actions WHERE account=? AND sessionId=? AND phase='sending'
+      AND NOT EXISTS (SELECT 1 FROM completion_receipts WHERE deliveryId=completion_actions.id AND seen=0)`).run(account,sessionId);
+    // Once a network attempt starts, keep the numbering that may already
+    // be on screen, including across retries and 413 splits.
+    const pending = this.db.prepare(`SELECT id,choice,members,scene FROM completion_actions WHERE account=? AND sessionId=?
+      AND phase='sending' AND issued=0 AND members IS NOT NULL`).all(account,sessionId);
+    const selectUnread = this.db.prepare('SELECT id FROM completion_receipts WHERE seen=0 AND id IN (SELECT value FROM json_each(?))');
+    for (const row of pending) {
+      const {items} = JSON.parse(row.choice);
+      const members = JSON.parse(row.members);
+      const unread = new Set(selectUnread.all(JSON.stringify(members.flat())).map(r=>r.id));
+      const keep = members.map(ids=>ids.some(id=>unread.has(id)));
+      if (keep.every(Boolean)) continue;
+      const remaining = items.filter((_,i)=>keep[i]);
+      const text = formatCompletionDigest(remaining,row.scene);
+      this.db.prepare('UPDATE completion_actions SET choice=?,members=?,text=? WHERE id=?').run(
+        JSON.stringify({items:remaining}),JSON.stringify(members.filter((_,i)=>keep[i])),text,row.id);
+      this.db.prepare('UPDATE outbox SET text=? WHERE completionId=?').run(text,row.id);
+    }
   }
 
-  applyReadThrough(account, sessionId, connectionId, threadId) {
-    const scope = [account, sessionId, connectionId, threadId];
-    const cutoff = this.db.prepare(`SELECT completedAt,orderAtTime FROM completion_receipts WHERE account=? AND sessionId=?
+  readPosition(...scope) {
+    return this.db.prepare(`SELECT completedAt,orderAtTime FROM completion_receipts WHERE account=? AND sessionId=?
       AND connectionId=? AND threadId=? AND readThrough=1 AND completedAt IS NOT NULL
       ORDER BY completedAt DESC, orderAtTime DESC LIMIT 1`).get(...scope);
+  }
+
+  applyReadThrough(...scope) {
+    const cutoff = this.readPosition(...scope);
     if (cutoff) {
       // SQL row comparison settles ties only when both native orders are known.
       this.db.prepare(`UPDATE completion_receipts SET seen=1 WHERE account=? AND sessionId=? AND connectionId=?
@@ -234,46 +324,101 @@ export class Store {
     return cutoff;
   }
 
+  // Older callers queue ordinary single-thread notices without interactive choices.
   enqueueCompletion(target, events, text, scene) {
     const batch = Array.isArray(events) ? events : [events];
-    if (!Number.isSafeInteger(target?.subscriptionId) || !batch.length) return false;
+    if (!batch.length) return false;
     const first = batch[0];
-    if (!batch.every(event => validCompletion(event) && Number.isSafeInteger(event.completedAt) && event.completedAt >= 0
-      && event.connectionId === first.connectionId && event.threadId === first.threadId)) return false;
+    if (!batch.every(event => validCompletion(event) && Number.isSafeInteger(event.completedAt) && event.completedAt >= 0 &&
+        event.connectionId === first.connectionId && event.threadId === first.threadId)) return false;
+    return this.enqueueCompletionDigest(target,[{connectionId:first.connectionId,threadId:first.threadId,events:batch}],
+      new Set(batch.map(completionEventKey)),()=>text,scene,false);
+  }
+
+  currentCompletionTarget(target) {
+    if (!Number.isSafeInteger(target?.subscriptionId)) return null;
+    const {account,sessionId,subscriptionId} = target;
+    if (account !== SIMULATOR_ACCOUNT && account !== this.activeOfficeAccount()) return null;
+    return this.db.prepare('SELECT enabledAt FROM completion_targets WHERE account=? AND sessionId=? AND subscriptionId=?')
+      .get(account,sessionId,subscriptionId);
+  }
+
+  hasFreshCompletion(target, events) {
+    const current = this.currentCompletionTarget(target);
+    if (!current) return false;
+    const find = this.db.prepare('SELECT 1 FROM completion_receipts WHERE account=? AND sessionId=? AND connectionId=? AND threadId=? AND turnId=?');
+    const positions = new Map();
+    for (const event of events) {
+      if (!validCompletion(event) || event.nativeUnread === false || !Number.isSafeInteger(event.completedAt) ||
+          event.completedAt < current.enabledAt) continue;
+      const scope = [target.account,target.sessionId,event.connectionId,event.threadId];
+      if (find.get(...scope,event.turnId)) continue;
+      const key = JSON.stringify([event.connectionId,event.threadId]);
+      if (!positions.has(key)) positions.set(key,this.readPosition(...scope));
+      if (!coveredByRead(positions.get(key),event)) return true;
+    }
+    return false;
+  }
+
+  enqueueCompletionDigest(target, items, freshKeys, format, scene = this.defaultScene(), actionable = true) {
     return this.transaction(() => {
-      const {account, sessionId, subscriptionId} = target;
-      if (account !== SIMULATOR_ACCOUNT && account !== this.activeOfficeAccount()) return false;
-      const current = this.db.prepare(`SELECT enabledAt FROM completion_targets WHERE account=? AND sessionId=?
-        AND subscriptionId=?`).get(account, sessionId, subscriptionId);
+      const current = this.currentCompletionTarget(target);
       if (!current) return false;
-      const scope = [account, sessionId, first.connectionId, first.threadId];
+      const {account,sessionId} = target;
       const fillPosition = this.db.prepare(`UPDATE completion_receipts SET completedAt=coalesce(completedAt,?),
         orderAtTime=coalesce(orderAtTime,?) WHERE account=? AND sessionId=? AND connectionId=? AND threadId=? AND turnId=?
         AND (completedAt IS NULL OR (orderAtTime IS NULL AND ? IS NOT NULL))`);
-      let learnedPosition = false;
-      for (const event of batch) {
-        const order = completionOrder(event);
-        if (fillPosition.run(event.completedAt, order, ...scope, event.turnId, order).changes) learnedPosition = true;
-      }
-      const cutoff = this.applyReadThrough(...scope);
-      if (learnedPosition) this.cancelReadDeliveries(account, sessionId);
-      let deliveryId;
-      for (const event of batch) {
-        if (event.completedAt < current.enabledAt) continue;
-        if (cutoff && event.completedAt < cutoff.completedAt) continue;
-        const order = completionOrder(event);
-        if (cutoff && event.completedAt === cutoff.completedAt && order !== null && cutoff.orderAtTime !== null
-            && order < cutoff.orderAtTime) {
-          this.claimCompletion(account, sessionId, event, true);
-          continue;
+      const receipts = this.db.prepare(`SELECT id,turnId,seen,readThrough FROM completion_receipts
+        WHERE account=? AND sessionId=? AND connectionId=? AND threadId=? AND turnId IN (SELECT value FROM json_each(?))`);
+      const snapshot = [];
+      let hasTrigger = false;
+      for (const {item, turns} of inventoryGroups(items)) {
+        const scope = [account,sessionId,item.connectionId,item.threadId];
+        const prior = new Map(receipts.all(...scope,JSON.stringify([...turns.keys()])).map(row=>[row.turnId,row]));
+        let learned = false;
+        for (const event of turns.values()) {
+          if (!prior.get(event.turnId)?.readThrough) continue;
+          const order = completionOrder(event);
+          if (fillPosition.run(event.completedAt,order,...scope,event.turnId,order).changes) learned = true;
         }
-        const id = this.claimCompletion(account, sessionId, event);
-        if (!id) continue;
-        deliveryId ??= id;
-        this.db.prepare('UPDATE completion_receipts SET deliveryId=? WHERE id=?').run(deliveryId, id);
+        const cutoff = learned ? this.applyReadThrough(...scope) : this.readPosition(...scope);
+        if (learned) this.cancelReadDeliveries(account,sessionId);
+        const unread = [];
+        for (const event of turns.values()) {
+          const old = prior.get(event.turnId);
+          if (old?.seen || event.nativeUnread === false || (event.completedAt < current.enabledAt && event.nativeUnread !== true)) continue;
+          if (coveredByRead(cutoff,event)) {
+            // Preserve the native tie order if a later legacy scan has only second precision.
+            if (event.completedAt === cutoff.completedAt && !old) this.claimCompletion(account,sessionId,event,true);
+            continue;
+          }
+          const trigger = !old && event.completedAt >= current.enabledAt && freshKeys.has(completionEventKey(event));
+          if (trigger) hasTrigger = true;
+          unread.push({event,receiptId:old?.id,trigger});
+        }
+        if (unread.length) snapshot.push({item,unread});
       }
-      if (deliveryId === undefined) return false;
-      this.addReply(target, text, scene, deliveryId);
+      if (!hasTrigger) return false;
+
+      // Only original triggers belong to this delivery. Reading those retracts
+      // an unsent message even if another, previously announced chat stays unread.
+      let deliveryId;
+      const members = snapshot.map(({unread})=>unread.map(({event,receiptId,trigger})=>{
+        const id = receiptId ?? this.claimCompletion(account,sessionId,event);
+        if (trigger) {
+          deliveryId ??= id;
+          this.db.prepare('UPDATE completion_receipts SET deliveryId=? WHERE id=?').run(deliveryId,id);
+        }
+        return id;
+      }));
+      const display = snapshot.map(row=>row.item);
+      const text = format(display,scene);
+      if (actionable) {
+        this.db.prepare(`INSERT INTO completion_actions(id,account,sessionId,choice,text,scene,phase,members)
+          VALUES(?,?,?,?,?,?,'sending',?)`).run(deliveryId,account,sessionId,JSON.stringify({items:display}),text,scene,JSON.stringify(members));
+      }
+      this.addReply(target,text,scene,deliveryId);
+      if (actionable && account === SIMULATOR_ACCOUNT) this.activateCompletion(account,sessionId,deliveryId);
       return true;
     });
   }
@@ -297,12 +442,14 @@ export class Store {
     return this.transaction(() => this.recordSeenCompletion(account, sessionId, event));
   }
 
-  enqueue(account, sessionId, text) {
-    const insert = this.db.prepare('INSERT INTO inbox(account,sessionId,text) VALUES(?,?,?)');
-    this.transaction(() => {
-      insert.run(account, sessionId, text);
+  enqueue(account, sessionId, text, expectedCompletionId) {
+    return this.transaction(() => {
+      const activeId = this.db.prepare("SELECT id FROM completion_actions WHERE account=? AND sessionId=? AND phase='active'").get(account,sessionId)?.id ?? null;
+      if (expectedCompletionId !== undefined && expectedCompletionId !== activeId) return false;
+      this.db.prepare('INSERT INTO inbox(account,sessionId,text,completionActionId) VALUES(?,?,?,?)').run(account,sessionId,text,activeId);
       if (account === SIMULATOR_ACCOUNT) this.recordSimulatorMessage(sessionId, 'user', text);
       else this.bindSoleOfficeSession(account);
+      return true;
     });
   }
 
@@ -401,19 +548,23 @@ export class Store {
     }
   }
 
-  awaitTurn(job, state) {
+  awaitTurn(job, state, consumeCompletionId) {
     // Publish the navigation state and release this session's input queue together.
     // The row remains pending until the background turn has produced its final reply.
-    this.transaction(() => {
+    return this.transaction(() => {
+      if (consumeCompletionId != null && !this.consumeCompletion(job,consumeCompletionId)) return false;
       this.saveSession(job, state);
       this.db.prepare('UPDATE inbox SET running=2 WHERE id=?').run(job.id);
+      return true;
     });
   }
 
   addReply(job, text, scene, completionId = null, readTurn = null) {
     const position = validCompletion(readTurn) ? JSON.stringify(readTurn) : null;
     if (job.account === SIMULATOR_ACCOUNT) {
-      this.recordSimulatorMessage(job.sessionId, 'assistant', text, scene ?? this.defaultScene(), position);
+      const displayScene = scene ?? this.defaultScene();
+      const active = !completionId && this.activeCompletion(job.account,job.sessionId);
+      this.recordSimulatorMessage(job.sessionId, 'assistant', active ? withCompletionChoices(text,active,displayScene) : text, displayScene, position);
     } else {
       this.db.prepare('INSERT INTO outbox(account,sessionId,text,completionId,readTurn) VALUES(?,?,?,?,?)')
         .run(job.account, job.sessionId, text, completionId, position);
@@ -432,14 +583,16 @@ export class Store {
     }
   }
 
-  finishJob(job, state, replies) {
-    this.transaction(() => {
+  finishJob(job, state, replies, consumeCompletionId) {
+    return this.transaction(() => {
+      if (consumeCompletionId != null && !this.consumeCompletion(job,consumeCompletionId)) return false;
       this.saveSession(job, state);
       for (const reply of replies) {
         if (typeof reply === 'string') this.addReply(job, reply);
         else this.addReply(job, reply.text, reply.scene, null, reply.readTurn);
       }
       this.db.prepare('DELETE FROM inbox WHERE id=?').run(job.id);
+      return true;
     });
   }
 
@@ -452,9 +605,13 @@ export class Store {
   }
 
   dueReplies(account, limit) {
-    return this.db.prepare(`SELECT o.* FROM outbox o WHERE account=? AND nextTry BETWEEN 0 AND ? AND
+    const rows = this.db.prepare(`SELECT o.* FROM outbox o WHERE account=? AND nextTry BETWEEN 0 AND ? AND
       NOT EXISTS(SELECT 1 FROM outbox p WHERE p.account=o.account AND p.sessionId=o.sessionId AND p.id<o.id AND p.nextTry>=0)
       ORDER BY id LIMIT ?`).all(account, Date.now(), limit);
+    const ids = rows.filter(row=>row.completionId).map(row=>row.completionId);
+    if (ids.length) this.db.prepare('UPDATE completion_actions SET issued=1 WHERE issued=0 AND id IN (SELECT value FROM json_each(?))')
+      .run(JSON.stringify(ids));
+    return rows;
   }
 
   replaceParts(id, parts) {
@@ -465,16 +622,21 @@ export class Store {
   delivered(reply) {
     const rest = JSON.parse(reply.remainder);
     if (rest.length) this.replaceParts(reply.id, rest);
-    else if (!reply.readTurn) this.db.prepare('DELETE FROM outbox WHERE id=?').run(reply.id);
+    else if (!reply.readTurn && !reply.completionId) this.db.prepare('DELETE FROM outbox WHERE id=?').run(reply.id);
     else this.transaction(() => {
       const removed = this.db.prepare('DELETE FROM outbox WHERE id=?').run(reply.id);
-      if (removed.changes) this.recordSeenCompletion(reply.account, reply.sessionId, JSON.parse(reply.readTurn));
+      if (!removed.changes) return;
+      if (reply.readTurn) this.recordSeenCompletion(reply.account, reply.sessionId, JSON.parse(reply.readTurn));
+      if (reply.completionId) this.activateCompletion(reply.account,reply.sessionId,reply.completionId);
     });
   }
 
   rejectReply(reply) {
     // Retain rejected content locally while allowing later replies to proceed.
-    this.db.prepare('UPDATE outbox SET nextTry=-1 WHERE id=?').run(reply.id);
+    this.transaction(() => {
+      this.db.prepare('UPDATE outbox SET nextTry=-1 WHERE id=?').run(reply.id);
+      if (reply.completionId) this.db.prepare("DELETE FROM completion_actions WHERE id=? AND phase='sending'").run(reply.completionId);
+    });
   }
 
   retry({ id, attempts }) {

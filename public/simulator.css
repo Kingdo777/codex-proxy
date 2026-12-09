@@ -63,6 +63,8 @@
 .sim-shortcuts { gap: 6px; flex-wrap: wrap; margin-bottom: 9px; }
 .sim-shortcuts button { font: inherit; font-size: 11px; color: #4d6953; border: 1px solid #d9e3d5; border-radius: 15px; background: #f4f7f1; padding: 4px 10px; }
 .sim-shortcuts button:hover { background: #e8f0e4; }
+.sim-reminder-list { max-height: min(22dvh,9rem); overflow-y: auto; overscroll-behavior: contain; padding: 2px; }
+.sim-reminder-list button { max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .sim-composer-box { border-radius: 8px; border: 1px solid #cfd8cd; padding: 8px 10px; background: #fcfdfb; }
 .sim-composer-box:focus-within { border-color: #70a980; box-shadow: 0 0 0 2px #dcebdd; }
 .sim-composer-box textarea { display: block; width: 100%; border: none; background: transparent; outline: none; resize: vertical; min-height: 42px; max-height: 18dvh; padding: 2px; font: inherit; font-size: 13px; line-height: 1.65; color: var(--ink); }

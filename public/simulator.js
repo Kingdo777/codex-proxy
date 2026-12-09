@@ -8,6 +8,7 @@ function mobileMenuExpanded(messages, previouslyExpanded) {
     const start=message.text.lastIndexOf(divider);
     if (start<0) continue;
     const footer=message.text.slice(start+divider.length);
+    if (/^\*\*(?:可输入|快捷指令) · 完成提醒 · /.test(footer)) continue;
     if (footer.startsWith('**快捷指令 · ')) return message.scene==='mobile';
     if (footer==='`?` 查看快捷指令' || footer.startsWith('**可输入 · ')) return false;
   }
@@ -24,6 +25,24 @@ function simulatorResultBlocks(bubble, text) {
   const headingEnd=text.startsWith('**Codex 回复 · ') ? 0 : blocks.findIndex(el=>el.tagName==='HR');
   if (headingEnd<0) return [];
   return blocks.slice(headingEnd+1,end).filter(el=>el.tagName!=='HR' && el.textContent.trim());
+}
+
+function completionShortcuts(action) {
+  const items=action.items?.length ? action.items : [{}];
+  const labels=items.map(item=>[item.title || '未命名对话',item.projectName].filter(Boolean).join(' · '));
+  const seen=new Set(), repeated=new Set();
+  for (const label of labels) {
+    if (seen.has(label)) repeated.add(label);
+    seen.add(label);
+  }
+  const choices=items.map((item,i)=>{
+    const host=item.host || item.connectionId;
+    const detail=[host,labels[i]].filter(Boolean).join(' · ');
+    const label=items.length===1 ? '查看进展' : repeated.has(labels[i]) ? detail : labels[i];
+    return {input:String(i+1), label, description:'查看进展 · '+detail};
+  });
+  choices.push({input:String(items.length+1), label:'忽略并继续'});
+  return choices;
 }
 
 function renderSimulator() {
@@ -95,29 +114,33 @@ function renderSimulator() {
     return sessions.keys().next().value || makeSession();
   }
   function renderShortcuts(view) {
-    const mobile = view.scene==='mobile', menu = view.menu;
-    const compact = mobile && menu?.collapsed && view.expanded;
+    const mobile = view.scene==='mobile', menu = view.menu, completionId = view.completionAction?.id;
+    const compact = !completionId && mobile && menu?.collapsed && view.expanded;
     let actions = view.scene==='pc' ? pcShortcuts : [];
-    if (mobile) {
+    if (completionId) actions = completionShortcuts(view.completionAction);
+    else if (mobile) {
       if (!menu || (menu.collapsed && !view.expanded)) actions = [{ input:'?', label:'查看快捷指令' }];
       else actions = menu.actions.filter(action=>/^\d+$/.test(action.input));
     }
-    const key = JSON.stringify([view.scene,compact,actions]);
+    const key = JSON.stringify([view.scene,compact,completionId,actions]);
     if (view.shortcutKey===key) return;
     view.shortcutKey=key;
-    shortcuts.replaceChildren(...actions.map(({input:prompt,label})=>{
-      const name = mobile && prompt!=='?' ? prompt+' '+label : label;
+    shortcuts.classList.toggle('sim-reminder-list',Boolean(completionId && actions.length>2));
+    shortcuts.replaceChildren(...actions.map(({input:prompt,label,description})=>{
+      const name = (mobile || completionId) && prompt!=='?' ? prompt+' '+label : label;
       const button=make('button','',compact ? prompt : name);
       button.type='button';
       button.dataset.prompt=prompt;
+      if (completionId) button.dataset.completionId=completionId;
       if (compact) { button.title=name; button.setAttribute('aria-label',name); }
+      if (description) { button.title=description; button.setAttribute('aria-label',prompt+' '+description); }
       return button;
     }));
   }
   function syncComposer() {
     const isSending = sending.has(active.id);
     const menuBusy = isSending || active.menuPending || awaitingMenu.has(active.id);
-    for (const button of shortcuts.children) button.disabled = active.scene==='mobile' && Boolean(menuBusy);
+    for (const button of shortcuts.children) button.disabled = Boolean((active.scene==='mobile' || active.completionAction) && menuBusy);
     sendButton.disabled = isSending || !input.value.trim();
     sendButton.firstChild.textContent = isSending ? '发送中' : '发送';
     const badge = active.readError ? ['error','连接中断'] : isSending ? ['busy','正在发送'] : active.pending ? ['busy','正在处理消息'] : !active.loaded ? ['loading','正在读取会话'] : ['ready','本地会话'];
@@ -378,6 +401,7 @@ function renderSimulator() {
         const sceneChanged=scene!==view.scene;
         view.scene=scene;
         view.menu=data.menu;
+        view.completionAction=data.completionAction;
         // A GET issued before a POST was accepted cannot unlock that POST's old buttons.
         if (confirmation===awaitingMenu.get(view.id)) {
           view.menuPending=Boolean(data.menuPending || data.hasMore);
@@ -420,20 +444,23 @@ function renderSimulator() {
     }
   }
 
-  async function sendMessage(value,clearDraft) {
+  async function sendMessage(value,clearDraft,expectedCompletionId) {
     const view=active;
     if (!value.trim() || sending.has(view.id)) return;
     sending.add(view.id);
     sendErrors.delete(view.id);
     syncComposer();
     try {
-      await api('/api/simulator/messages',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sessionId:view.id,text:value})});
+      await api('/api/simulator/messages',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sessionId:view.id,text:value,expectedCompletionId})});
       awaitingMenu.set(view.id,Symbol());
       if (clearDraft && active.id===view.id && input.value===value) { input.value=''; drafts.delete(view.id); }
       else if (clearDraft && active.id!==view.id && drafts.get(view.id)===value) drafts.delete(view.id);
       if (active.id===view.id) { active.pending=true; log.scrollTop=log.scrollHeight; }
     } catch (e) {
-      sendErrors.set(view.id,'发送未获确认：'+e.message+'。请核对消息记录后重试。');
+      if (expectedCompletionId && e.status===409) {
+        awaitingMenu.set(view.id,Symbol());
+        sendErrors.set(view.id,e.message);
+      } else sendErrors.set(view.id,'发送未获确认：'+e.message+'。请核对消息记录后重试。');
     } finally {
       sending.delete(view.id);
       syncComposer();
@@ -459,6 +486,7 @@ function renderSimulator() {
   shortcuts.onclick=event=>{
     const button=event.target.closest('button[data-prompt]');
     if (!button || button.disabled) return;
+    if (button.dataset.completionId) { sendMessage(button.dataset.prompt,false,Number(button.dataset.completionId)); return; }
     if (active.scene==='mobile') { sendMessage(button.dataset.prompt,false); return; }
     input.value = button.dataset.prompt;
     input.setSelectionRange(input.value.length, input.value.length);
