@@ -15,7 +15,7 @@ export function accountKey({ url, appId }) {
 const createOutbox = `CREATE TABLE IF NOT EXISTS outbox (
   id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL, sessionId TEXT NOT NULL,
   text TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, nextTry INTEGER NOT NULL DEFAULT 0,
-  remainder TEXT NOT NULL DEFAULT '[]', completionId INTEGER
+  remainder TEXT NOT NULL DEFAULT '[]', completionId INTEGER, readTurn TEXT
 )`;
 
 function validCompletion(event) {
@@ -70,7 +70,7 @@ export class Store {
       CREATE TABLE IF NOT EXISTS simulator_messages (
         id INTEGER PRIMARY KEY, sessionId TEXT NOT NULL,
         role TEXT NOT NULL CHECK (role IN ('user','assistant')), text TEXT NOT NULL, createdAt INTEGER NOT NULL,
-        scene TEXT NOT NULL DEFAULT 'pc' CHECK (scene IN ('pc','mobile'))
+        scene TEXT NOT NULL DEFAULT 'pc' CHECK (scene IN ('pc','mobile')), readTurn TEXT
       );
       CREATE TABLE IF NOT EXISTS completion_targets (
         subscriptionId INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL, sessionId TEXT NOT NULL,
@@ -106,10 +106,15 @@ export class Store {
         DROP TABLE legacy_outbox;
         CREATE INDEX outbox_session ON outbox(account,sessionId,id);
       `));
+    } else if (!outboxColumns.includes('readTurn')) {
+      this.db.exec('ALTER TABLE outbox ADD COLUMN readTurn TEXT');
     }
     this.db.exec('CREATE INDEX IF NOT EXISTS outbox_completion ON outbox(completionId) WHERE completionId IS NOT NULL');
     if (!this.db.prepare('PRAGMA table_info(simulator_messages)').all().some(column => column.name === 'scene')) {
       this.db.exec("ALTER TABLE simulator_messages ADD COLUMN scene TEXT NOT NULL DEFAULT 'pc' CHECK (scene IN ('pc','mobile'))");
+    }
+    if (!this.db.prepare('PRAGMA table_info(simulator_messages)').all().some(column => column.name === 'readTurn')) {
+      this.db.exec('ALTER TABLE simulator_messages ADD COLUMN readTurn TEXT');
     }
     if (!this.db.prepare('PRAGMA table_info(completion_receipts)').all().some(column => column.name === 'orderAtTime')) {
       this.db.exec('ALTER TABLE completion_receipts ADD COLUMN orderAtTime INTEGER');
@@ -301,18 +306,35 @@ export class Store {
     });
   }
 
-  recordSimulatorMessage(sessionId, role, text, scene = 'pc') {
-    this.db.prepare('INSERT INTO simulator_messages(sessionId,role,text,createdAt,scene) VALUES(?,?,?,?,?)')
-      .run(sessionId, role, text, Date.now(), scene);
+  recordSimulatorMessage(sessionId, role, text, scene = 'pc', readTurn = null) {
+    this.db.prepare('INSERT INTO simulator_messages(sessionId,role,text,createdAt,scene,readTurn) VALUES(?,?,?,?,?,?)')
+      .run(sessionId, role, text, Date.now(), scene, readTurn);
+  }
+
+  acknowledgeSimulatorReads(sessionId, messageIds) {
+    this.transaction(() => {
+      const messages = this.db.prepare(`SELECT id,readTurn FROM simulator_messages WHERE sessionId=? AND
+        role='assistant' AND readTurn IS NOT NULL AND id IN (SELECT value FROM json_each(?))`).all(sessionId, JSON.stringify(messageIds));
+      // The local desktop can also be the personal robot's read surface. Multiple
+      // office destinations have no user identity in the office callback protocol.
+      const office = this.db.prepare('SELECT account,sessionId FROM completion_targets WHERE account=? LIMIT 2')
+        .all(this.activeOfficeAccount());
+      for (const message of messages) {
+        const read = JSON.parse(message.readTurn);
+        this.recordSeenCompletion(SIMULATOR_ACCOUNT, sessionId, read);
+        if (office.length === 1) this.recordSeenCompletion(office[0].account, office[0].sessionId, read);
+        this.db.prepare('UPDATE simulator_messages SET readTurn=NULL WHERE id=?').run(message.id);
+      }
+    });
   }
 
   simulatorMessages(sessionId, after = 0) {
-    const messages = this.db.prepare(`SELECT id,role,text,createdAt,scene FROM simulator_messages
+    const messages = this.db.prepare(`SELECT id,role,text,createdAt,scene,readTurn IS NOT NULL AS canAcknowledge FROM simulator_messages
       WHERE sessionId=? AND id>? ORDER BY id LIMIT 101`).all(sessionId, after);
     const pending = Boolean(this.db.prepare('SELECT 1 FROM inbox WHERE account=? AND sessionId=? LIMIT 1')
       .get(SIMULATOR_ACCOUNT, sessionId));
-    return { messages: messages.slice(0, 100).map(({ scene, ...row }) =>
-      row.role === 'assistant' ? { ...row, scene } : row), hasMore: messages.length > 100, pending };
+    return { messages: messages.slice(0, 100).map(({ scene, canAcknowledge, ...row }) =>
+      row.role === 'assistant' ? { ...row, scene, ...(canAcknowledge && {canAcknowledge:true}) } : row), hasMore: messages.length > 100, pending };
   }
 
   simulatorMenuPending(sessionId) {
@@ -388,11 +410,13 @@ export class Store {
     });
   }
 
-  addReply(job, text, scene, completionId = null) {
+  addReply(job, text, scene, completionId = null, readTurn = null) {
+    const position = validCompletion(readTurn) ? JSON.stringify(readTurn) : null;
     if (job.account === SIMULATOR_ACCOUNT) {
-      this.recordSimulatorMessage(job.sessionId, 'assistant', text, scene ?? this.defaultScene());
+      this.recordSimulatorMessage(job.sessionId, 'assistant', text, scene ?? this.defaultScene(), position);
     } else {
-      this.db.prepare('INSERT INTO outbox(account,sessionId,text,completionId) VALUES(?,?,?,?)').run(job.account, job.sessionId, text, completionId);
+      this.db.prepare('INSERT INTO outbox(account,sessionId,text,completionId,readTurn) VALUES(?,?,?,?,?)')
+        .run(job.account, job.sessionId, text, completionId, position);
     }
   }
 
@@ -408,13 +432,12 @@ export class Store {
     }
   }
 
-  finishJob(job, state, replies, seenTurns = []) {
+  finishJob(job, state, replies) {
     this.transaction(() => {
       this.saveSession(job, state);
-      for (const event of seenTurns) this.recordSeenCompletion(job.account, job.sessionId, event);
       for (const reply of replies) {
         if (typeof reply === 'string') this.addReply(job, reply);
-        else this.addReply(job, reply.text, reply.scene);
+        else this.addReply(job, reply.text, reply.scene, null, reply.readTurn);
       }
       this.db.prepare('DELETE FROM inbox WHERE id=?').run(job.id);
     });
@@ -442,7 +465,11 @@ export class Store {
   delivered(reply) {
     const rest = JSON.parse(reply.remainder);
     if (rest.length) this.replaceParts(reply.id, rest);
-    else this.db.prepare('DELETE FROM outbox WHERE id=?').run(reply.id);
+    else if (!reply.readTurn) this.db.prepare('DELETE FROM outbox WHERE id=?').run(reply.id);
+    else this.transaction(() => {
+      const removed = this.db.prepare('DELETE FROM outbox WHERE id=?').run(reply.id);
+      if (removed.changes) this.recordSeenCompletion(reply.account, reply.sessionId, JSON.parse(reply.readTurn));
+    });
   }
 
   rejectReply(reply) {

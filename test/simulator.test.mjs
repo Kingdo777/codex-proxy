@@ -9,7 +9,7 @@ import { runInNewContext } from 'node:vm';
 import { withMenu } from '../src/chat.mjs';
 import { adminServer, callbackServer } from '../src/http.mjs';
 import { OfficeWorker } from '../src/office.mjs';
-import { Store } from '../src/store.mjs';
+import { SIMULATOR_ACCOUNT, Store } from '../src/store.mjs';
 
 async function listen(server) {
   await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
@@ -31,7 +31,7 @@ async function fixture(t, { codex = {}, deliver, release } = {}) {
     const origin = await listen(admin);
     worker.start();
     return {
-      origin, callbackOrigin, api: origin + '/api/simulator/messages',
+      origin, callbackOrigin, api: origin + '/api/simulator/messages', store,
       async close() {
         await worker.stop();
         await Promise.all([closeServer(admin), closeServer(callback)]);
@@ -71,6 +71,20 @@ test('mobile shortcut expansion follows the last menu across reminder messages a
   assert.equal(expanded([menu('mobile', true), menu('pc', false), reminder], true), false);
 });
 
+test('reading targets exclude a scene prefix, the conversation heading and menu even when those are the only visible blocks', async () => {
+  const script=await readFile(new URL('../public/simulator.js', import.meta.url),'utf8');
+  const targets=runInNewContext(script+'\nsimulatorResultBlocks');
+  const el=(tagName,textContent='')=>({tagName,textContent});
+  const prefix=el('P','当前显示场景：手机'), heading=el('P','最近一轮（已完成）'), divider=el('HR');
+  const user=el('P','你'), question=el('P','用户也可以输入 Codex'), answer=el('P','实际结果');
+  const navigation=el('P','? 查看快捷指令'), footer='\n\n---\n\n`?` 查看快捷指令';
+  const history=[prefix,heading,divider,user,question,answer,divider,navigation];
+  assert.deepEqual([...targets({children:history},'当前显示场景：手机\n\n**最近一轮（已完成）**\n\n---\n\n正文'+footer)],[user,question,answer]);
+  const final=[heading,answer,divider,navigation];
+  assert.deepEqual([...targets({children:final},'**Codex 回复 · 测试（已完成）**\n\n实际结果'+footer)],[answer]);
+  assert.deepEqual([...targets({children:[heading,divider,navigation]},'仅标题'+footer)],[]);
+});
+
 test('desktop updates accept only the local admin JSON actions', async t => {
   const calls = [];
   const updater = Object.fromEntries(['status', 'check', 'install'].map(name => [name, async () => {
@@ -89,6 +103,31 @@ test('desktop updates accept only the local admin JSON actions', async t => {
   assert.equal((await fetch(api, { method: 'POST', headers: {origin:'https://example.org', 'content-type':'application/json'},
     body: JSON.stringify({action:'install'}) })).status, 403);
   assert.deepEqual(calls, ['status', 'check', 'install']);
+});
+
+test('only an explicit local acknowledgment consumes an eligible simulator result from its own session', async t => {
+  const {app} = await fixture(t);
+  const path=app.origin+'/api/simulator/read', room='reader';
+  const turn={connectionId:'local', threadId:'t', turnId:'done', readThrough:true};
+  const sendResult=id=>app.store.addReply({account:SIMULATOR_ACCOUNT,sessionId:id},'**Codex**\n\n测试结果','pc',null,turn);
+  sendResult(room); sendResult('other');
+  app.store.addReply({account:SIMULATOR_ACCOUNT,sessionId:room},'完成提醒','pc');
+  const before=(await history(app,room)).messages, other=(await history(app,'other')).messages;
+  assert.equal(before[0].canAcknowledge,true);
+  assert.equal(before[1].canAcknowledge,undefined);
+  assert.equal(before[0].turnId,undefined);
+  assert.deepEqual((await history(app,room)).messages,before);
+  assert.equal((await fetch(path)).status,405);
+  for (const ids of [undefined,[],[0],[-1],[1.5],['1'],[Number.MAX_SAFE_INTEGER+1],Array(101).fill(1)]) {
+    assert.equal((await request(path,'POST',{sessionId:room,messageIds:ids})).status,400);
+  }
+  assert.equal((await request(path,'POST',{sessionId:'  ',messageIds:[1]})).status,400);
+  assert.equal((await request(app.callbackOrigin+'/api/simulator/read','POST',{sessionId:room,messageIds:[1]})).status,404);
+  const payload={sessionId:room,messageIds:[other[0].id,before[0].id,before[0].id,before[1].id]};
+  assert.deepEqual(await (await request(path,'POST',payload)).json(),{acknowledged:true});
+  assert.equal((await request(path,'POST',payload)).status,200);
+  assert.equal((await history(app,room)).messages[0].canAcknowledge,undefined);
+  assert.equal((await history(app,'other')).messages[0].canAcknowledge,true);
 });
 
 async function send(url, sessionId, text) {

@@ -14,6 +14,18 @@ function mobileMenuExpanded(messages, previouslyExpanded) {
   return previouslyExpanded;
 }
 
+function simulatorResultBlocks(bubble, text) {
+  const blocks=[...bubble.children], divider='\n\n---\n\n', at=text.lastIndexOf(divider);
+  const footer=at<0 ? '' : text.slice(at+divider.length);
+  const hasMenu=/^(?:\*\*(?:可输入|快捷指令) · |`\?` 查看快捷指令)/.test(footer);
+  const end=hasMenu ? blocks.findLastIndex(el=>el.tagName==='HR') : blocks.length;
+  // Final replies start with one generated heading. A history/detail reply may
+  // also have a scene-change prefix before its heading and first divider.
+  const headingEnd=text.startsWith('**Codex 回复 · ') ? 0 : blocks.findIndex(el=>el.tagName==='HR');
+  if (headingEnd<0) return [];
+  return blocks.slice(headingEnd+1,end).filter(el=>el.tagName!=='HR' && el.textContent.trim());
+}
+
 function renderSimulator() {
   document.body.classList.add('simulator-page');
   const legacyKey = 'codex-proxy.simulator.sessions.v1';
@@ -126,9 +138,12 @@ function renderSimulator() {
     if (active) {
       drafts.set(active.id,input.value);
       clearTimeout(active.timer);
+      clearTimeout(active.receiptTimer);
+      active.receiptObserver.disconnect();
       active.controller.abort();
     }
     active = {id,after:0,loaded:false,pending:false,reading:false,readAgain:false,readError:'',controller:new AbortController(),timer:null};
+    watchReadReceipts(active);
     updatePicker(id);
     input.value = drafts.get(id) || '';
     try {
@@ -263,7 +278,61 @@ function renderSimulator() {
       container.append(el);
     }
   }
-  function renderMessage(message) {
+  function watchReadReceipts(view) {
+    view.receiptTargets=new Map();
+    view.visibleTargets=new Set();
+    view.receiptObserver=new IntersectionObserver(entries=>{
+      if (view!==active) return;
+      for (const {target,isIntersecting} of entries) {
+        if (isIntersecting && view.receiptTargets.has(Number(target.dataset.readMessage))) view.visibleTargets.add(target);
+        else view.visibleTargets.delete(target);
+      }
+      scheduleReceipts(view);
+    }, {root:log});
+  }
+
+  function canRead(view) {
+    return view===active && view.historyLoaded && document.visibilityState==='visible' && document.hasFocus();
+  }
+
+  function scheduleReceipts(view, delay=300) {
+    clearTimeout(view.receiptTimer);
+    if (canRead(view) && !view.sendingReceipts && view.visibleTargets.size) {
+      view.receiptTimer=setTimeout(()=>sendVisibleReceipts(view), delay);
+    }
+  }
+
+  async function sendVisibleReceipts(view) {
+    if (!canRead(view) || view.sendingReceipts) return;
+    const area=log.getBoundingClientRect(), ids=new Set();
+    for (const node of view.visibleTargets) {
+      const rect=node.getBoundingClientRect();
+      const height=Math.min(area.bottom,rect.bottom,innerHeight)-Math.max(area.top,rect.top,0);
+      const width=Math.min(area.right,rect.right,innerWidth)-Math.max(area.left,rect.left,0);
+      if (width>0 && rect.height>0 && height>=Math.min(rect.height,12)) ids.add(Number(node.dataset.readMessage));
+      if (ids.size===100) break;
+    }
+    if (!ids.size) return;
+    view.sendingReceipts=true;
+    let nextDelay=300;
+    try {
+      await api('/api/simulator/read', {method:'POST', signal:view.controller.signal, headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({sessionId:view.id, messageIds:[...ids]})});
+      for (const id of ids) {
+        for (const node of view.receiptTargets.get(id)) {
+          view.receiptObserver.unobserve(node);
+          view.visibleTargets.delete(node);
+        }
+        view.receiptTargets.delete(id);
+      }
+    } catch { nextDelay=3000; }
+    finally {
+      view.sendingReceipts=false;
+      scheduleReceipts(view,nextDelay);
+    }
+  }
+
+  function renderMessage(message,view) {
     const mine=message.role==='user';
     const row=make('article','sim-message'+(mine?' mine':''));
     row.dataset.scene=message.scene==='mobile'?'mobile':'pc';
@@ -278,6 +347,14 @@ function renderSimulator() {
     header.append(make('strong','',mine?'我':'Codex Proxy'),time);
     const bubble=make('div','sim-bubble');
     if (mine) bubble.textContent=message.text; else formattedText(bubble,message.text);
+    if (!mine && message.canAcknowledge===true) {
+      const targets=simulatorResultBlocks(bubble,message.text);
+      view.receiptTargets.set(message.id,targets);
+      for (const node of targets) {
+        node.dataset.readMessage=message.id;
+        view.receiptObserver.observe(node);
+      }
+    }
     row.append(header,bubble);
     return row;
   }
@@ -311,13 +388,18 @@ function renderSimulator() {
         if (messages.length) {
           if (!view.after) log.replaceChildren();
           const fragment=document.createDocumentFragment();
-          messages.forEach(m=>fragment.append(renderMessage(m)));
+          messages.forEach(m=>fragment.append(renderMessage(m,view)));
           log.append(fragment);
           view.after=messages[messages.length-1].id;
         } else if (!view.after && (!view.loaded || sceneChanged)) showEmpty(true);
         view.loaded=true;
         view.pending=data.pending;
         if (atBottom) log.scrollTop=log.scrollHeight;
+        const historyLoaded=!data.hasMore;
+        if (view.historyLoaded!==historyLoaded) {
+          view.historyLoaded=historyLoaded;
+          scheduleReceipts(view);
+        }
         if (data.hasMore && messages.length) view.readAgain=true;
         syncComposer();
       } while (view.readAgain);
@@ -383,7 +465,10 @@ function renderSimulator() {
     input.dispatchEvent(new Event('input'));
     input.focus();
   };
-  document.addEventListener('visibilitychange',()=>{ if (!document.hidden) readMessages(active); });
+  document.addEventListener('visibilitychange',()=>{ scheduleReceipts(active); if (!document.hidden) readMessages(active); });
+  window.addEventListener('focus',()=>scheduleReceipts(active));
+  window.addEventListener('blur',()=>clearTimeout(active.receiptTimer));
+  log.addEventListener('scroll',()=>scheduleReceipts(active),{passive:true});
   window.addEventListener('storage',event=>{
     if (event.key?.startsWith(recordPrefix) && event.newValue) {
       rememberRecord(event.key,event.newValue);

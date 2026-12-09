@@ -181,6 +181,17 @@ export function adminServer({ store, codex, callbackOrigin, worker, updater }) {
       }
       return json(res, 200, page);
     }
+    if (path === '/api/simulator/read') {
+      only(req, res, 'POST');
+      const {sessionId, messageIds} = await readBody(req);
+      requireSessionId(sessionId);
+      if (!Array.isArray(messageIds) || messageIds.length < 1 || messageIds.length > 100 ||
+          messageIds.some(id => !Number.isSafeInteger(id) || id < 1)) {
+        throw new HttpError(400, 'messageIds 需要包含 1 到 100 个正整数消息编号。');
+      }
+      await store.acknowledgeSimulatorReads(sessionId, [...new Set(messageIds)]);
+      return json(res, 200, {acknowledged:true});
+    }
     if (path === '/api/settings/scene') {
       only(req, res, 'GET', 'PUT');
       if (req.method === 'PUT') {

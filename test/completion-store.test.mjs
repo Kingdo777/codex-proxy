@@ -221,7 +221,7 @@ test('credential changes cancel only old-account reminders and stale delivery wo
   assert.deepEqual(queued(store), ['ordinary reply']);
 });
 
-test('failed writes roll back claims and read receipts together with the office job; scan watermarks survive restart', t => {
+test('office reads survive restart and cancel queued notices only after all requested content is delivered', t => {
   const db = database(t);
   let store = db.store;
   store.saveSettings(config);
@@ -233,13 +233,13 @@ test('failed writes roll back claims and read receipts together with the office 
   assert.equal(store.enqueueCompletion(a, read, 'notice'), true);
   store.enqueue(account, 'room', 'read the result');
   const [job] = store.pending(account, 1);
-  assert.throws(() => store.finishJob(job, {screen:'detail'}, ['reject'], [read, fresh]), /fixture abort/);
+  assert.throws(() => store.finishJob(job, {screen:'detail'}, [{text:'reject',readTurn:read}]), /fixture abort/);
   assert.equal(store.session(account, 'room'), null);
   assert.deepEqual(queued(store), ['notice']);
   assert.equal(store.pending(account, 1)[0].id, job.id);
+  store.finishJob(job, {screen:'detail'}, [{text:'requested detail',readTurn:fresh}]);
   assert.equal(store.enqueueCompletion(a, fresh, 'second notice'), true);
-  store.finishJob(job, {screen:'detail'}, ['requested detail'], [read, fresh]);
-  assert.deepEqual(queued(store), ['requested detail']);
+  assert.deepEqual(queued(store), ['notice','requested detail','second notice']);
   assert.deepEqual(store.pending(account, 1), []);
   assert.equal(store.completionScanTime('local'), null);
   store.saveCompletionScanTime('local', 250);
@@ -247,7 +247,53 @@ test('failed writes roll back claims and read receipts together with the office 
   store.saveCompletionScanTime('wsl', 100);
   store = db.reopen();
   assert.deepEqual(store.session(account,'room'), {screen:'detail'});
-  assert.equal(store.enqueueCompletion(a, [read, fresh], 'old notice'), false);
   assert.deepEqual([store.completionScanTime('local'), store.completionScanTime('wsl')], [250, 100]);
-  assert.deepEqual(queued(store), ['requested detail']);
+  const next = () => store.dueReplies(account, 1)[0];
+  store.delivered(next());
+  store.replaceParts(next().id,['detail part 1','detail part 2']);
+  store.delivered(next());
+  assert.deepEqual(queued(store), ['detail part 2','second notice']);
+  store.delivered(next());
+  assert.deepEqual(queued(store), []);
+  assert.equal(store.enqueueCompletion(a, [read, fresh], 'old notice'), false);
+});
+
+test('simulator polling leaves results unread until an acknowledgement of that session and message', t => {
+  const db = database(t);
+  const a = subscribe(db.store,'a',SIMULATOR_ACCOUNT);
+  const b = subscribe(db.store,'b',SIMULATOR_ACCOUNT);
+  db.store.enqueue(SIMULATOR_ACCOUNT,'a','查看');
+  const [job] = db.store.pending(SIMULATOR_ACCOUNT,1);
+  db.store.finishJob(job,undefined,[{text:'A 的结果',readTurn:event('turn')}]);
+  const store = db.reopen();
+  const message = store.simulatorMessages('a').messages.at(-1);
+  assert.equal(message.canAcknowledge,true);
+  assert.equal(message.readTurn,undefined);
+  store.acknowledgeSimulatorReads('b',[message.id]);
+  assert.equal(store.simulatorMessages('a').messages.at(-1).canAcknowledge,true);
+  store.acknowledgeSimulatorReads('a',[message.id,message.id]);
+  assert.equal(store.simulatorMessages('a').messages.at(-1).canAcknowledge,undefined);
+  assert.equal(store.enqueueCompletion(a,event('turn'),'已看过的轮次'),false);
+  assert.equal(store.enqueueCompletion(a,event('next',150),'新结果'),true);
+  assert.equal(store.enqueueCompletion(b,event('turn'),'其他会话'),true);
+});
+
+test('a visible desktop result clears its pending personal office reminder without marking other office recipients read', t => {
+  const db=database(t);
+  const store=db.store;
+  store.saveSettings(config);
+  const owner=subscribe(store,'owner');
+  const job={account:SIMULATOR_ACCOUNT,sessionId:'desktop'};
+  const view=turn=>store.addReply(job,'displayed result','pc',null,turn);
+  const latest=()=>store.simulatorMessages('desktop').messages.at(-1).id;
+  view(event('first'));
+  assert.equal(store.enqueueCompletion(owner,event('first'),'queued'),true);
+  store.acknowledgeSimulatorReads('desktop',[latest()]);
+  assert.deepEqual(queued(store),[]);
+  assert.equal(db.reopen().enqueueCompletion(owner,event('first'),'overlap'),false);
+  const other=subscribe(db.store,'other');
+  db.store.addReply(job,'second result','pc',null,event('second',120));
+  db.store.acknowledgeSimulatorReads('desktop',[db.store.simulatorMessages('desktop').messages.at(-1).id]);
+  assert.equal(db.store.enqueueCompletion(owner,event('second',120),'owner notice'),true);
+  assert.equal(db.store.enqueueCompletion(other,event('second',120),'other notice'),true);
 });

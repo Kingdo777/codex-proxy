@@ -211,11 +211,25 @@ function updateConversationInfo(state, source, info) {
   }
 }
 
-// A frame can be refreshed just to build a shortcut summary. Keep the receipt
-// with the full reply for this request and apply it only if that reply is sent.
-function renderedTurn(codex, frame, position, body) {
-  codex.readView = position ? { body, turn:{ connectionId:frame.connectionId, threadId:frame.thread.id, ...position } } : null;
-  return body;
+// Carry the position with the displayed text, even across scene changes or a
+// replay of a saved menu. A heading or a different reply has no read position.
+function renderedTurn(frame, position, text) {
+  return position ? {text, read:{connectionId:frame.connectionId, threadId:frame.thread.id, ...position}} : text;
+}
+
+function rememberBody(frame, reply) {
+  frame.body = reply?.text ?? reply;
+  frame.bodyRead = reply?.read ?? null;
+  return reply;
+}
+
+function savedBody(frame) {
+  return frame.bodyRead ? {text:frame.body, read:frame.bodyRead} : frame.body;
+}
+
+function prefixBody(prefix, reply) {
+  const text = prefix + '\n\n' + (reply?.text ?? reply);
+  return reply?.read ? {text, read:reply.read} : text;
 }
 
 async function describeConversation(codex, state, frame, showProgress = false) {
@@ -228,7 +242,7 @@ async function describeConversation(codex, state, frame, showProgress = false) {
   if (isConversation(frame)) setConversationOptions(frame);
   const showsResult = !['active', 'systemError'].includes(frame.info.status)
     || latest?.assistantText || (showProgress && (latest?.liveText || latest?.progress));
-  return renderedTurn(codex, frame, showsResult && completedReadPosition(latest), statusOf(thread, { showProgress }));
+  return renderedTurn(frame, showsResult && completedReadPosition(latest), statusOf(thread, { showProgress }));
 }
 
 function contextBody(frame, usage, status) {
@@ -385,7 +399,7 @@ async function describe(codex, state, f) {
       const entry = await readHistory(client(), f.thread.id, String(f.page));
       if (entry.older) f.options.push(option('page', '上一轮 · 更早', f.page + 1));
       if (entry.newer) f.options.push(option('page', '下一轮 · 更新', f.page - 1));
-      return renderedTurn(codex, f, entry.readPosition, entry.body);
+      return renderedTurn(f, entry.readPosition, entry.body);
     }
     case 'models': {
       f.heading = '查看/切换模型';
@@ -428,7 +442,7 @@ async function describe(codex, state, f) {
 async function open(codex, state, screen, changes = {}, replace = false) {
   const f = frameFor(screen, top(state), changes);
   const body = await describe(codex, state, f);
-  f.body = body;
+  rememberBody(f, body);
   if (replace) state.stack.pop();
   state.stack.push(f);
   return body;
@@ -482,7 +496,7 @@ async function renameSelected(codex, state, name) {
   for (const frame of state.stack) {
     if (frame.connectionId === f.connectionId && frame.thread?.id === f.thread.id) {
       frame.thread = { ...frame.thread, title };
-      frame.body = '**' + threadHeading({ ...frame.info, ...frame.thread }) + '**\n\n---\n\n对话名称已更新。';
+      rememberBody(frame, '**' + threadHeading({ ...frame.info, ...frame.thread }) + '**\n\n---\n\n对话名称已更新。');
     }
     for (const choice of frame.options) {
       const row = choice.value;
@@ -499,17 +513,18 @@ async function renameSelected(codex, state, name) {
 function back(state) {
   if (state.stack.length > 1) state.stack.pop();
   const f = top(state);
-  return f.body || '**' + f.heading + '**';
+  return savedBody(f) || '**' + f.heading + '**';
 }
 
 async function refreshScene(codex, state) {
   const f = top(state);
   const oldLayout = (isConversation(f) || ['history','models'].includes(f.screen)) && !f.contentLayout;
-  if (['home', 'createThread'].includes(f.screen) || ((f.renderedScene || 'pc') === codex.scene && !oldLayout)) return;
+  const missingPosition = (isConversation(f) || f.screen === 'history') && !Object.hasOwn(f, 'bodyRead');
+  if (['home', 'createThread'].includes(f.screen) || ((f.renderedScene || 'pc') === codex.scene && !oldLayout && !missingPosition)) return;
   const next = { ...f, options:[] };
-  next.body = await describe(codex, state, next);
+  const reply = rememberBody(next, await describe(codex, state, next));
   state.stack[state.stack.length - 1] = next;
-  return next.body;
+  return reply;
 }
 
 async function reconcileMenu(codex, state) {
@@ -604,8 +619,8 @@ async function act(codex, state, choice) {
       if (value === 'default') delete state.scene;
       else state.scene = value;
       back(state);
-      const body = await reconcileMenu(codex, state) || await refreshScene(codex, state) || top(state).body;
-      return '当前显示场景：' + sceneNames[codex.scene] + (state.scene ? '。' : '（跟随默认设置）。') + '\n\n' + body;
+      const body = await reconcileMenu(codex, state) || await refreshScene(codex, state) || savedBody(top(state));
+      return prefixBody('当前显示场景：' + sceneNames[codex.scene] + (state.scene ? '。' : '（跟随默认设置）。'), body);
     }
     case 'recent': return open(codex, state, 'recent', { mode:'view', project:null, thread:null });
     case 'view':
@@ -632,9 +647,9 @@ async function act(codex, state, choice) {
       const result = await client().compactThread(f.thread.id);
       const receipt = result.status === 'completed' ? '上下文压缩已完成。' : '已提交上下文压缩。';
       try {
-        f.body = await readContext(client(), f, result.status);
+        rememberBody(f, await readContext(client(), f, result.status));
       } catch (error) {
-        f.body = contextBody(f, null, result.status) + '\n\n暂时无法刷新用量：' + markdownLabel(error.message);
+        rememberBody(f, contextBody(f, null, result.status) + '\n\n暂时无法刷新用量：' + markdownLabel(error.message));
       }
       return receipt + '\n\n' + f.body;
     }
@@ -772,7 +787,10 @@ export function createChatHandler({ codex: connections, getSession, saveSession,
     const deliver = async (sender, body, menu, fallback, options) => {
       const scene = effectiveScene(menu, fallback);
       const message = typeof body === 'function' ? body(scene) : body;
-      await sender(sessionId, withMenu(message, menu, fallback, options), scene);
+      const formatted = withMenu(message?.text ?? message, menu, fallback, options);
+      if (message?.deliveredTurn) await sender(sessionId, formatted, scene, message.deliveredTurn);
+      else await sender(sessionId, formatted, scene);
+      if (message?.read) await onTurnRead?.(sessionId, message.read);
     };
     const primary = codex.listConnections?.().find(conn => conn.id === 'local');
     if (primary) state.stack[0].host = primary.name;
@@ -781,7 +799,7 @@ export function createChatHandler({ codex: connections, getSession, saveSession,
       if (!restored || /^[1-9]\d*$/.test(text.trim())) {
         await saveSession(sessionId, state);
         const message = restored ? '菜单已更新，请使用下面的编号。' : '菜单已更新，请重新选择项目和对话。';
-        await deliver(send, message + '\n\n' + top(state).body, state, codex.defaultScene);
+        await deliver(send, prefixBody(message, savedBody(top(state))), state, codex.defaultScene);
         return;
       }
     }
@@ -802,8 +820,11 @@ export function createChatHandler({ codex: connections, getSession, saveSession,
       else if (showShortcuts) {
         const updated = await refreshScene(codex, state);
         const current = top(state);
-        if (!updated && isConversation(current) && !current.fresh) current.body = await describeConversation(codex, state, current);
-        const summary = ['context', 'models'].includes(current.screen) ? current.body : current.body?.split('\n', 1)[0];
+        if (!updated && isConversation(current) && !current.fresh) rememberBody(current, await describeConversation(codex, state, current));
+        if (!updated && current.bodyRead && ['context','models'].includes(current.screen)) {
+          await open(codex, state, current.screen, {page:current.page, info:current.info, fresh:current.fresh}, true);
+        }
+        const summary = ['context', 'models'].includes(current.screen) ? top(state).body : current.body?.split('\n', 1)[0];
         reply = summary || '**' + current.heading + '**';
       }
       else if (!leaving && parsed.command === 'number' && (f.renderedScene || 'pc') !== codex.scene &&
@@ -846,15 +867,21 @@ export function createChatHandler({ codex: connections, getSession, saveSession,
             };
             progress(scene => '**已开始处理 · ' + labelFor(f, scene) + '（进行中）**');
             try {
+              let completed;
               const result = await client.sendTurn(f.thread.id, parsed.prompt, {
                 model: selectedModel(state, f),
+                onCompleted(turn) { completed = turn?.hasAssistantText !== false && completedReadPosition(turn, false); },
                 onProgress(detail) {
                   if (!detail || Date.now() - lastUpdate < 45000) return;
                   lastUpdate = Date.now();
                   progress(scene => '**Codex 进展 · ' + labelFor(f, scene) + '（进行中）**\n\n' + detail);
                 },
               });
-              return scene => '**Codex 回复 · ' + labelFor(f, scene) + '（已完成）**\n\n' + closeCodeFence(result || '本轮已结束。');
+              const deliveredTurn = completed && result?.trim() && { connectionId:f.connectionId, threadId:f.thread.id, ...completed };
+              return scene => {
+                const text = '**Codex 回复 · ' + labelFor(f, scene) + '（已完成）**\n\n' + closeCodeFence(result || '本轮已结束。');
+                return deliveredTurn ? {text, deliveredTurn} : text;
+              };
             } finally { await pending; }
           };
           reply = await (runPrompt ? runPrompt(operation) : operation());
@@ -869,13 +896,11 @@ export function createChatHandler({ codex: connections, getSession, saveSession,
       reply = turnStarted ? failure : failure(codex.scene);
     }
     if (!turnStarted) {
-      if (reply === invalid) reply = await refreshScene(codex, state).catch(() => null) || top(state).body || invalid;
-      else if (!showShortcuts && top(state).mode === 'view' && !(f.screen === 'scene' && f !== top(state))) top(state).body = reply;
+      if (reply === invalid) reply = await refreshScene(codex, state).catch(() => null) || savedBody(top(state)) || invalid;
+      else if (!showShortcuts && top(state).mode === 'view' && !(f.screen === 'scene' && f !== top(state))) rememberBody(top(state), reply);
       await saveSession(sessionId, state);
     }
     const menu = turnStarted ? restore(await currentMenu()) : state;
     await deliver(send, reply, menu, turnStarted ? await getDefaultScene() : codex.defaultScene, { showShortcuts });
-    const view = codex.readView;
-    if (!turnStarted && view && view.body === reply) await onTurnRead?.(sessionId, view.turn);
   };
 }

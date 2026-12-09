@@ -35,6 +35,7 @@ function fixture(handle, serverInfo = {}) {
 
 test('turn continuation isolates results, forwards progress, declines approvals, and releases the thread', async () => {
   const progress = [];
+  const completions = [];
   const { client, requests } = fixture((message, send) => {
     if (message.method === 'thread/resume') {
       send({ id: message.id, result: { thread: { status: { type: 'idle' } } } });
@@ -50,15 +51,24 @@ test('turn continuation isolates results, forwards progress, declines approvals,
       send({ id: 501, method: 'item/commandExecution/requestApproval', params: { threadId: 'selected', turnId: 'earlier' } });
       send({ id: 502, method: 'item/commandExecution/requestApproval', params: { threadId: 'elsewhere', turnId: 'new' } });
       emitItem('selected', 'new', 'the answer', 'final_answer');
-      send({ method: 'turn/completed', params: { threadId: 'selected', turn: { id: 'new', status: 'completed' } } });
+      const completed = (threadId,id,completedAt) => send({method:'turn/completed',params:{
+        threadId,turn:{id,status:'completed',completedAt,items:[]},
+      }});
+      completed('elsewhere','new',10);
+      completed('selected','earlier',20);
+      completed('selected','new',30);
+      completed('selected','new',31);
       send({ id: message.id, result: { turn: { id: 'new', status: 'inProgress' } } });
     }
   });
   try {
-    const answer = client.sendTurn('selected', 'continue', { model: 'selected-model', onProgress: item => progress.push(item) });
+    const answer = client.sendTurn('selected', 'continue', {
+      model:'selected-model', onProgress:item=>progress.push(item), onCompleted:turn=>completions.push(turn),
+    });
     await assert.rejects(client.sendTurn('selected', 'overlap'), /上一条消息/);
     assert.equal(await answer, 'the answer');
     assert.deepEqual(progress, ['an update']);
+    assert.deepEqual(completions, [{id:'new',status:'completed',completedAt:30,hasAssistantText:true}]);
     assert.deepEqual(requests.find(x => x.method === 'thread/resume').params, { threadId: 'selected', excludeTurns: true });
     assert.equal(requests.some(x => x.method === 'thread/settings/update'), false);
     assert.deepEqual(requests.find(x => x.method === 'turn/start').params, {
@@ -70,6 +80,25 @@ test('turn continuation isolates results, forwards progress, declines approvals,
   } finally {
     client.close();
   }
+});
+
+test('an immediate successful turn reports only its identity, while failed and interrupted turns never report a completion', async () => {
+  let terminal;
+  const { client } = fixture((req, send) => {
+    if (req.method==='thread/resume') return send({id:req.id,result:{thread:{status:{type:'idle'}}}});
+    if (req.method==='turn/start') send({id:req.id,result:{turn:terminal}});
+  });
+  const received = [];
+  const onCompleted = async turn=>{received.push(turn); throw new Error('display failed');};
+  try {
+    terminal = {id:'direct',status:'completed',items:[],completedAt:null};
+    assert.equal(await client.sendTurn('t','prompt',{onCompleted}), '本轮已完成，Codex 没有返回文字回复。');
+    for (const status of ['failed','interrupted']) {
+      terminal = {id:status,status,completedAt:77,items:[]};
+      await assert.rejects(client.sendTurn('t','prompt',{onCompleted}));
+    }
+    assert.deepEqual(received,[{id:'direct',status:'completed',hasAssistantText:false}]);
+  } finally {client.close();}
 });
 
 test('a busy thread is released without sending a turn, and failed turns surface the Codex error', async () => {

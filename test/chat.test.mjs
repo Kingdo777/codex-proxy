@@ -78,8 +78,8 @@ function fixture(getDefaultScene = () => 'pc', callbacks = {}) {
     codex, getDefaultScene,
     getSession: id => sessions.get(id),
     saveSession: (id, value) => sessions.set(id, structuredClone(value)),
-    send: (id, text, scene) => messages.push({ id, text, scene }),
-    sendProgress: (id, text) => notices.push({ id, text }),
+    send: (id, text, scene, deliveredTurn) => messages.push({ id, text, scene, deliveredTurn }),
+    sendProgress: (id, text, scene, deliveredTurn) => notices.push({ id, text, scene, deliveredTurn }),
     runPrompt: operation => operation(),
     ...callbacks,
   });
@@ -96,7 +96,7 @@ function fixture(getDefaultScene = () => 'pc', callbacks = {}) {
     for (const input of inputs) last = await send(input);
     return last;
   }
-  return { local, remote, send, sequence, sessions, notices, connections };
+  return { local, remote, send, sequence, sessions, messages, notices, connections };
 }
 
 const menu = text => text.slice(text.lastIndexOf('\n\n---\n\n'));
@@ -131,7 +131,7 @@ test('a chat can query, enable and disable its own completion reminders without 
   assert.deepEqual(f.local.writes, []);
 });
 
-test('only detailed replies showing the latest completed turn acknowledge its exact connection and identity', async () => {
+test('viewing a completed turn acknowledges its own connection and identity; only the latest view advances read-through', async () => {
   const receipts = [];
   const f = fixture(()=>'mobile', { onTurnRead:(sessionId, turn) => receipts.push({sessionId, ...turn}) });
   f.local.turns.at(-1).status = 'completed';
@@ -146,7 +146,7 @@ test('only detailed replies showing the latest completed turn acknowledge its ex
   assert.doesNotMatch(await f.send('?'), /远程最新答复/);
   await f.send('/models');
   assert.match(await f.send('/history 2'), /第一轮答复/);
-  assert.deepEqual(receipts, []);
+  assert.deepEqual(receipts.splice(0), [{sessionId:'test',connectionId:'remote',threadId:'t',turnId:'old',readThrough:false}]);
   assert.match(await f.send('/history'), /远程最新答复/);
   assert.match(await f.send('/status'), /远程最新答复/);
   assert.deepEqual(receipts.splice(0), [remote, remote]);
@@ -163,21 +163,65 @@ test('only detailed replies showing the latest completed turn acknowledge its ex
   assert.deepEqual(receipts, []);
 });
 
-test('automatic progress and final delivery do not count as human views, and a failed handoff leaves a manual view unread', async () => {
+test('saved and prefixed full replies acknowledge exactly the turn shown; shortcut headings and cached notices do not', async () => {
+  const reads = [];
+  const f = fixture(() => 'pc', {onTurnRead:(_sessionId, turn) => reads.push(turn.turnId)});
+  const finish = id => f.local.turns.push({id,status:'completed',assistantText:'result-' + id});
+  finish('A');
+  await f.sequence(['2','1','1']);
+  assert.deepEqual(reads.splice(0), ['A']);
+  finish('B');
+  assert.doesNotMatch(await f.send('?'), /result-B/);
+  finish('C');
+  assert.match(await f.send('99'), /result-B/);
+  assert.deepEqual(reads.splice(0), ['B']);
+  assert.match(await f.sequence(['/scene','2']), /当前显示场景：手机[\s\S]*result-C/);
+  assert.match(await f.sequence(['/scene','2']), /当前显示场景：手机[\s\S]*result-C/);
+  assert.deepEqual(reads.splice(0), ['C','C']);
+  await f.send('/models');
+  finish('D');
+  assert.match(await f.send('0'), /result-D/);
+  assert.deepEqual(reads.splice(0), ['D']);
+  await f.send('/rename renamed');
+  assert.match(await f.send('99'), /对话名称已更新/);
+  assert.deepEqual(reads, []);
+
+  // v4 once stored the rendered text without its source turn.
+  delete f.sessions.get('test').stack.at(-1).bodyRead;
+  finish('E');
+  assert.match(await f.send('99'), /result-E/);
+  assert.deepEqual(reads.splice(0), ['E']);
+  f.sessions.get('test').menuVersion = 3;
+  finish('F');
+  assert.match(await f.send('4'), /菜单已更新[\s\S]*result-F/);
+  assert.deepEqual(reads, ['F']);
+});
+
+test('the automatic final answer carries its own confirmed turn without marking it read; progress, failures and empty replies carry no position', async () => {
   const receipts = [];
   const f = fixture(()=>'pc', {
     onTurnRead:(sessionId, turn)=>receipts.push({sessionId,...turn}),
   });
   await f.sequence(['2','1','1','3']);
-  f.local.api.sendTurn = async (threadId, text) => {
+  f.local.api.sendTurn = async (threadId, text, {onCompleted}) => {
     if (text === '失败') throw new Error('终端失败');
+    if (text === '空结果') {
+      onCompleted({id:'empty', status:'completed', hasAssistantText:false});
+      return '本轮已完成，Codex 没有返回文字回复。';
+    }
+    onCompleted({id:'exact-turn', status:'completed', completedAt:100});
     // Another client can finish another turn before the reply is handed off.
     f.local.turns.push({id:'different-turn', status:'completed', assistantText:'其他结果'});
     return '本轮结果';
   };
   assert.match(await f.send('执行'), /本轮结果/);
+  assert.deepEqual(f.messages.at(-1).deliveredTurn, {connectionId:'local',threadId:'t',turnId:'exact-turn',completedAt:100000,readThrough:false});
+  assert.ok(f.notices.every(message => !message.deliveredTurn));
   assert.deepEqual(receipts, []);
   assert.match(await f.send('失败'), /终端失败/);
+  assert.equal(f.messages.at(-1).deliveredTurn, undefined);
+  await f.send('空结果');
+  assert.equal(f.messages.at(-1).deliveredTurn, undefined);
   assert.deepEqual(receipts, []);
 
   const handler = createChatHandler({ codex:f.local.api, getSession:()=>f.sessions.get('test'), saveSession:()=>{},

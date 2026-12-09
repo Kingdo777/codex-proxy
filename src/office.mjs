@@ -170,7 +170,6 @@ export class OfficeWorker {
   async runJob(job, waiting) {
     let state;
     const replies = [];
-    const seenTurns = [];
     const getSession = () => this.store.session(job.account, job.sessionId);
     const getDefaultScene = () => this.store.defaultScene();
     const currentState = () => waiting.has(job.id) ? getSession() : state ?? getSession();
@@ -182,7 +181,8 @@ export class OfficeWorker {
       completionNotifications: (_id, enabled) => enabled === undefined
         ? this.store.completionEnabled(job.account, job.sessionId)
         : this.store.setCompletionEnabled(job.account, job.sessionId, enabled),
-      onTurnRead: (_id, turn) => { seenTurns.push(turn); },
+      // Explicit views are reported after send() has attached the rendered body.
+      onTurnRead: (_id, turn) => { replies.at(-1).readTurn = turn; },
       saveSession: (_id, updated) => { state = updated; },
       runPrompt: operation => {
         if (waiting.size >= CONCURRENCY) throw new Error('同时生成的对话已满，请稍后再发送。');
@@ -192,14 +192,16 @@ export class OfficeWorker {
         return operation();
       },
       sendProgress: (_id, text, scene) => { this.store.addReply(job, text, replyScene(scene)); this.schedule(); },
-      send: (_id, text, scene) => { replies.push({text, scene:replyScene(scene)}); }
+      send: (_id, text, scene, resultTurn) => {
+        replies.push({text, scene:replyScene(scene), readTurn:job.account === SIMULATOR_ACCOUNT ? resultTurn : undefined});
+      }
     });
     try {
       await handler({ sessionId: job.sessionId, text: job.text });
     } catch {
       replies.push(menuReply('处理消息时遇到错误。', currentState(), getDefaultScene()));
     }
-    this.store.finishJob(job, waiting.has(job.id) ? undefined : state, replies, seenTurns);
+    this.store.finishJob(job, waiting.has(job.id) ? undefined : state, replies);
   }
 
   async sendReply(settings, reply) {

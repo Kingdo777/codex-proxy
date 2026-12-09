@@ -174,8 +174,13 @@ class TurnTracker {
       this.publicError = codexErrorText(params.error) || this.publicError;
     } else if (method === 'turn/completed') {
       const turn = params.turn;
-      if (turn.status === 'completed') this.resolve(summarizeTurn(turn).assistantText || this.answer);
-      else {
+      if (turn?.id !== this.turnId) return;
+      if (turn.status === 'completed') {
+        const answer = summarizeTurn(turn).assistantText || this.answer;
+        const completed = {id:turn.id,status:turn.status,hasAssistantText:Boolean(answer.trim())};
+        if (Number.isSafeInteger(turn.completedAt) && turn.completedAt >= 0) completed.completedAt = turn.completedAt;
+        this.resolve({ answer, completed });
+      } else {
         const error = new Error(codexErrorText(turn.error?.message) || this.errorMessage ||
           (turn.status === 'interrupted' ? '本轮对话已中断。' : 'Codex 未能完成本轮对话。'));
         error.publicMessage = turnErrorMessage(turn, this.publicError) || error.message;
@@ -1010,7 +1015,7 @@ export class CodexClient {
     return this.request('turn/steer', { threadId, expectedTurnId: currentId, input: textInput(text) });
   }
 
-  async sendTurn(threadId, text, { model, onProgress } = {}) {
+  async sendTurn(threadId, text, { model, onProgress, onCompleted } = {}) {
     if (this.compactions.has(threadId)) throw new Error('这条对话正在压缩上下文，请稍后继续。');
     if (this.turns.has(threadId)) throw new Error('这个对话正在处理上一条消息。');
     const tracker = new TurnTracker(onProgress);
@@ -1030,7 +1035,11 @@ export class CodexClient {
         ...(model ? { model } : {}),
       });
       tracker.started(result.turn);
-      const answer = await tracker.done;
+      const { answer, completed } = await tracker.done;
+      if (onCompleted) {
+        // A display callback cannot change the outcome of a completed Codex turn.
+        try { await onCompleted(completed); } catch {}
+      }
       return answer || '本轮已完成，Codex 没有返回文字回复。';
     } catch (error) {
       tracker.identity.reject(error);

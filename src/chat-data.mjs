@@ -238,10 +238,10 @@ export function threadHeading(thread) {
   return titleOf(thread) + '（' + headingStatus(thread) + '）';
 }
 
-export function completedReadPosition(turn) {
+export function completedReadPosition(turn, readThrough = true) {
   if (turn?.status !== 'completed' || typeof turn.id !== 'string' || !turn.id) return;
   const completedAt = appServerMilliseconds(turn.completedAt);
-  return { turnId:turn.id, readThrough:true, ...(completedAt !== null && { completedAt }) };
+  return { turnId:turn.id, readThrough, ...(completedAt !== null && { completedAt }) };
 }
 
 const tokenCount = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 });
@@ -313,7 +313,7 @@ export async function readHistory(codex, id, arg) {
     if (!turnMessage || (message && message !== turnMessage)) content.push(errorSection(message, '对话系统错误'));
   }
   return { body: conversationBody(heading, content, '本轮暂无消息内容。'), older: page < turns.length || thread.hasMoreTurns, newer: page > 1,
-    readPosition:page === 1 ? completedReadPosition(turn) : undefined };
+    readPosition:completedReadPosition(turn, page === 1) };
 }
 
 export async function projectStatus(codex, project) {
