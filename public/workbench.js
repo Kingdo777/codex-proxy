@@ -1,13 +1,15 @@
 import { element, markdown } from './workbench-render.js';
 import { selectedSkills, updateMentions, skillPicker, workbenchActions } from './workbench-tools.js';
+import { backendManager } from './workbench-backends.js';
 
 const states = {
   active:'进行中', idle:'空闲', error:'出错', unknown:'状态未确认',
   inProgress:'进行中', completed:'已完成', failed:'失败', interrupted:'已中断',
 };
-const refreshMs = {projects:30000, connecting:2000, threads:12000, content:6000, generating:1400};
+const refreshMs = {projects:30000, recent:15000, connecting:2000, threads:12000, content:6000, generating:1400};
 const newThreadSyncMs=10000;
 const keyOf = scope => JSON.stringify([scope.connectionId,scope.projectId,scope.threadId]);
+const recentKey = row => keyOf({...row,threadId:row.id});
 function getSaved(key) {
   try { return JSON.parse(sessionStorage.getItem(key)); } catch { return null; }
 }
@@ -38,21 +40,28 @@ export function mountWorkbench(root) {
   let disposed = false, savedRoute = null, backend = null, reloading = false, hasTreeState=false;
   const storageKey = name => 'codex-proxy.workbench.v2/'+encodeURIComponent(backend)+'/'+name;
   const draftKey = selected => storageKey('draft/'+keyOf(selected));
+  function reloadBackend() {
+    if (disposed || reloading) return;
+    reloading=true; root.inert=true; window.location.reload();
+  }
   async function post(action,payload,signal) {
     const headers={'Content-Type':'application/json'};
     if (backend) headers['X-Workbench-Backend']=backend;
     const response=await fetch('/api/workbench/'+action,{method:'POST',cache:'no-store',headers,
       body:JSON.stringify(payload),signal:AbortSignal.any([signal,AbortSignal.timeout(30000)])});
-    if (response.status===412 && !signal.aborted && !disposed && !reloading) {
-      reloading=true; window.location.reload();
-    }
+    if (response.status===412 && !signal.aborted) reloadBackend();
     const data=await response.json().catch(()=>null);
+    if (disposed || reloading || signal.aborted) throw new DOMException('页面已更新','AbortError');
+    const responseBackend=response.headers.get('X-Workbench-Backend');
+    if (backend && responseBackend && backend!==responseBackend) {
+      reloadBackend(); throw new DOMException('工作台后端已切换','AbortError');
+    }
     if (!response.ok || !data) {
       const error=new Error(typeof data?.error==='string'?data.error:'无法读取服务响应（HTTP '+response.status+'）');
       error.status=response.status; error.code=data?.code; throw error;
     }
-    if (!backend && action==='projects' && !signal.aborted && !disposed) {
-      backend=response.headers.get('X-Workbench-Backend') || 'simulator';
+    if (!backend && ['recent','projects'].includes(action)) {
+      backend=responseBackend || 'simulator';
       savedRoute=getSaved(storageKey('selection'));
       const tree=getSaved(storageKey('tree'));
       hasTreeState=Boolean(tree);
@@ -62,20 +71,24 @@ export function mountWorkbench(root) {
     return data;
   }
   let hosts=[], current=null, projectsVersion='', catalogError=false, manual=false, intent=0;
+  let recentRows=[], recentPending=false, recentUnsupported=false, recentSettled=false;
+  const unavailableRecent=new Map();
   const hostOpen=new Map(), projectOpen=new Set(), branches=new Map();
   const labels=new Map();
   const filteredHosts=new Map(), filteredProjects=new Map();
   const requests=new Map(), timers=new Map(), drafts=new Map(), creations=new Map();
   root.classList.add('wb-root');
   document.body.classList.add('wb-page');
-  root.innerHTML='<header class="wb-head"><h1>对话工作台</h1><button type="button" class="button wb-refresh" id="wb-refresh"><span aria-hidden="true">↻</span>刷新</button></header>'+
-    '<div class="wb-layout" data-step="tree"><nav class="wb-pane wb-tree" aria-labelledby="wb-tree-heading"><div class="wb-pane-head"><h2 id="wb-tree-heading">主机与项目</h2></div>'+
-    '<div class="wb-tree-tools"><button type="button" id="wb-new-project">创建项目</button><button type="button" id="wb-add-connection">添加远程连接</button></div><input class="wb-search" id="wb-tree-filter" type="search" aria-label="搜索主机、项目或已加载的对话" placeholder="搜索主机、项目或对话"><div class="wb-note" id="wb-tree-note" role="status"></div><div class="wb-list" id="wb-tree-list"></div></nav>'+
+  root.innerHTML='<header class="wb-head"><h1>对话工作台</h1><div class="wb-head-tools"><button type="button" class="button" id="wb-backends" aria-haspopup="dialog">管理后端</button><button type="button" class="button wb-refresh" id="wb-refresh"><span aria-hidden="true">↻</span>刷新</button></div></header>'+
+    '<div class="wb-layout" data-step="tree"><nav class="wb-pane wb-tree" aria-label="对话导航"><div class="wb-pane-head"><h2 id="wb-tree-heading">主机与项目</h2></div>'+
+    '<div class="wb-tree-tools"><button type="button" id="wb-new-project">创建项目</button><button type="button" id="wb-add-connection">添加远程连接</button></div><input class="wb-search" id="wb-tree-filter" type="search" aria-label="搜索主机、项目或已加载的对话" placeholder="搜索主机、项目或对话"><div class="wb-note" id="wb-tree-note" role="status"></div>'+
+    '<div class="wb-list" id="wb-tree-list"><details id="wb-recent" class="wb-host" open><summary class="wb-host-row"><span class="wb-chevron" aria-hidden="true"></span><strong class="wb-host-name">最近对话</strong></summary><div class="wb-host-children"><div id="wb-recent-list" aria-label="跨主机最近对话"></div><p class="wb-note" id="wb-recent-note" role="status"></p></div></details></div></nav>'+
     '<section class="wb-pane wb-chat" aria-label="对话正文"><p id="wb-chat-empty" class="wb-chat-empty">选择一条对话，查看进展与聊天记录。</p><div class="wb-chat-head" hidden><button type="button" class="wb-back" id="wb-back-tree">‹ 主机与项目</button><div class="wb-chat-subject"><h2 id="wb-chat-title">对话</h2><span id="wb-chat-status"></span></div><p id="wb-chat-location" class="wb-location"></p><div class="wb-chat-tools"><button id="wb-rename" type="button">重命名</button><button id="wb-model" type="button">切换模型</button><button id="wb-context" type="button">上下文</button></div></div>'+
     '<div class="wb-note" id="wb-content-note" role="status"></div><div class="wb-transcript" id="wb-transcript" role="region" aria-label="聊天记录" tabindex="0" hidden></div>'+
     '<form class="wb-compose" id="wb-compose" hidden><div class="wb-send-note" role="status" id="wb-send-note"></div><button class="wb-resolve" id="wb-resolve-send" type="button" hidden>已核对，结束本次请求</button><label class="wb-label" for="wb-input">消息</label><div class="wb-input-wrap"><textarea id="wb-input" rows="2" placeholder="继续这条对话…" aria-label="消息" aria-autocomplete="list" aria-controls="wb-skills" aria-expanded="false"></textarea><div class="wb-skills" id="wb-skills" role="listbox" aria-label="可用技能" hidden></div></div><div class="wb-compose-actions"><small>输入 $ 选技能 · Enter 发送</small><button class="button primary" type="submit" id="wb-send">发送</button></div></form></section></div>';
   const find=selector=>root.querySelector(selector);
   const layout=find('.wb-layout'), tree=find('.wb-tree'), list=find('#wb-tree-list'), filter=find('#wb-tree-filter');
+  const recentPanel=find('#wb-recent'), recentList=find('#wb-recent-list');
   const log=find('#wb-transcript'), input=find('#wb-input'), sendButton=find('#wb-send'), refreshButton=find('#wb-refresh');
   const picker=skillPicker({input,popup:find('#wb-skills'),current:()=>current,post,signal:life.signal,commit:acceptInput});
   const actions=workbenchActions({root,post,signal:life.signal,current:()=>current,hosts:()=>hosts,hostLabel,storageKey,getSaved,save,
@@ -103,9 +116,12 @@ export function mountWorkbench(root) {
         stopLayer('content');refresh('content');
       }
       displayTree();
+      forceRecent();
     }
   });
+  backendManager({root,button:find('#wb-backends'),signal:life.signal,reload:reloadBackend});
   function forceCatalog() {stopLayer('projects');refresh('projects',null,false,true);}
+  function forceRecent() {stopLayer('recent');refresh('recent',null,false,true);}
 
   function note(id,text,bad=false) {
     const target=find('#wb-'+id+'-note');
@@ -151,6 +167,40 @@ export function mountWorkbench(root) {
   function branchKey(button,id) { return branches.get(keyFor(button.dataset.connectionId,id)); }
   function currentBranch(branch) {
     return current?.scope.connectionId===branch.scope.connectionId && current.scope.projectId===branch.scope.projectId;
+  }
+  function matchingRecent(query) {
+    if (!query) return recentRows;
+    return recentRows.filter(row=>{
+      const host=hosts.find(h=>h.id===row.connectionId);
+      return [row.title || '未命名对话',host && hostLabel(host),row.connectionName,row.projectName].join(' ').toLowerCase().includes(query);
+    });
+  }
+  function drawRecent() {
+    const fragment=document.createDocumentFragment(), query=filter.value.trim().toLowerCase(), rows=matchingRecent(query);
+    recentPanel.hidden=Boolean(query && !rows.length);
+    const focused=recentList.contains(document.activeElement) ? document.activeElement.dataset.wbRecent : null;
+    for (const row of rows) {
+      const branch=branchFor(row), host=hosts.find(h=>h.id===row.connectionId);
+      const button=element('button','wb-recent-row');
+      button.type='button';button.dataset.wbRecent=recentKey(row);
+      if(current && keyOf(current.scope)===button.dataset.wbRecent) button.setAttribute('aria-current','page');
+      button.append(element('strong','',row.title || '未命名对话'),
+        element('small','',[(host?hostLabel(host):row.connectionName || row.connectionId),branch?.item.name || row.projectName || row.projectId].join(' / ')));
+      fragment.append(button);
+    }
+    recentList.replaceChildren(fragment);
+    if(focused) [...recentList.children].find(b=>b.dataset.wbRecent===focused)?.focus({preventScroll:true});
+  }
+  function recentBranch(row) {
+    let branch=branchFor(row);
+    if(!branch) {
+      const key=keyFor(row.connectionId,row.projectId);
+      const host=hosts.find(h=>h.id===row.connectionId) || {id:row.connectionId,name:row.connectionName};
+      branch={key,scope:{connectionId:row.connectionId,projectId:row.projectId},host,item:{id:row.projectId,name:row.projectName},
+        recentOnly:true,threads:[],recent:new Map()};
+      branches.set(key,branch);
+    }
+    return branch;
   }
   function bind(button,field,id,branch) {
     button.type='button'; button.dataset[field]=id;
@@ -227,9 +277,10 @@ export function mountWorkbench(root) {
       }
       fragment.append(section);
     }
-    if (!fragment.childNodes.length) fragment.append(element('p','wb-hint',query?'没有匹配的主机、项目或已加载的对话。':'暂无可用主机。'));
-    const focus=list.contains(document.activeElement)?JSON.stringify(document.activeElement.dataset):null, top=list.scrollTop;
-    list.replaceChildren(fragment); list.scrollTop=top;
+    if (!fragment.childNodes.length && (!query || !matchingRecent(query).length)) fragment.append(element('p','wb-hint',query?'没有匹配的主机、项目或已加载的对话。':'暂无可用主机。'));
+    const focus=list.contains(document.activeElement) && !recentPanel.contains(document.activeElement)?JSON.stringify(document.activeElement.dataset):null, top=list.scrollTop;
+    while (recentPanel.nextSibling) recentPanel.nextSibling.remove();
+    list.append(fragment); list.scrollTop=top;
     if (focus) [...list.querySelectorAll('button')].find(b=>JSON.stringify(b.dataset)===focus)?.focus({preventScroll:true});
     syncLists();
   }
@@ -264,6 +315,7 @@ export function mountWorkbench(root) {
     current?.olderController?.abort();
     if (current) { current.observer.disconnect(); clearTimeout(current.readTimer); current.readsController.abort(); }
     current=null; log.replaceChildren(); input.value=''; note('content',''); note('send','');
+    for (const b of recentList.querySelectorAll('[aria-current]')) b.removeAttribute('aria-current');
   }
   function removedThread(message) {
     closeThread(); showPane('tree'); displayTree(); note('tree',message,true);
@@ -285,7 +337,7 @@ export function mountWorkbench(root) {
     }
     current={id:thread.id,scope:selected,summary:thread,syncUntil,draft:drafts.get(key),status:thread.status,loaded:false,
       order:[],rounds:new Map(),nodes:new Map(),gaps:new Set(),visible:new Set(),acknowledged:new Set(),readsController:new AbortController()};
-    observeResults(current); showPane(step); displayTree();
+    observeResults(current); showPane(step); displayTree();drawRecent();
     setText(find('#wb-chat-title'),thread.title || '未命名对话');
     setText(find('#wb-chat-location'),hostLabel(branch.host)+' / '+(branch.item.name || branch.item.id));
     find('#wb-chat-status').replaceChildren(statusNode(thread.status));
@@ -426,7 +478,7 @@ export function mountWorkbench(root) {
       for (const item of host.projects || []) {
         const key=keyFor(host.id,item.id);
         const branch=branches.get(key) || {key,scope:{connectionId:host.id,projectId:item.id},threads:[],recent:new Map()};
-        Object.assign(branch,{host,item}); branches.set(key,branch); found.add(key);
+        Object.assign(branch,{host,item,recentOnly:false}); branches.set(key,branch); found.add(key);
       }
     }
     for (const [key,branch] of branches) {
@@ -434,6 +486,11 @@ export function mountWorkbench(root) {
       const host=hosts.find(h=>h.id===branch.scope.connectionId);
       stopLayer(key);
       if (host?.error || host?.pending) {branch.host=host; continue;}
+      if (branch.recentOnly && currentBranch(branch)) {
+        if (host) branch.host=host;
+        refresh('content',null,true);
+        continue;
+      }
       branches.delete(key); projectOpen.delete(key);
       if (currentBranch(branch)) removedThread('原项目已移除，请重新选择。');
     }
@@ -441,22 +498,28 @@ export function mountWorkbench(root) {
       const branch=branchFor(current.scope);
       if (branch) setText(find('#wb-chat-location'),hostLabel(branch.host)+' / '+(branch.item.name || branch.item.id));
     }
-    if (savedRoute) {
-      const branch=branchFor(savedRoute), host=hosts.find(h=>h.id===savedRoute.connectionId);
-      if (branch) {
-        if (savedRoute.threadId) {
-          if (!hasTreeState) {hostOpen.set(host.id,true); projectOpen.add(branch.key); saveTree();}
-          chooseThread(branch,{id:savedRoute.threadId,title:savedRoute.title},savedRoute.pane==='tree'?'tree':'content',
-            Math.min(Number(savedRoute.syncUntil) || 0,Date.now()+newThreadSyncMs));
-        }
-        else {hostOpen.set(host.id,true); projectOpen.add(branch.key); savedRoute=null; saveTree();}
-      } else if (!host?.pending && !host?.error) { savedRoute=null; saveSelection(); }
+    restoreSelection();
+    displayTree();drawRecent();
+  }
+  function restoreSelection() {
+    if (!savedRoute) return;
+    const route=savedRoute, row=recentRows.find(r=>recentKey(r)===keyOf(route));
+    const branch=branchFor(route) || (row && recentBranch(row));
+    if (branch) {
+      if (!hasTreeState || !route.threadId) {hostOpen.set(route.connectionId,true); projectOpen.add(branch.key); saveTree();}
+      if (route.threadId) chooseThread(branch,row || {id:route.threadId,title:route.title},route.pane==='tree'?'tree':'content',
+        Math.min(Number(route.syncUntil) || 0,Date.now()+newThreadSyncMs));
+      else savedRoute=null;
+    } else {
+      const host=hosts.find(h=>h.id===route.connectionId);
+      if (projectsVersion && recentSettled && !host?.pending && !host?.error) {savedRoute=null;saveSelection();}
     }
-    displayTree();
   }
   function contentVisible() { return Boolean(current && log.getClientRects().length); }
+  function recentVisible() { return recentPanel.open && tree.getClientRects().length>0; }
   async function refresh(layer,branch=null,verifyMissing=false,forceCatalog=false) {
     if (document.hidden || disposed || (layer==='content' && !(contentVisible() || (verifyMissing && current))) ||
+        (layer==='recent' && (!recentVisible() || (recentUnsupported && !manual && !forceCatalog))) ||
         (branch && (!branch.rendered || !tree.getClientRects().length || branch.host.error || branch.host.pending))) return;
     const key=branch?.key || layer;
     if (requests.has(key)) return requests.get(key).promise;
@@ -464,7 +527,7 @@ export function mountWorkbench(root) {
     const controller=new AbortController(), v=current;
     const token={controller}; requests.set(key,token);
     let waitingForNewThread=false;
-    const payload=layer==='projects'?(manual || forceCatalog?{refresh:true}:{}):branch?branch.scope:v.scope;
+    const payload=['projects','recent'].includes(layer)?(manual || forceCatalog?{refresh:true}:{}):branch?branch.scope:v.scope;
     token.promise=(async()=>{
       try {
         const data=await post(layer,payload,controller.signal);
@@ -472,6 +535,18 @@ export function mountWorkbench(root) {
         if (layer==='projects') {
           if (!find('#wb-tree-note').classList.contains('wb-error') || catalogError) note('tree','');
           catalogError=false; updateHosts(data);
+          if(!requests.has('recent') && !timers.has('recent')) refresh('recent');
+        } else if (layer==='recent') {
+          recentUnsupported=false; recentPending=Boolean(data.pending);
+          recentSettled=!recentPending && !data.unavailableHosts?.length;
+          for (const [key,expires] of unavailableRecent) {
+            if (Date.now()>=expires || !data.threads.some(row=>recentKey(row)===key)) unavailableRecent.delete(key);
+          }
+          const rows=data.threads.filter(row=>!unavailableRecent.has(recentKey(row))).slice(0,15);
+          if(JSON.stringify(rows)!==JSON.stringify(recentRows)) {recentRows=rows;drawRecent();}
+          restoreSelection();
+          const unavailable=(data.unavailableHosts || []).map(h=>h.name || h.id);
+          note('recent',[recentPending?'正在读取其他主机…':!rows.length?'暂无最近对话。':'',unavailable.length?'暂时无法连接：'+unavailable.join('、'):''].filter(Boolean).join(' '),Boolean(unavailable.length));
         } else if (layer==='threads') {
           const selected=currentBranch(branch)?current:null;
           const unlisted=selected && !data.threads.some(t=>t.id===selected.id);
@@ -511,8 +586,15 @@ export function mountWorkbench(root) {
             } else {
               const owner=branchFor(v.scope);
               if (owner) {stopLayer(owner.key);owner.recent.delete(v.id);owner.threads=owner.threads.filter(t=>t.id!==v.id);owner.version='';}
+              const key=keyOf(v.scope), index=recentRows.findIndex(row=>recentKey(row)===key);
+              if(index>=0) {unavailableRecent.set(key,Date.now()+60000);recentRows.splice(index,1);drawRecent();}
               removedThread('这条对话已移除或无法访问，请重新选择。');
+              if(index>=0) (recentList.children[index] || recentList.lastElementChild || recentPanel.querySelector('summary')).focus({preventScroll:true});
             }
+          } else if (layer==='recent') {
+            recentPending=false;recentUnsupported=e.status===501 || e.status===404;
+            if (recentUnsupported) {recentSettled=true;recentRows=[];drawRecent();restoreSelection();}
+            note('recent',recentUnsupported?'当前后端未提供最近对话，可从项目树打开。':messageOf(e),!recentUnsupported);
           } else if (branch) {
             branch.error=messageOf(e); displayTree();
           } else {
@@ -524,9 +606,10 @@ export function mountWorkbench(root) {
         if (requests.get(key)===token) {
           requests.delete(key);
           const active=v?.status==='active' || (v?.draft.notice && Date.now()<v.draft.followUntil);
-          const interval=layer==='projects' && hosts.some(h=>h.pending)?refreshMs.connecting:
+          const interval=(layer==='projects' && hosts.some(h=>h.pending)) || (layer==='recent' && recentPending)?refreshMs.connecting:
             layer==='content' && (active || waitingForNewThread)?refreshMs.generating:refreshMs[layer];
-          if (!document.hidden && !disposed && (layer!=='content' || contentVisible())) timers.set(key,setTimeout(()=>refresh(layer,branch),interval));
+          if (!document.hidden && !disposed && (layer!=='content' || contentVisible()) &&
+            (layer!=='recent' || (recentVisible() && !recentUnsupported))) timers.set(key,setTimeout(()=>refresh(layer,branch),interval));
         }
       }
     })();
@@ -551,6 +634,7 @@ export function mountWorkbench(root) {
       if (draft.text===text && JSON.stringify(selectedSkills(draft))===JSON.stringify(skills)) {draft.text='';draft.mentions=[];}
       if (current===v) picker.hide();
       if (current===v && input.value!==draft.text) input.value=draft.text;
+      forceRecent();
     } catch (e) {
       if (definitivelyRejected(e)) draft.retry=null;
       if (e.code==='outcome_unknown') draft.unknown=true;
@@ -582,7 +666,7 @@ export function mountWorkbench(root) {
       branch.recent.set(data.thread.id,{thread:data.thread,until:Date.now()+newThreadSyncMs});
       branch.version='';
       if (navigation===intent && branch.rendered) { chooseThread(branch,data.thread); input.focus({preventScroll:true}); }
-      displayTree();
+      displayTree();forceRecent();
     } catch (e) {
       attempt.error=messageOf(e);
       if (definitivelyRejected(e)) {
@@ -596,7 +680,7 @@ export function mountWorkbench(root) {
     for (const key of new Set([...timers.keys(),...requests.keys()])) stopLayer(key);
   }
   function pollAll() {
-    const jobs=[refresh('projects'),refresh('content')];
+    const jobs=[refresh('projects'),refresh('recent'),refresh('content')];
     for (const branch of branches.values()) if (branch.rendered) jobs.push(refresh('threads',branch));
     return Promise.all(jobs);
   }
@@ -608,6 +692,8 @@ export function mountWorkbench(root) {
   function updateVisibility() {
     if (disposed) return;
     syncLists();
+    if (document.hidden || !recentVisible()) stopLayer('recent');
+    else if (!requests.has('recent') && !timers.has('recent')) refresh('recent');
     if (document.hidden || !contentVisible()) {
       stopLayer('content'); current?.olderController?.abort(); if (current) clearTimeout(current.readTimer);
     } else if (!requests.has('content') && !timers.has('content')) {
@@ -615,6 +701,12 @@ export function mountWorkbench(root) {
     }
   }
   const opts={signal:life.signal};
+  recentPanel.addEventListener('toggle',updateVisibility,opts);
+  recentList.addEventListener('click',e=>{
+    const key=e.target.closest('[data-wb-recent]')?.dataset.wbRecent;
+    const row=recentRows.find(r=>recentKey(r)===key);
+    if(row) {note('tree','');chooseThread(recentBranch(row),row);}
+  },opts);
   list.addEventListener('click',e=>{
     const b=e.target.closest('button'); if (!b || b.disabled) return;
     if (b.dataset.wbHost) {
@@ -642,7 +734,7 @@ export function mountWorkbench(root) {
       }
     }
   },opts);
-  filter.addEventListener('input',()=>{filteredHosts.clear();filteredProjects.clear();displayTree();},opts);
+  filter.addEventListener('input',()=>{filteredHosts.clear();filteredProjects.clear();drawRecent();displayTree();},opts);
   find('#wb-back-tree').addEventListener('click',()=>{
     intent++; showPane('tree'); updateVisibility();
     (list.querySelector('[aria-current="page"]') || filter).focus({preventScroll:true});
@@ -687,7 +779,7 @@ export function mountWorkbench(root) {
   window.addEventListener('focus',()=>{if (current) queueRead(current);},opts);
   window.addEventListener('blur',()=>{if (current) clearTimeout(current.readTimer);},opts);
   window.addEventListener('resize',updateVisibility,opts);
-  note('tree','正在读取主机与项目…'); refresh('projects');
+  note('tree','正在读取主机与项目…'); pollAll();
   return ()=>{
     disposed=true; stopAll();
     closeThread(); life.abort(); root.replaceChildren(); root.classList.remove('wb-root'); document.body.classList.remove('wb-page');

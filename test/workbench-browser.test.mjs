@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const edge = join(process.env['ProgramFiles(x86)'] || '', 'Microsoft/Edge/Application/msedge.exe');
-const assets = new Set(['index.html','styles.css','app.js','simulator.css','simulator.js','workbench.js','workbench-tools.js','workbench-render.js','workbench.css']);
+const assets = new Set(['index.html','styles.css','app.js','simulator.css','simulator.js','workbench.js','workbench-tools.js','workbench-render.js','workbench-backends.js','workbench.css']);
 async function until(fn, message) {
   const stop = Date.now()+10000;
   let last;
@@ -233,7 +233,7 @@ test('workbench in Edge keeps host, pagination, sends, visible read receipts and
   await until(()=>records('send').length===3,'steer request');
   assert.equal(records('send').at(-1).args.expectedTurnId,'live');
   assert.ok(records('send').every(x=>x.args.connectionId==='ubuntu' && x.args.projectId==='shared' && x.args.threadId==='stable'));
-  assert.ok(requests.filter(x=>x.action!=='projects').every(x=>x.selected==='fixture-a'));
+  assert.ok(requests.every(x=>x.selected==='fixture-a' || (!x.selected && ['projects','recent'].includes(x.action))));
   const other=await command('Target.createTarget',{url:'about:blank',background:false});
   await command('Target.activateTarget',{targetId:other.targetId});
   await inPage('document.hidden && !document.hasFocus()');
@@ -319,6 +319,168 @@ test('workbench in Edge keeps host, pagination, sends, visible read receipts and
   await click(threadRow('ubuntu','slow'));await inPage('document.querySelector("#wb-transcript").textContent.includes("另一对话的回复")');
   assert.equal(await evalJs('document.querySelector("#wb-input").value'),'');
 });
+test('recent chats open the correct host and installed backends keep drafts and writes isolated in Edge',
+  {skip:!existsSync(edge),timeout:60000},async t=>{
+  const archive=await readFile(new URL('../public/workbench-plugins/example-backend.tgz',import.meta.url));
+  const requests=[], backends=[{id:'base',label:'内置测试',source:'builtin'},{id:'broken',label:'无法启动的后端',source:'configured'}];
+  const firstCatalog=Promise.withResolvers(), delayedCatalog=Promise.withResolvers();
+  let active='base', recentCalls=0, rejected=true, brokenProjects=false, listingFailure=false, firstProjects=true, obsoleteProjects=false, archived=false;
+  const list=()=>({active,backends});
+  const server=createServer(async(req,res)=>{
+    const pathname=new URL(req.url,'http://localhost').pathname;
+    if(pathname==='/workbench/plugins/example-backend.tgz'){res.writeHead(200,{'Content-Type':'application/gzip'}).end(archive);return;}
+    if(!pathname.startsWith('/api/workbench/')) {
+      const asset=pathname==='/workbench'?'index.html':pathname.slice(1);
+      if(!assets.has(asset)){res.writeHead(404).end();return;}
+      res.setHeader('content-type',asset.endsWith('.js')?'text/javascript':asset.endsWith('.css')?'text/css':'text/html; charset=utf-8');
+      res.end(await readFile(new URL('../public/'+asset,import.meta.url)));return;
+    }
+    const action=pathname.slice('/api/workbench/'.length);
+    const chunks=[];for await(const part of req)chunks.push(part);
+    const raw=Buffer.concat(chunks), type=req.headers['content-type'], args=type==='application/json'?JSON.parse(raw.toString('utf8')):null;
+    requests.push({action,args,raw,type,selected:req.headers['x-workbench-backend'],site:req.headers['sec-fetch-site'],disposition:req.headers['content-disposition']});
+    const reply=(data,code=200,identity=active)=>{res.writeHead(code,{'Content-Type':'application/json','X-Workbench-Backend':identity});res.end(JSON.stringify(data));};
+    if(action==='backends') {
+      if(listingFailure){listingFailure=false;reply({error:'暂时无法读取可用后端'},503);}else reply(list());
+      return;
+    }
+    if(req.headers['x-workbench-backend'] && active!==req.headers['x-workbench-backend']){reply({error:'已切换'},412);return;}
+    if(action==='backends/install'){
+      if(!raw.equals(archive)){reply({error:'示例包的字节不一致'},400);return;}
+      if(rejected) {rejected=false;reply({error:'插件内容校验失败'},400);return;}
+      backends.push({id:'team',label:'测试团队',source:'installed',version:'1.0.0'});reply({...list(),installed:'team'});return;
+    }
+    if(action==='backends/select'){
+      if(args.id==='broken') {reply({error:'插件初始化失败'},409);return;}
+      active=args.id;reply(list());return;
+    }
+    const hosts=['local','remote'].map(id=>({id,name:id==='local'?'本机':'SSH · 构建机',kind:id==='local'?'local':'ssh',projects:[{id:'p',name:'演示项目'}]}));
+    if(action==='projects'){
+      if(firstProjects){firstProjects=false;await firstCatalog.promise;reply({hosts:hosts.slice(0,1)});return;}
+      if(obsoleteProjects){
+        obsoleteProjects=false;await delayedCatalog.promise;
+        reply({hosts:[{id:'foreign',name:'其他后端的主机',projects:[]}]},200,'obsolete');return;
+      }
+      reply(brokenProjects?{error:'项目目录暂不可用'}:{hosts},brokenProjects?503:200);return;
+    }
+    if(action==='recent'){
+      recentCalls++;
+      const rows=Array.from({length:18},(_,i)=>({id:i<2?'same':'chat-'+i,title:i<2?'同名对话':'对话 '+i,status:'idle',
+        connectionId:i===1?'remote':'local',connectionName:i===1?'构建机':'本机',projectId:'p',projectName:'演示项目',recencyAt:1900000000-i}));
+      reply({threads:recentCalls===1?rows.slice(0,1):rows,pending:recentCalls===1,unavailableHosts:[]});return;
+    }
+    if(action==='threads'){reply({threads:[{id:'same',title:'同名对话',status:'idle'}]});return;}
+    if(action==='content'){
+      if(archived && args.connectionId==='remote'){reply({error:'对话已归档'},404);return;}
+      reply({thread:{id:'same',title:'同名对话',status:'idle'},turns:[{id:'turn',status:'completed',
+      userText:'测试',assistantText:active+' / '+args.connectionId}],hasMore:false});return;}
+    if(action==='send'){reply({accepted:true,mode:'start'});return;}
+    if(action==='read'){reply({acknowledged:true});return;}
+    if(action==='context'){reply({usage:null,compactionStatus:null});return;}
+    reply({error:'当前后端未实现'},501);
+  });
+  await new Promise(r=>server.listen(0,'127.0.0.1',r));
+  t.after(async()=>{firstCatalog.resolve();delayedCatalog.resolve();server.closeAllConnections();await new Promise(r=>server.close(r));});
+  const {command,evalJs,resize}=await openBrowser(t);
+  const $=s=>'document.querySelector('+JSON.stringify(s)+')';
+  const wait=expr=>until(()=>evalJs(expr),expr),click=s=>evalJs($(s)+'.click()');
+  const type=value=>evalJs('(()=>{const e='+$('#wb-input')+';e.value='+JSON.stringify(value)+';e.dispatchEvent(new Event("input",{bubbles:true}));})()');
+  const upload=(name,contents)=> {
+    const data=typeof contents==='number'?'new Uint8Array('+contents+')':JSON.stringify(contents);
+    return evalJs('(()=>{const transfer=new DataTransfer();transfer.items.add(new File(['+data+'],'+JSON.stringify(name)+'));const e='+$('#wb-plugin-file')+';e.files=transfer.files;e.dispatchEvent(new Event("change",{bubbles:true}));})()');
+  };
+  const recent='#wb-recent-list button', manager='.wb-backend-dialog', note=manager+' [role=status]';
+  await resize(320,640);await command('Page.navigate',{url:'http://127.0.0.1:'+server.address().port+'/workbench'});await command('Page.bringToFront');
+  await wait($('#wb-recent-note')+'?.textContent.includes("正在读取其他主机")');
+  await wait('document.querySelectorAll('+JSON.stringify(recent)+').length===15');
+  assert.deepEqual(await evalJs('[...document.querySelectorAll("#wb-recent-list small")].slice(0,2).map(n=>n.textContent)'),['本机 / 演示项目','构建机 / 演示项目']);
+  assert.equal(await evalJs('document.documentElement.scrollWidth'),320);
+  await click(recent+':nth-child(2)');await wait($('#wb-transcript')+'.textContent.includes("base / remote")');
+  assert.deepEqual(requests.find(r=>r.action==='content').args,{connectionId:'remote',projectId:'p',threadId:'same'});
+  await type('仅保留在旧后端的草稿');firstCatalog.resolve();await wait($('[data-wb-host=local]'));
+  assert.equal(await evalJs($('#wb-input')+'.value'),'仅保留在旧后端的草稿');
+  await click('#wb-back-tree');await click('#wb-refresh');await until(()=>requests.some(r=>r.action==='recent' && r.args.refresh),'manual cross-host recent refresh');
+  await wait('!'+$('#wb-refresh')+'.disabled && '+$('[data-wb-host=local]'));
+  for (const [width,height] of [[1280,740],[320,640]]) {
+    await resize(width,height);
+    await click('#wb-recent summary');
+    const layout=await evalJs(`(()=>{
+      const get=s=>document.querySelector(s), tree=get('#wb-tree-list'), recent=get('#wb-recent'), summary=recent.querySelector('summary');
+      const local=get('[data-wb-host=local]');tree.scrollTop=0;
+      const rect=e=>e.getBoundingClientRect(), headerBottom=Math.max(...['#wb-tree-heading','.wb-tree-tools','#wb-tree-filter'].map(s=>rect(get(s)).bottom));
+      return {siblings:recent.parentElement===tree && recent.nextElementSibling===local.parentElement,
+        aligned:Math.abs(rect(summary.querySelector('strong')).x-rect(local.querySelector('strong')).x)<1 && Math.abs(rect(summary).height-rect(local).height)<1,
+        gap:rect(local).top-rect(summary).bottom,toolsAbove:headerBottom<=rect(summary).top,
+        collapsed:!recent.open && Math.abs(rect(recent).height-rect(summary).height)<1,
+        noOverflow:document.documentElement.scrollWidth===innerWidth};
+    })()`);
+    assert.deepEqual([layout.siblings,layout.aligned,layout.toolsAbove,layout.collapsed,layout.noOverflow],[true,true,true,true,true],'tree header layout at '+width);
+    assert.ok(layout.gap>=0 && layout.gap<=6,'recent is immediately above local at '+width);
+    await click('#wb-recent summary');
+    const scrolled=await evalJs(`(()=>{
+      const get=s=>document.querySelector(s), tree=get('#wb-tree-list'), rows=get('#wb-recent-list');
+      const rect=s=>get(s).getBoundingClientRect().top, summary=rect('#wb-recent summary'), local=rect('[data-wb-host=local]'), tools=rect('#wb-tree-filter');
+      tree.scrollTop=64;const delta=tree.scrollTop;
+      const shared=delta>0 && Math.abs(summary-rect('#wb-recent summary')-delta)<1 && Math.abs(local-rect('[data-wb-host=local]')-delta)<1;
+      const result={shared,fixedTools:tools===rect('#wb-tree-filter'),full:rows.scrollHeight===rows.clientHeight && rows.children.length===15};
+      tree.scrollTop=0;return result;
+    })()`);
+    assert.deepEqual(scrolled,{shared:true,fixedTools:true,full:true},'single navigation scroll area at '+width);
+  }
+  const searchRecent=value=>evalJs('(()=>{const e='+$('#wb-tree-filter')+';e.value='+JSON.stringify(value)+';e.dispatchEvent(new Event("input",{bubbles:true}));})()');
+  await searchRecent('对话 14');await wait('document.querySelectorAll('+JSON.stringify(recent)+').length===1 && '+$(recent)+'.textContent.includes("对话 14")');
+  await searchRecent('');await wait('document.querySelectorAll('+JSON.stringify(recent)+').length===15');
+  await click(recent+':nth-child(2)');listingFailure=true;await click('#wb-backends');
+  await wait($(note)+'.textContent.includes("暂时无法读取")');await click('#wb-backends-retry');
+  await wait($(manager+' [data-wb-backend=broken]'));
+  assert.equal(await evalJs($(manager)+'.getBoundingClientRect().width<=innerWidth'),true);
+  const sampleLink=manager+' a[download$=".tgz"]';
+  assert.equal(await evalJs($(sampleLink)+'.getAttribute("href")'),'/workbench/plugins/example-backend.tgz');
+  assert.equal(await evalJs($('#wb-plugin-file')+'.accept'),'.tgz');
+  assert.equal(await evalJs($(manager+' a[href$="guide.md"]')+'.textContent'),'接口文档');
+  assert.equal(await evalJs($(manager+' a[download="backend.d.ts"]')+'.getAttribute("href")'),'/workbench/plugins/backend.d.ts');
+  await click('[data-wb-backend=broken]');await wait($(note)+'.textContent.includes("初始化失败")');
+  for(const [name,contents,error] of [['demo.json','{}','请选择 npm .tgz'],['legacy.codex-backend.json','{"manifest":{},"files":{}}','请选择 npm .tgz'],
+    ['empty.tgz',0,'文件为空'],['team.tgz',32*1024*1024+1,'超过 32 MiB']]) {
+    await upload(name,contents);assert.equal(await evalJs($('#wb-plugin-install')+'.disabled'),true);await click('#wb-plugin-install');
+    assert.ok((await evalJs($(note)+'.textContent')).includes(error));
+  }
+  await upload('TEAM.TGZ',32*1024*1024);assert.equal(await evalJs($('#wb-plugin-install')+'.disabled'),false);
+  assert.equal(requests.filter(r=>r.action==='backends/install').length,0);
+  await evalJs(`(async()=>{
+    const link=`+$(sampleLink)+`, bytes=await (await fetch(link.href)).arrayBuffer(), transfer=new DataTransfer();
+    transfer.items.add(new File([bytes],link.download,{type:'application/gzip'}));
+    const input=`+$('#wb-plugin-file')+`;input.files=transfer.files;input.dispatchEvent(new Event('change',{bubbles:true}));
+  })()`);
+  await click('#wb-plugin-install');await wait($(note)+'.textContent.includes("插件内容校验失败")');
+  await click('#wb-plugin-install');await wait($(note)+'.textContent.includes("已安装 测试团队")');
+  assert.equal(active,'base');const sent=requests.filter(r=>r.action==='backends/install');
+  assert.deepEqual(sent.map(r=>r.raw),[archive,archive]);
+  for(const r of sent) assert.deepEqual([r.type,r.site,r.selected,r.disposition],['application/octet-stream','same-origin','base',undefined]);
+  await click('[data-wb-backend=team]');await wait($('.wb-layout')+'?.dataset.step==="tree" && '+$(recent+':nth-child(2)'));
+  await click(recent+':nth-child(2)');await wait($('#wb-transcript')+'.textContent.includes("team / remote")');
+  assert.equal(await evalJs($('#wb-input')+'.value'),'');
+  await type('发到新后端');await click('#wb-send');await until(()=>requests.some(r=>r.action==='send'),'new backend accepted send');
+  assert.deepEqual(requests.filter(r=>r.action==='send').map(r=>[r.selected,r.args.text,r.args.connectionId]),[['team','发到新后端','remote']]);
+  await wait($('#wb-input')+'.value===""');await type('仅保留在新后端的草稿');
+  brokenProjects=true;await command('Page.reload');await wait($('#wb-tree-note')+'?.textContent.includes("目录暂不可用")');
+  await wait($('#wb-transcript')+'.textContent.includes("team / remote") && '+$('#wb-input')+'.value==="仅保留在新后端的草稿"');
+  archived=true;await click('#wb-refresh');await wait($('.wb-layout')+'.dataset.step==="tree" && !'+$('#wb-recent-list button[data-wb-recent*=remote]'));
+  assert.ok(await evalJs($('#wb-recent-list button[data-wb-recent*=local]')+'.textContent.includes("同名对话")'));
+  await click('#wb-refresh');await wait('!'+$('#wb-refresh')+'.disabled');
+  assert.equal(await evalJs('!!'+$('#wb-recent-list button[data-wb-recent*=remote]')),false);
+  archived=false;
+  await click('#wb-backends');await wait($('[data-wb-backend=base]'));brokenProjects=false;await click('[data-wb-backend=base]');
+  await wait($('#wb-transcript')+'?.textContent.includes("base / remote") && '+$('#wb-input')+'.value==="仅保留在旧后端的草稿"');
+  obsoleteProjects=true;await command('Page.reload');
+  await wait($('#wb-transcript')+'?.textContent.includes("base / remote") && !'+$('[data-wb-host=local]'));
+  const before=requests.filter(r=>r.action==='projects').length;
+  delayedCatalog.resolve();await until(()=>requests.filter(r=>r.action==='projects').length>before,'stale bootstrap identity forces a clean load');
+  await wait($('[data-wb-host=local]')+' && '+$('#wb-input')+'.value==="仅保留在旧后端的草稿"');
+  assert.equal(await evalJs('!!'+$('[data-wb-host=foreign]')),false);
+  assert.equal(requests.filter(r=>r.action==='send').length,1);
+});
+
 test('workbench actions and skill references follow the actual project and conversation in Edge',
   {skip:!existsSync(edge),timeout:60000},async t=>{
   const requests=[],late=Promise.withResolvers();

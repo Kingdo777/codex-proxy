@@ -5,6 +5,7 @@ import { parseSettings } from './office.mjs';
 import { effectiveScene, mobileMenuActions } from './chat.mjs';
 import { loadWorkspace, threadStatus } from './chat-data.mjs';
 import { simulatorCommandPrefix, validateWorkbenchArgs, workbenchOperations } from './workbench/contract.mjs';
+import { MAX_NPM_PACKAGE_BYTES } from './workbench/npm-package.mjs';
 
 const files = new Map([
   ['/', ['index.html', 'text/html']],
@@ -24,6 +25,10 @@ const files = new Map([
   ['/workbench.js', ['workbench.js', 'text/javascript']],
   ['/workbench-render.js', ['workbench-render.js', 'text/javascript']],
   ['/workbench-tools.js', ['workbench-tools.js', 'text/javascript']],
+  ['/workbench-backends.js', ['workbench-backends.js', 'text/javascript']],
+  ['/workbench/plugins/guide.md', ['workbench-plugins/guide.md', 'text/markdown']],
+  ['/workbench/plugins/backend.d.ts', ['workbench-plugins/backend.d.ts', 'text/plain']],
+  ['/workbench/plugins/example-backend.tgz', ['workbench-plugins/example-backend.tgz', 'application/gzip']],
   ['/workbench.css', ['workbench.css', 'text/css']],
   ['/styles.css', ['styles.css', 'text/css']]
 ]);
@@ -37,19 +42,25 @@ function json(response, status, data) {
   response.end(JSON.stringify(data));
 }
 
-async function readBody(request) {
-  if (request.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') {
-    throw new HttpError(415, '请使用 application/json。');
+async function readBytes(request, type, limit, tooLarge) {
+  if (request.headers['content-type']?.split(';')[0].trim().toLowerCase() !== type) {
+    throw new HttpError(415, '请使用 ' + type + '。');
   }
+  if (Number(request.headers['content-length']) > limit) throw new HttpError(413, tooLarge);
   let size = 0;
   const chunks = [];
   for await (const chunk of request) {
     size += chunk.length;
-    if (size > 256 * 1024) throw new HttpError(413, '消息超过 256 KiB。');
+    if (size > limit) throw new HttpError(413, tooLarge);
     chunks.push(chunk);
   }
+  return Buffer.concat(chunks, size);
+}
+
+async function readBody(request) {
+  const bytes = await readBytes(request, 'application/json', 256 * 1024, '消息超过 256 KiB。');
   let data;
-  try { data = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { throw new HttpError(400, 'JSON 格式错误。'); }
+  try { data = JSON.parse(bytes.toString('utf8')); } catch { throw new HttpError(400, 'JSON 格式错误。'); }
   if (!data || typeof data !== 'object' || Array.isArray(data)) throw new HttpError(400, '请求体必须是 JSON 对象。');
   return data;
 }
@@ -186,6 +197,23 @@ export function adminServer({ store, codex, callbackOrigin, worker, updater, wor
     if (req.headers.origin && req.headers.origin !== 'http://' + host) throw new HttpError(403, '请求来源不匹配。');
     res.setHeader('content-security-policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'");
     const path = req.url.split('?')[0];
+    if (['/api/workbench/backends', '/api/workbench/backends/install', '/api/workbench/backends/select'].includes(path)) {
+      requireWorkbenchOrigin(req, host);
+      if (path === '/api/workbench/backends') {
+        only(req, res, 'GET');
+        if (!workbench?.listBackends) throw new HttpError(503, '工作台后端管理暂不可用。');
+        return json(res, 200, await workbench.listBackends());
+      }
+      only(req, res, 'POST');
+      if (!workbench?.installBackend || !workbench?.selectBackend) throw new HttpError(503, '工作台后端管理暂不可用。');
+      if (path === '/api/workbench/backends/install') {
+        const bytes = await readBytes(req, 'application/octet-stream', MAX_NPM_PACKAGE_BYTES, '后端插件包超过 32 MiB。');
+        return json(res, 200, await workbench.installBackend(bytes));
+      }
+      const body = await readBody(req);
+      if (typeof body.id !== 'string' || !body.id || Object.keys(body).length !== 1) throw new HttpError(400, '请选择一个后端。');
+      return json(res, 200, await workbench.selectBackend(body.id,req.headers['x-workbench-backend']));
+    }
     if (path.startsWith('/api/workbench/') || path === '/api/simulator/commands') {
       only(req, res, 'POST');
       requireWorkbenchOrigin(req, host);
@@ -200,8 +228,8 @@ export function adminServer({ store, codex, callbackOrigin, worker, updater, wor
       validateWorkbenchArgs(operation, args);
       const dispatch = machine ? sendSimulatorCommand : workbench;
       if (!dispatch) throw new HttpError(503, '工作台服务暂不可用。');
-      const result = machine ? await dispatch(body.text, args) : await dispatch(operation, args, req.headers['x-workbench-backend']);
-      if (!machine && workbench.backendId) res.setHeader('x-workbench-backend', workbench.backendId);
+      const result = machine ? await dispatch(body.text, args) : await dispatch(operation, args,
+        req.headers['x-workbench-backend'], id => res.setHeader('x-workbench-backend', id));
       return json(res, 200, result);
     }
     if (path === '/api/desktop/status') {
@@ -327,7 +355,9 @@ export function adminServer({ store, codex, callbackOrigin, worker, updater, wor
     only(req, res, 'GET', 'HEAD');
     if (path === '/workbench' || path === '/workbench/') res.setHeader('referrer-policy', 'same-origin');
     const buffer = await readFile(new URL('../public/' + file[0], import.meta.url));
-    res.writeHead(200, { 'content-type': file[1] + '; charset=utf-8' });
+    const binary = file[1] === 'application/gzip';
+    if (binary) res.setHeader('content-disposition', 'attachment; filename="example-backend.tgz"');
+    res.writeHead(200, { 'content-type': binary ? file[1] : file[1] + '; charset=utf-8' });
     res.end(req.method === 'HEAD' ? undefined : buffer);
   });
 }

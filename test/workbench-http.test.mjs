@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -9,6 +10,7 @@ import { createWorkbench } from '../src/workbench/index.mjs';
 const thread = { connectionId:'remote-wsl:Ubuntu', projectId:'project:work', threadId:'thread' };
 const requests = {
   projects: {},
+  recent: {refresh:true},
   threads: { connectionId:thread.connectionId, projectId:thread.projectId },
   content: { ...thread, beforeTurnId:'earlier' },
   send: { ...thread, requestId:'submission', expectedTurnId:'running', text:'继续',skills:[{name:'docs',path:'/work/.agents/skills/docs/SKILL.md'}] },
@@ -42,6 +44,37 @@ async function configuration(t) {
   return { dir, configPath, select:id => writeFile(configPath, JSON.stringify({ backend:id })) };
 }
 
+test('plugin management accepts packages only from the local interface and rejects the retired format', async t => {
+  const {dir} = await configuration(t);
+  const workbench = createWorkbench({dataDir:dir});
+  const origin = await listen(t, adminServer({workbench}));
+  const callback = await listen(t, callbackServer({store:{settings:()=>({secret:'test'})}}));
+  const management = '/api/workbench/backends';
+  const list = () => fetch(origin + management, {headers:{origin}});
+  const install = (bytes, headers={}) => fetch(origin + management + '/install', {
+    method:'POST', headers:{origin,'content-type':'application/octet-stream',...headers},body:bytes,
+  });
+  assert.equal((await fetch(callback + management)).status,404);
+  assert.equal((await fetch(origin + management)).status,403);
+  assert.equal((await fetch(origin + management, {headers:{origin,'sec-fetch-site':'cross-site'}})).status,403);
+  const initial = await (await list()).json();
+  assert.equal(initial.active,'simulator');
+  assert.equal((await fetch(origin + '/workbench/plugins/example.codex-backend.json')).status,404);
+  const guide = await fetch(origin + '/workbench/plugins/guide.md');
+  assert.equal(guide.status,200);
+  assert.match(await guide.text(), /createBackend\(context\)/);
+  const legacy = JSON.stringify({manifest:{apiVersion:1,id:'old',name:'旧后端',version:'1.0.0'},
+    files:{'index.mjs':'export function createBackend() {}'}});
+  assert.equal((await install(legacy, {origin:'https://other.invalid'})).status,403);
+  assert.equal((await install(legacy, {'content-type':'application/json'})).status,415);
+  const rejected = await install(legacy);
+  assert.equal(rejected.status,400);
+  assert.match((await rejected.json()).error,/npm pack|\.tgz/);
+  assert.deepEqual(await (await list()).json(),initial);
+  assert.equal((await post(origin,management+'/select',{id:'old'})).status,404);
+  assert.equal((await post(origin,management+'/select',{id:'simulator',entry:'index.mjs'})).status,400);
+});
+
 test('default workbench and direct simulator machine entry delegate identical structured commands', async t => {
   const calls = [];
   const sendSimulatorCommand = async (command, args) => {
@@ -60,6 +93,86 @@ test('default workbench and direct simulator machine entry delegate identical st
     }
     assert.deepEqual(calls.splice(0), [[command,args],[command,args]]);
   }
+});
+
+test('the downloadable npm pack installs offline and its nested module and bundled dependency answer a chat', async t => {
+  const {dir} = await configuration(t);
+  const serve = () => listen(t, adminServer({workbench:createWorkbench({dataDir:dir})}));
+  const origin = await serve();
+  const release = await fetch(origin+'/workbench/plugins/example-backend.tgz');
+  assert.equal(release.status,200);
+  assert.equal(release.headers.get('content-type'),'application/gzip');
+  const types = await fetch(origin+'/workbench/plugins/backend.d.ts');
+  assert.equal(types.status,200);
+  assert.match(await types.text(),/CreateBackend/);
+  const payload = Buffer.from(await release.arrayBuffer());
+  const management = '/api/workbench/backends';
+  const installed = await fetch(origin+management+'/install',{method:'POST',
+    headers:{origin,'content-type':'application/octet-stream'},body:payload});
+  assert.equal(installed.status,200);
+  const added = await installed.json();
+  assert.equal(added.installed,'example-npm');
+  assert.equal(added.active,'simulator');
+  assert.deepEqual(added.backends.find(b=>b.id===added.installed),
+    {id:'example-npm',label:'示例 · 项目后端',version:'1.0.0',source:'installed'});
+  assert.equal((await post(origin,management+'/select',{id:'example-npm'})).status,200);
+  const restarted = await serve();
+  const request = async (op,args) => {
+    const res = await post(restarted,'/api/workbench/'+op,args,{'x-workbench-backend':'example-npm'});
+    assert.equal(res.status,200);
+    return res.json();
+  };
+  const {threads:[row]} = await request('recent',{});
+  const chat = {connectionId:row.connectionId,projectId:row.projectId,threadId:row.id};
+  const message = {...chat,text:'整包测试',requestId:'npm-test'};
+  const sent = await request('send',message);
+  assert.equal(sent.accepted,true);
+  assert.deepEqual(await request('send',message),sent);
+  assert.deepEqual((await request('content',chat)).turns.map(turn=>turn.assistantText),['收到：整包测试']);
+  assert.deepEqual(await request('read',{...chat,turnId:sent.turnId}),{acknowledged:true});
+  assert.equal((await post(restarted,management+'/select',{id:'simulator'},{'x-workbench-backend':'simulator'})).status,412);
+  assert.equal((await post(restarted,management+'/select',{id:'simulator'})).status,200);
+  assert.equal((await post(restarted,'/api/workbench/send',message,{'x-workbench-backend':'example-npm'})).status,412);
+});
+
+test('a retired plugin selection falls back to the simulator and a stale tab cannot send to a same-ID replacement', async t => {
+  const {dir} = await configuration(t);
+  const id = 'example-npm';
+  const oldRoot = join(dir,'workbench','plugins',id);
+  const manifest = {apiVersion:1,id,name:'旧包',version:'1.0.0'};
+  const marker = join(dir,'old-entry-loaded');
+  const source = `import {writeFileSync} from 'node:fs'; writeFileSync(${JSON.stringify(marker)},'executed');`;
+  const digest = createHash('sha256').update(JSON.stringify([manifest,[['index.mjs',source]]])).digest('hex');
+  await mkdir(join(oldRoot,'files'),{recursive:true});
+  await writeFile(join(oldRoot,'files','index.mjs'),source);
+  await writeFile(join(oldRoot,'manifest.json'),JSON.stringify({...manifest,entry:'index.mjs',digest}));
+  await writeFile(join(dir,'workbench','selection.json'),JSON.stringify({id,source:'installed'}));
+  const serve = () => listen(t,adminServer({workbench:createWorkbench({dataDir:dir,sendSimulatorCommand:()=>({hosts:[]})})}));
+  const origin = await serve();
+  const management = '/api/workbench/backends';
+  const status = await (await fetch(origin+management,{headers:{origin}})).json();
+  assert.equal(status.active,'simulator');
+  assert.ok(!status.backends.some(backend=>backend.id===id));
+  assert.equal((await post(origin,'/api/workbench/projects',{})).headers.get('x-workbench-backend'),'simulator');
+  assert.equal((await post(origin,management+'/select',{id})).status,404);
+
+  const pkg = await fetch(origin+'/workbench/plugins/example-backend.tgz');
+  const installed = await fetch(origin+management+'/install',{method:'POST',headers:{origin,'content-type':'application/octet-stream'},
+    body:await pkg.arrayBuffer()});
+  assert.equal(installed.status,200);
+  assert.equal((await installed.json()).active,'simulator');
+  assert.equal((await post(origin,management+'/select',{id})).status,200);
+  const afterRestart = await serve();
+  const oldTab = {'x-workbench-backend':id};
+  assert.equal((await post(afterRestart,'/api/workbench/send',requests.send,oldTab)).status,412);
+  const recent = await post(afterRestart,'/api/workbench/recent',{});
+  assert.equal(recent.status,200);
+  const refreshedTab = {'x-workbench-backend':recent.headers.get('x-workbench-backend')};
+  const {threads:[row]} = await recent.json();
+  const message = {connectionId:row.connectionId,projectId:row.projectId,threadId:row.id,text:'新会话',requestId:'after-upgrade'};
+  assert.equal((await post(afterRestart,'/api/workbench/send',message,refreshedTab)).status,200);
+  await assert.rejects(readFile(marker),{code:'ENOENT'});
+  assert.equal(await readFile(join(oldRoot,'files','index.mjs'),'utf8'),source);
 });
 
 test('a second backend needs only a directory and deployment config; a bad config can be repaired without stopping other pages', async t => {

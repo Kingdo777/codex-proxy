@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
 import { posix, win32 } from 'node:path';
-import { completedReadPosition, hasListError, listError, loadWorkspace, projectsForThreads } from './chat-data.mjs';
+import { compareRecentChats, completedReadPosition, hasListError, listError, loadWorkspace, projectsForThreads,
+  recentActivity, recentChatLimit, recentChatsOnHost } from './chat-data.mjs';
 import { codexErrorText } from './codex-error.mjs';
 import { simulatorCommandPrefix, validateWorkbenchArgs, workbenchOperations } from './workbench/contract.mjs';
-import { createSimulatorProjectReader } from './simulator-agent-projects.mjs';
+import { createHostListReader, createSimulatorProjectReader } from './simulator-agent-projects.mjs';
 
 const pageSize = 20;
 function fail(status, message) { return Object.assign(new Error(message), {status}); }
@@ -83,6 +84,12 @@ export function createSimulatorAgent({codex, store}) {
   const clientOf = id => codex.forConnection ? codex.forConnection(id) : codex;
 
   const projects = createSimulatorProjectReader({codex,hosts,clientOf});
+  const recentHosts = createHostListReader({hosts,fallback:()=>({threads:[]}),async read(host) {
+    const {chats,unavailable} = await recentChatsOnHost(codex,host,recentChatLimit,true);
+    return {threads:chats.map(t=>({...summary(t),recencyAt:recentActivity(t),
+      connectionId:t.connectionId,connectionName:host.name,projectId:t.projectId,projectName:t.projectName})),
+      ...(unavailable && {error:'暂时无法读取此主机的全部最近对话。'})};
+  }});
 
   async function selected(args, command) {
     const host = (await hosts({includeAliases:true})).find(h => h.id === args.connectionId);
@@ -108,6 +115,11 @@ export function createSimulatorAgent({codex, store}) {
 
   async function operate(command, args, issuing) {
     if (command === 'projects') return projects(args);
+    if (command === 'recent') {
+      const {hosts} = await recentHosts(args);
+      return {threads:hosts.flatMap(h=>h.threads).sort(compareRecentChats).slice(0,recentChatLimit),
+        unavailableHosts:hosts.filter(h=>h.error).map(({id,name})=>({id,name})),pending:hosts.some(h=>h.pending)};
+    }
     if (command === 'addConnection') {
       requireMethod(codex,'addConnection');
       issuing();
@@ -274,6 +286,6 @@ export function createSimulatorAgent({codex, store}) {
     return pending;
   }
   handle.busy = () => Boolean(requests.size || running.size);
-  handle.dispose = () => { closed = true; projects.dispose(); for (const cancel of cancelRequests) cancel(closedError()); };
+  handle.dispose = () => { closed = true; projects.dispose(); recentHosts.dispose(); for (const cancel of cancelRequests) cancel(closedError()); };
   return handle;
 }

@@ -590,6 +590,31 @@ test('remote menus discover new hosts and never send old selections or prompts t
   assert.deepEqual(f.remote.writes, []);
 });
 
+test('recent chat menus stop at fifteen and obsolete saved numbers refresh without opening a different chat',async () => {
+  const f=fixture();
+  f.remote.threads.length=0;
+  f.local.threads.splice(0,f.local.threads.length,...Array.from({length:24},(_,i)=>({
+    id:'chat-'+i,title:'任务 '+i,updatedAt:100-i,status:'idle',cwd:'/projects/sample',
+  })));
+  await f.send('/recent');
+  const current=()=>f.sessions.get('test').stack.at(-1);
+  assert.equal(current().options.filter(o=>o.action==='recentThread').length,8);
+  await f.send('9');
+  assert.deepEqual(current().options.filter(o=>o.action==='recentThread').map(o=>o.value.id),
+    Array.from({length:7},(_,i)=>'chat-'+(i+8)));
+  assert.ok(!current().options.some(o=>o.action==='page' && o.value>2));
+  for (const page of [2,3]) {
+    const old=current();
+    old.page=page;
+    old.options.push({action:'page',label:'下一页',value:page+1});
+    assert.match(await f.send('1'),/最近对话列表已更新/);
+    assert.equal(current().screen,'recent');
+    assert.equal(current().page,2);
+  }
+  assert.match(await f.send('7'),/任务 14/);
+  assert.deepEqual(f.local.writes,[]);
+});
+
 test('recent selections, native renames, and explicit continuation stay bound to the same host across back navigation', async () => {
   const f = fixture();
   f.remote.threads[0].updatedAt=24;

@@ -2,6 +2,7 @@ const project = ['connectionId', 'projectId'];
 const thread = [...project, 'threadId'];
 const inputs = {
   projects: [[], ['refresh']],
+  recent: [[], ['refresh']],
   threads: [project, []],
   content: [thread, ['beforeTurnId']],
   send: [[...thread, 'text', 'requestId'], ['expectedTurnId', 'model', 'skills']],

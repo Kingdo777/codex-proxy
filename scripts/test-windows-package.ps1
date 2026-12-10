@@ -38,9 +38,12 @@ try {
     foreach ($asset in 'CodexProxy.exe','Microsoft.Web.WebView2.Core.dll','Microsoft.Web.WebView2.WinForms.dll',
         'WebView2Loader.dll','WebView2-LICENSE.txt','server.mjs','src/windows-updater.mjs','src/windows-update.ps1',
         'src/windows-update-network.ps1','src/ssh.mjs','src/shared-codex.mjs','public/index.html',
-        'public/workbench.js','public/workbench-render.js','public/workbench-tools.js','public/workbench.css','src/simulator-agent.mjs',
+        'public/workbench.js','public/workbench-render.js','public/workbench-tools.js','public/workbench-backends.js','public/workbench.css',
+        'public/workbench-plugins/guide.md','public/workbench-plugins/backend.d.ts','public/workbench-plugins/example-backend.tgz',
+        'src/simulator-agent.mjs',
         'src/simulator-agent-projects.mjs','src/completion-content.mjs','src/workbench/config.json','src/workbench/index.mjs',
-        'src/workbench/contract.mjs','src/workbench/backends/simulator/index.mjs') {
+        'src/workbench/contract.mjs','src/workbench/plugin-package.mjs','src/workbench/npm-package.mjs',
+        'src/workbench/plugin-storage.mjs','src/workbench/backends/simulator/index.mjs') {
         Check (Test-Path -LiteralPath (Join-Path $payload $asset) -PathType Leaf) "Incomplete update: $asset"
     }
     $runtimeNode = Join-Path $portable 'runtime/node.exe'
@@ -49,6 +52,7 @@ try {
     Check (!(Test-Path -LiteralPath (Join-Path $payload runtime))) 'Update unexpectedly contains the runtime.'
     $version = (Get-Content -Raw -LiteralPath (Join-Path $root 'package.json') | ConvertFrom-Json).version
     foreach ($dir in @($payload,$portable)) {
+        Check (!(Test-Path -LiteralPath (Join-Path $dir 'public/workbench-plugins/example.codex-backend.json'))) 'Obsolete plugin example in package.'
         $pkg = Get-Content -Raw -LiteralPath (Join-Path $dir 'package.json') | ConvertFrom-Json
         Check ($pkg.version -eq $version -and $pkg.name -eq 'codex-proxy') 'Package identity mismatch.'
         Check ((Get-Item -LiteralPath (Join-Path $dir 'CodexProxy.exe')).VersionInfo.FileVersion -eq "$version.0") 'Desktop version mismatch.'

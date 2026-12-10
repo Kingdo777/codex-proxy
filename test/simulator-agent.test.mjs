@@ -87,6 +87,72 @@ test('the project tree lists a host once while a still-valid route alias can rea
   await assert.rejects(f.run('content',target),{status:404});
 });
 
+test('recent returns the global fifteen openable chats by native activity and reads only paged recent metadata',async t => {
+  const f=fixture(t);
+  const local=[
+    {...f.local.thread,id:'removed',projectId:'deleted',recencyAt:1004},
+    {...f.local.thread,id:'archive',archived:true,recencyAt:1003},
+    {...f.local.thread,projectId:null,cwd:'/work/nested/src',recencyAt:1001,updatedAt:1},
+    {...f.local.thread,id:'shared',recencyAt:1000},
+    {...f.local.thread,id:'stand',projectId:null,cwd:'/no-project',standalone:true,recencyAt:999},
+    ...Array.from({length:35},(_,i)=>({...f.local.thread,id:'visible-'+i,recencyAt:900-i})),
+  ];
+  f.local.catalog.push({id:'nested',name:'Nested',roots:['/work/nested']});
+  const reads=[];
+  for (const [host,rows] of [[f.local,local],[f.remote,[{...f.remote.thread,recencyAt:1002}]],
+    [f.wsl,[{...f.wsl.thread,id:'legacy',projectId:null,updatedAt:998}]]]) {
+    const catalog=host.api.projectCatalog;
+    host.api.projectCatalog=async () => {
+      reads.push(host);
+      return host===f.wsl ? {projects:[],authoritative:false} : catalog();
+    };
+    host.api.listThreads=async () => assert.fail('recent must not list all chats');
+    host.api.getThread=async () => assert.fail('recent must not read chat bodies');
+    host.api.listRecentThreads=async ({limit,cursor})=>{
+      assert.ok(limit>0 && limit<=15);
+      const offset=Number(cursor || 0);
+      const threads=rows.slice(offset,offset+Math.min(5,limit));
+      return {threads,nextCursor:offset+threads.length<rows.length ? String(offset+threads.length) : null};
+    };
+  }
+  const result=await f.run('recent',{});
+  assert.equal(result.pending,false);
+  assert.deepEqual(result.unavailableHosts,[{id:'offline',name:'Offline'}]);
+  assert.equal(result.threads.length,15);
+  assert.equal(new Set(reads).size,3);
+  assert.equal(reads.length,3);
+  assert.deepEqual(result.threads.slice(0,4).map(r=>[r.connectionId,r.id,r.projectId,r.projectName,r.recencyAt]),[
+    ['remote','shared','project:p','SSH project',1002],['local','shared','project:nested','Nested',1001],
+    ['local','stand','standalone','无项目对话',999],['linux','legacy','history','历史对话',998],
+  ]);
+  assert.deepEqual(result.threads.slice(4).map(r=>r.id),Array.from({length:11},(_,i)=>'visible-'+i));
+  await assert.rejects(f.run('recent',{limit:16}),{status:400});
+  for (const [index,host,row] of [[0,f.remote,f.remote.thread],[1,f.local,local[2]],[2,f.local,local[4]],[3,f.wsl,
+    {...f.wsl.thread,id:'legacy',projectId:null}]]) {
+    host.api.listThreads=async ({includedThreadIds})=>includedThreadIds.includes(row.id)?[row]:[];
+    host.api.getThread=async id=>{assert.equal(id,row.id);return {...row,turns:[]};};
+    const {id,connectionId,projectId,connectionName}=result.threads[index];
+    assert.ok(connectionName);
+    assert.equal((await f.run('content',{connectionId,projectId,threadId:id})).thread.title,row.title);
+  }
+});
+
+test('a slow host does not block recent chats from other hosts and its delayed result is merged once', {timeout:6000},async t => {
+  const f=fixture(t), gate=Promise.withResolvers();
+  let reads=0;
+  f.local.api.listRecentThreads=async()=>({threads:[f.local.thread],nextCursor:null});
+  f.wsl.api.listRecentThreads=async()=>({threads:[],nextCursor:null});
+  f.remote.api.listRecentThreads=async()=>{reads++;return gate.promise;};
+  const partial=await f.run('recent',{});
+  assert.equal(partial.pending,true);
+  assert.deepEqual(partial.threads.map(t=>t.connectionId),['local']);
+  gate.resolve({threads:[{...f.remote.thread,recencyAt:f.local.thread.updatedAt+1}],nextCursor:null});
+  const ready=await f.run('recent',{});
+  assert.deepEqual(ready.threads.map(t=>t.connectionId),['remote','local']);
+  assert.equal(ready.pending,false);
+  assert.equal(reads,1);
+});
+
 for (const legacy of [false,true]) {
   test('full Markdown history survives repeated text, paging and a concurrent appended turn on '+(legacy?'legacy':'paged')+' servers', async t => {
     const f = fixture(t);

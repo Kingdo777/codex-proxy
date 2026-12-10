@@ -37,21 +37,32 @@ async function readCatalog(codex) {
   return { projects: await codex.listProjects(), authoritative: true };
 }
 
-async function recentOnHost(connections, host, needed) {
+export const recentChatLimit = 15;
+export const recentActivity = thread => thread.recencyAt ?? thread.updatedAt ?? 0;
+export function compareRecentChats(a,b) {
+  return recentActivity(b) - recentActivity(a) ||
+    (a.connectionId < b.connectionId ? -1 : a.connectionId > b.connectionId ? 1 : 0);
+}
+
+export async function recentChatsOnHost(connections, host, needed, withProjects = false) {
   const chats = [];
   try {
     if (host.unavailableReason) return { chats, unavailable: true };
     const client = connections.forConnection ? connections.forConnection(host.id) : connections;
+    const lookup = withProjects ? projectLookup(await readCatalog(client)) : null;
     const threadIds = new Set();
     const cursors = new Set();
     let cursor = null;
     do {
-      const limit = Math.min(100, needed - chats.length);
+      const limit = Math.min(100, withProjects && cursor ? needed : needed - chats.length);
       const batch = await client.listRecentThreads({ limit, cursor });
       for (const thread of batch.threads) {
-        if (threadIds.has(thread.id)) continue;
+        if (!thread.id || thread.archived || thread.archivedAt || threadIds.has(thread.id)) continue;
         threadIds.add(thread.id);
-        chats.push({ ...thread, connectionId: host.id, connectionKind:host.kind, locationName:host.locationName, host: host.name });
+        const project = lookup?.forThread(thread);
+        if (lookup && !project) continue;
+        chats.push({ ...thread, ...(project && {projectId:project.key,projectName:project.name}),
+          connectionId:host.id, connectionKind:host.kind, locationName:host.locationName, host:host.name });
         if (chats.length === needed) break;
       }
       cursor = batch.nextCursor;
@@ -93,24 +104,24 @@ async function fillRecentStatuses(chats, clients) {
   }
 }
 
-export async function loadRecentChats(connections, page = 1, pageSize = 8, scene = 'pc') {
-  const end = page * pageSize;
+export async function loadRecentChats(connections, page = 1, pageSize = 8, scene = 'pc', maximum = Infinity) {
+  const offset = (page - 1) * pageSize;
+  const end = Math.min(page * pageSize,maximum);
   if (!Number.isSafeInteger(page) || page < 1 || !Number.isSafeInteger(pageSize) || pageSize < 1 ||
-      !Number.isSafeInteger(end + 1)) throw new Error('最近对话的页码或每页条数无效。');
+      !Number.isSafeInteger(offset) || !Number.isSafeInteger(end + 1)) throw new Error('最近对话的页码或每页条数无效。');
+  if (offset >= end) return {chats:[],hasMore:false,unavailableHosts:[]};
   const hosts = connections.listConnections ? await connections.listConnections() : [{ id: 'local', name: '本机 Codex', kind: 'local' }];
   // The first end+1 visible rows per host suffice for a global page plus its
   // next-page indicator, regardless of how many results come from one host.
-  const results = await Promise.all(hosts.map(host => recentOnHost(connections, host, end + 1)));
+  const results = await Promise.all(hosts.map(host => recentChatsOnHost(connections, host, Math.min(end + 1,maximum))));
   const all = results.flatMap(result => result.chats);
-  const recency = chat => chat.recencyAt ?? chat.updatedAt ?? 0;
   // Stable sort preserves Codex's native order within a host's equal timestamps.
-  all.sort((a, b) => recency(b) - recency(a) ||
-    (a.connectionId < b.connectionId ? -1 : a.connectionId > b.connectionId ? 1 : 0));
-  const chats = all.slice(end - pageSize, end);
+  all.sort(compareRecentChats);
+  const chats = all.slice(offset, end);
   if (scene !== 'mobile') await fillRecentStatuses(chats, new Map(hosts.map((host, i) => [host.id, results[i].client])));
   return {
     chats,
-    hasMore: all.length > end,
+    hasMore: end < maximum && all.length > end,
     unavailableHosts: hosts.filter((_, i) => results[i].unavailable).map(({ id, name }) => ({ id, name })),
   };
 }
@@ -119,19 +130,14 @@ export function loadWorkspace(codex, threadOptions) {
   return projectsForThreads(codex, codex.listThreads(threadOptions));
 }
 
-export async function projectsForThreads(codex, threadRows) {
-  const [catalog, threads] = await Promise.all([readCatalog(codex), threadRows]);
+function projectLookup(catalog) {
   const projects = new Map(catalog.projects.map(({ id, name, roots }) => [
     'project:' + id, { key: 'project:' + id, name, roots: roots ?? [], canCreateThread: true, threads: [] },
   ]));
   const roots = [...projects.values()].flatMap(project => project.roots.map(root => ({
     path: pathKey(root), project,
   }))).filter(entry => entry.path).sort((a, b) => b.path.length - a.path.length);
-  const seen = new Set();
-  for (const thread of threads) {
-    // A live thread can move across a pagination cursor while a host is read.
-    if (seen.has(thread.id)) continue;
-    seen.add(thread.id);
+  function forThread(thread) {
     const cwd = pathKey(thread.cwd);
     let project;
     if (thread.projectId) {
@@ -144,7 +150,7 @@ export async function projectsForThreads(codex, threadRows) {
     }
     if (!project) {
       const standalone = !thread.projectId && thread.standalone === true;
-      if (catalog.authoritative && !standalone) continue;
+      if (catalog.authoritative && !standalone) return;
       const key = standalone ? 'standalone' : 'history';
       if (!projects.has(key)) {
         const name = standalone ? '无项目对话' : '历史对话';
@@ -152,7 +158,20 @@ export async function projectsForThreads(codex, threadRows) {
       }
       project = projects.get(key);
     }
-    project.threads.push(thread);
+    return project;
+  }
+  return {projects, forThread};
+}
+
+export async function projectsForThreads(codex, threadRows) {
+  const [catalog, threads] = await Promise.all([readCatalog(codex), threadRows]);
+  const {projects, forThread} = projectLookup(catalog);
+  const seen = new Set();
+  for (const thread of threads) {
+    // A live thread can move across a pagination cursor while a host is read.
+    if (seen.has(thread.id)) continue;
+    seen.add(thread.id);
+    forThread(thread)?.threads.push(thread);
   }
   for (const project of projects.values()) {
     project.threads.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0) || a.id.localeCompare(b.id));

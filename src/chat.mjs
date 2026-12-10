@@ -1,4 +1,4 @@
-import { closeCodeFence, completedReadPosition, contextDetails, loadRecentChats, loadWorkspace, markdownLabel, projectStatus, readHistory, statusOf, threadHeading, threadStatus, titleOf } from './chat-data.mjs';
+import { closeCodeFence, completedReadPosition, contextDetails, loadRecentChats, loadWorkspace, markdownLabel, projectStatus, readHistory, recentChatLimit, statusOf, threadHeading, threadStatus, titleOf } from './chat-data.mjs';
 import { formatCurrentCompletions } from './completion-menu.mjs';
 export { loadWorkspace } from './chat-data.mjs';
 
@@ -315,7 +315,8 @@ async function describe(codex, state, f) {
     }
     case 'recent': {
       f.heading = '最近对话';
-      const { chats, hasMore, unavailableHosts } = await loadRecentChats(codex, f.page, PAGE_SIZE, codex.scene);
+      f.page = Math.min(f.page,Math.ceil(recentChatLimit/PAGE_SIZE));
+      const { chats, hasMore, unavailableHosts } = await loadRecentChats(codex, f.page, PAGE_SIZE, codex.scene,recentChatLimit);
       for (const chat of chats) f.options.push(threadChoice('recentThread', chat, chat.connectionId, chat.host, chat.connectionKind));
       if (hasMore) f.options.push(option('page', '下一页', f.page + 1));
       if (f.page > 1) f.options.push(option('page', '上一页', f.page - 1));
@@ -568,6 +569,14 @@ async function refreshScene(codex, state) {
 async function reconcileMenu(codex, state) {
   const f = top(state);
   if (f.screen === 'scene') return;
+  if (f.screen === 'recent') {
+    const lastPage = Math.ceil(recentChatLimit/PAGE_SIZE);
+    const remaining = recentChatLimit - (f.page-1)*PAGE_SIZE;
+    if (f.page > lastPage || f.options.filter(o=>o.action==='recentThread').length > remaining ||
+        f.options.some(o=>o.action==='page' && o.value > lastPage)) {
+      return '最近对话列表已更新，请使用下面的编号。\n\n' + await open(codex,state,'recent',{page:lastPage},true);
+    }
+  }
   const completionRoot = f.thread ? state.stack.findLastIndex(frame => frame.completionDetail &&
     frame.connectionId === f.connectionId && frame.thread?.id === f.thread.id) : -1;
   const restoreCompletionOrigin = () => {
@@ -601,7 +610,7 @@ async function reconcileMenu(codex, state) {
     return;
   }
   if (f.screen === 'recent' && f.options.some(o => o.action === 'recentThread' && !o.cells)) {
-    const { chats } = await loadRecentChats(codex, f.page, PAGE_SIZE, codex.scene);
+    const { chats } = await loadRecentChats(codex, f.page, PAGE_SIZE, codex.scene,recentChatLimit);
     for (const choice of f.options.filter(o => o.action === 'recentThread' && !o.cells)) {
       const row = choice.value;
       const chat = chats.find(t => t.id === row.id && t.connectionId === row.connectionId);

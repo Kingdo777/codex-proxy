@@ -1,9 +1,9 @@
 import { loadWorkspace } from './chat-data.mjs';
 import { codexErrorText } from './codex-error.mjs';
 
-// Only the projects pane uses these snapshots. Opening a project or sending a
-// message still verifies its current registration on the selected connection.
-export function createSimulatorProjectReader({ codex, hosts, clientOf, waitMs = 650, now = Date.now }) {
+// Project and recent lists use separate snapshots. A slow remote host never
+// blocks all the other hosts, and concurrent polls share its in-flight request.
+export function createHostListReader({hosts, read, fallback, waitMs = 650, now = Date.now}) {
   const entries = new Map(), waiters = new Set();
   let closed = false;
 
@@ -15,30 +15,17 @@ export function createSimulatorProjectReader({ codex, hosts, clientOf, waitMs = 
     }
   }
 
-  function registered(id) {
-    try {
-      return (codex.registeredProjects?.(id) ?? []).map(p => ({
-        id:'project:' + p.id, name:p.name, path:p.roots?.[0], canCreateThread:false,
-      }));
-    } catch { return []; }
-  }
-
   function start(host, previous) {
     const entry = {revision:host.revision, result:null, delivered:false, checkedAt:0,
-      previousProjects:previous?.result?.projects};
+      previous:previous?.result && !previous.result.error ? previous.result : null};
     entries.set(host.id, entry);
     entry.pending = (async () => {
       try {
-        const client = clientOf(host.id);
-        const rows = await loadWorkspace(client, {includeTurnStatus:false});
-        entry.result = {projects:rows.map(p => ({
-          id:p.key, name:p.name, path:p.roots[0], threadCount:p.threads.length,
-          canCreateThread:Boolean(p.canCreateThread && p.roots.some(Boolean) && client.createThread),
-        }))};
+        entry.result = await read(host);
       } catch {
         entry.result = {error:'暂时无法访问此 Codex 连接。'};
       } finally {
-        entry.previousProjects = undefined;
+        entry.previous = null;
         entry.checkedAt = now();
       }
     })();
@@ -61,7 +48,7 @@ export function createSimulatorProjectReader({ codex, hosts, clientOf, waitMs = 
     }
   }
 
-  async function projects({refresh = false} = {}) {
+  async function list({refresh = false} = {}) {
     if (closed) return {hosts:[]};
     const initial = await hosts();
     if (closed) return {hosts:[]};
@@ -85,19 +72,37 @@ export function createSimulatorProjectReader({ codex, hosts, clientOf, waitMs = 
     return {hosts:current.map(host => {
       const info = {id:host.id, name:host.name, ...(host.kind && {kind:host.kind})};
       if (host.unavailableReason) {
-        return {...info, error:codexErrorText(host.unavailableReason), projects:registered(host.id)};
+        return {...info, ...fallback(host), error:codexErrorText(host.unavailableReason)};
       }
       const entry = entries.get(host.id) ?? start(host);
-      if (!entry.result) return {...info, pending:true, projects:entry.previousProjects ?? registered(host.id)};
+      if (!entry.result) return {...info, pending:true, ...(entry.previous ?? fallback(host))};
       entry.delivered = true;
-      if (entry.result.error) return {...info, ...entry.result, projects:registered(host.id)};
+      if (entry.result.error) return {...info, ...fallback(host), ...entry.result};
       return {...info, ...entry.result};
     })};
   }
-  projects.dispose = () => {
+  list.dispose = () => {
     closed = true;
     entries.clear();
     for (const wake of waiters) wake();
   };
-  return projects;
+  return list;
+}
+
+export function createSimulatorProjectReader({codex,clientOf,...options}) {
+  return createHostListReader({...options,
+    async read(host) {
+      const client = clientOf(host.id);
+      const rows = await loadWorkspace(client,{includeTurnStatus:false});
+      return {projects:rows.map(p => ({id:p.key,name:p.name,path:p.roots[0],threadCount:p.threads.length,
+        canCreateThread:Boolean(p.canCreateThread && p.roots.some(Boolean) && client.createThread)}))};
+    },
+    fallback(host) {
+      try {
+        return {projects:(codex.registeredProjects?.(host.id) ?? []).map(p => ({
+          id:'project:' + p.id, name:p.name, path:p.roots?.[0], canCreateThread:false,
+        }))};
+      } catch { return {projects:[]}; }
+    },
+  });
 }

@@ -64,7 +64,7 @@ async function main() {
   const connections = new CodexConnections({ localClient: codex, store });
   const worker = new OfficeWorker(store, connections);
   const sendSimulatorCommand = createSimulatorAgent({ codex: connections, store });
-  const workbench = createWorkbench({ sendSimulatorCommand });
+  const workbench = createWorkbench({ sendSimulatorCommand, dataDir });
   const admin = adminServer({ store, codex: connections, worker, callbackOrigin, updater, workbench, sendSimulatorCommand });
   const callback = callbackServer({ store, worker });
   try {
@@ -92,7 +92,7 @@ async function main() {
       // Give almost-finished jobs time to save replies. Unconfirmed jobs are
       // already durable and Store.recover() reconciles them without replay.
       if (drain) await waitForShutdown(stopped, 1500);
-      const cleanup = Promise.all([serversClosed, connections.close(), stopped, updateStopped]);
+      const cleanup = Promise.all([serversClosed, connections.close(), stopped, updateStopped, workbench.close()]);
       if (desktopOwned) await waitForShutdown(cleanup, 2500);
       else await cleanup;
     } finally {
