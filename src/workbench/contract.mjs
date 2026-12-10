@@ -19,7 +19,6 @@ const inputs = {
 };
 
 export const workbenchOperations = Object.freeze(Object.keys(inputs));
-export const requiredWorkbenchOperations = Object.freeze(['projects', 'threads', 'content', 'send', 'read']);
 export const simulatorCommandPrefix = '/agent-dummy-UI/';
 
 export function validateWorkbenchArgs(operation, args) {

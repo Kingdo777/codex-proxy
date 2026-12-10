@@ -1,17 +1,17 @@
 {
   "name": "codex-proxy-example",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
   "main": "src/index.js",
   "files": ["src"],
   "codexProxy": {
-    "apiVersion": 1,
+    "apiVersion": 2,
     "id": "example-npm",
-    "name": "示例 · 项目后端"
+    "name": "示例 · HTTP 中继"
   },
   "dependencies": {
-    "@codex-proxy-example/replies": "file:vendor/replies"
+    "@codex-proxy-example/http-relay": "file:vendor/http-relay"
   },
-  "bundleDependencies": ["@codex-proxy-example/replies"]
+  "bundleDependencies": ["@codex-proxy-example/http-relay"]
 }

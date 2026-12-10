@@ -5,7 +5,7 @@ export function backendManager({root,button,signal,reload}) {
   dialog.setAttribute('aria-labelledby','wb-backends-title');
   dialog.innerHTML='<div class="wb-dialog-form"><header><h2 id="wb-backends-title">工作台后端</h2><button class="wb-close" type="button" aria-label="关闭">×</button></header>'+
     '<div id="wb-backends-list" aria-label="可用后端"></div><button type="button" id="wb-backends-retry" class="wb-resolve" hidden>重新读取</button>'+
-    '<section class="wb-plugin-upload"><h3>安装后端插件</h3><p>一次上传一个 npm .tgz 整包，可包含多个模块和运行依赖，最大 32 MiB。</p><p>插件在本机以当前用户权限运行，请选择可信来源的文件。</p>'+
+    '<section class="wb-plugin-upload" aria-label="插件安装">'+
     '<label class="wb-dialog-field"><span>插件文件</span><input id="wb-plugin-file" type="file" accept=".tgz"></label>'+
     '<button type="button" class="button" id="wb-plugin-install" disabled>安装插件</button>'+
     '<div class="wb-plugin-links"><a href="/workbench/plugins/guide.md" download="工作台后端接口.md">接口文档</a><a href="/workbench/plugins/backend.d.ts" download="backend.d.ts">类型定义</a><a href="/workbench/plugins/example-backend.tgz" download="example-backend.tgz">下载示例插件</a></div></section>'+
@@ -21,7 +21,7 @@ export function backendManager({root,button,signal,reload}) {
   function fileError(f) {
     if (!f) return '请选择插件文件。';
     if (!f.name.toLowerCase().endsWith('.tgz')) return '请选择 npm .tgz 插件包。';
-    if (f.size>32*1024*1024) return '插件文件超过 32 MiB，请选择较小的文件。';
+    if (f.size>128*1024*1024) return '插件文件超过 128 MiB，请选择较小的文件。';
     if (!f.size) return '所选插件文件为空。';
     return '';
   }

@@ -43,9 +43,11 @@ GitHub API 限流或暂时无法连接时，更新器会尝试从本仓库的正
 
 左栏主机列表从「最近对话」「本地」开始，下面依次列出远程连接。展开「最近对话」可以跨主机、跨项目按最近活动时间查看最多 15 条未归档的对话，点击即可续聊。该列表可见时约每 15 秒刷新。项目每 30 秒刷新，已展开项目的对话列表每 12 秒刷新，打开的正文每 6 秒刷新，生成中约每 1.4 秒查看一次新输出。点击「刷新」可立即重查。页面切到后台会暂停轮询，回到前台时刷新。
 
-工作台默认使用内置聊天模拟器。打开「管理后端」，下载示例 `example-backend.tgz`，选中后点击「安装插件」，再点击「启用」。从「最近对话」打开「试发一条消息」，发送 `你好` 即可试用。也可以选择可信来源的自有插件，或切回内置后端。插件与选择保存在本机数据目录，重启或更新后继续生效。
+工作台默认使用内置聊天模拟器。要试用传输插件，打开「管理后端」，下载并安装 `example-backend.tgz`，启用「示例 · HTTP 中继」，再从最近对话或项目树打开一条已有对话。示例默认将消息转发至本机模拟器，展示真实的 Codex 项目与对话。也可通过可信隧道连接另一台 Codex Proxy，或在面板里切回内置后端。
 
-开发者可以用 `npm pack` 将独立工程打成 `.tgz` 安装包，随包交付多个源码模块、静态资源和运行依赖。Windows 桌面版自带 Node.js，用户上传整包即可。「管理后端」提供接口文档、JS/TypeScript 类型声明和可试聊的示例包。[开发指南](public/workbench-plugins/guide.md) · [类型声明](public/workbench-plugins/backend.d.ts) · [示例工程与打包命令](docs/workbench-backends.md)
+v2 插件实现 `createBackend({onMessage})`，通过 `send({sessionId,text})` 发件，收到对端消息时用 `onMessage({sessionId,text})` 原样上报。工作台负责生成请求和匹配回复。开发者使用 `npm pack` 将入口和运行依赖打成 `.tgz`，Windows 桌面版自带 Node.js。升级前的 v1 插件需适配 v2，重新打包、安装并启用。[开发指南](public/workbench-plugins/guide.md) · [类型声明](public/workbench-plugins/backend.d.ts) · [示例工程与打包命令](docs/workbench-backends.md)
+
+也可以通过办公软件访问另一台代理。先在对端配置好办公机器人，将 `CODEX_PROXY_OFFICE_TRANSPORT_SESSION_ID` 设为指定办公会话的实际 ID 并重启代理。工作台一侧的插件使用相同的 `sessionId`，通过平台 SDK 发消息、接收对端机器人的回复。其他办公会话继续使用数字菜单。[办公通道接入步骤](public/workbench-plugins/guide.md#通过真实办公会话连接两端)
 
 ## 在办公软件里操作
 
@@ -172,6 +174,8 @@ x-app-token: <Token>
 | `CODEX_PROXY_PUBLIC_URL` | 办公软件实际可访问的代理基础地址，例如 `https://codex-hook.example.com`。外部地址含路径前缀时，反向代理应先移除前缀 |
 | `CODEX_PROXY_DATA_DIR` | 保存配置、会话选择和收发队列的本机目录 |
 | `CODEX_PROXY_WORKBENCH_CONFIG` | 工作台后端配置文件路径，可放在安装目录外，供更新后的客户端继续使用 |
+| `CODEX_PROXY_PEER_URL` | HTTP 中继示例插件的完整对端 URL，默认是 `http://127.0.0.1:<CODEX_PROXY_PORT 或 4317>/api/simulator/transport` |
+| `CODEX_PROXY_OFFICE_TRANSPORT_SESSION_ID` | 工作台机器收发专用的单个办公会话 ID。默认关闭，在对端配置办公机器人后按需启用。启用后该会话只接受机器消息 |
 | `CODEX_BIN` | 指定 Codex CLI 可执行文件路径。Windows 默认查找 Codex 桌面环境、PATH 和当前用户的 Microsoft Store 安装 |
 | `CODEX_APP_SERVER_URL` | 可选的共享 Codex App Server WebSocket 地址 |
 | `CODEX_APP_SERVER_TOKEN_FILE` | 共享 App Server 的 Bearer 令牌文件 |

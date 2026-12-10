@@ -1,7 +1,7 @@
-import { simulatorCommandPrefix, workbenchOperations } from '../../contract.mjs';
-
-export function createBackend({ sendSimulatorCommand }) {
-  return Object.fromEntries(workbenchOperations.map(operation => [
-    operation, args => sendSimulatorCommand(simulatorCommandPrefix + operation, args),
-  ]));
+export function createBackend({ onMessage }, peer) {
+  return {
+    async send(message) {
+      onMessage(await peer(message));
+    },
+  };
 }

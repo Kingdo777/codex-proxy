@@ -3,6 +3,7 @@ import { accountKey, SIMULATOR_ACCOUNT } from './store.mjs';
 import { createChatHandler, effectiveScene, isCompletionNumber, parseMessage, withMenu } from './chat.mjs';
 import { completionInterval, scanUnreadCompletions } from './completion-reminders.mjs';
 import { withCompletionChoices } from './completion-menu.mjs';
+import { OfficeTransport } from './office-transport.mjs';
 
 function menuReply(body, state, defaultScene) {
   return {text:withMenu(body, state, defaultScene), scene:effectiveScene(state, defaultScene)};
@@ -130,6 +131,12 @@ export class OfficeWorker {
     this.tick();
   }
 
+  enableTransport(sessionId,sendSimulatorCommand) {
+    this.transport=new OfficeTransport({store:this.store,sessionId,sendSimulatorCommand,deliver:this.deliver,
+      signal:this.stopSignal.signal,schedule:()=>this.schedule()});
+    this.store.officeTransportSessionId = this.transport.sessionId;
+  }
+
   tick() {
     if (this.stopSignal.signal.aborted) return;
     const now = Date.now();
@@ -138,6 +145,7 @@ export class OfficeWorker {
       void this.scanCompletions(now).catch(() => console.error('暂时无法检查 Codex 完成提醒，将在下次扫描时重试。'));
     }
     const settings = this.store.settings();
+    this.transport?.tick(settings);
     const account = settings.token ? accountKey(settings) : null;
     // A long-running turn in every slot of one channel must still leave the
     // other channel able to process new incoming messages.
@@ -303,6 +311,6 @@ export class OfficeWorker {
   async stop() {
     clearInterval(this.timer);
     this.stopSignal.abort();
-    await Promise.allSettled([...this.jobs, ...this.simulatorJobs, ...this.deliveries.values(), this.completionScan]);
+    await Promise.allSettled([...this.jobs, ...this.simulatorJobs, ...this.deliveries.values(), this.completionScan, this.transport?.stop()]);
   }
 }

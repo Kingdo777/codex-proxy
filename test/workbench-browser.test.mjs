@@ -386,8 +386,11 @@ test('recent chats open the correct host and installed backends keep drafts and 
   const wait=expr=>until(()=>evalJs(expr),expr),click=s=>evalJs($(s)+'.click()');
   const type=value=>evalJs('(()=>{const e='+$('#wb-input')+';e.value='+JSON.stringify(value)+';e.dispatchEvent(new Event("input",{bubbles:true}));})()');
   const upload=(name,contents)=> {
-    const data=typeof contents==='number'?'new Uint8Array('+contents+')':JSON.stringify(contents);
-    return evalJs('(()=>{const transfer=new DataTransfer();transfer.items.add(new File(['+data+'],'+JSON.stringify(name)+'));const e='+$('#wb-plugin-file')+';e.files=transfer.files;e.dispatchEvent(new Event("change",{bubbles:true}));})()');
+    const size=1024*1024;
+    const parts=typeof contents==='number'
+      ? 'Array('+Math.floor(contents/size)+').fill(new Blob([new Uint8Array('+size+')])).concat(new Uint8Array('+contents%size+'))'
+      : JSON.stringify([contents]);
+    return evalJs('(()=>{const transfer=new DataTransfer();transfer.items.add(new File('+parts+','+JSON.stringify(name)+'));const e='+$('#wb-plugin-file')+';e.files=transfer.files;e.dispatchEvent(new Event("change",{bubbles:true}));})()');
   };
   const recent='#wb-recent-list button', manager='.wb-backend-dialog', note=manager+' [role=status]';
   await resize(320,640);await command('Page.navigate',{url:'http://127.0.0.1:'+server.address().port+'/workbench'});await command('Page.bringToFront');
@@ -435,17 +438,19 @@ test('recent chats open the correct host and installed backends keep drafts and 
   await wait($(manager+' [data-wb-backend=broken]'));
   assert.equal(await evalJs($(manager)+'.getBoundingClientRect().width<=innerWidth'),true);
   const sampleLink=manager+' a[download$=".tgz"]';
+  assert.doesNotMatch(await evalJs($(manager)+'.innerText'),/安装后端插件|请选择 v2 消息传输插件|可信来源/);
+  assert.equal(await evalJs($('#wb-plugin-file')+'.labels[0].innerText'),'插件文件');
   assert.equal(await evalJs($(sampleLink)+'.getAttribute("href")'),'/workbench/plugins/example-backend.tgz');
   assert.equal(await evalJs($('#wb-plugin-file')+'.accept'),'.tgz');
   assert.equal(await evalJs($(manager+' a[href$="guide.md"]')+'.textContent'),'接口文档');
   assert.equal(await evalJs($(manager+' a[download="backend.d.ts"]')+'.getAttribute("href")'),'/workbench/plugins/backend.d.ts');
   await click('[data-wb-backend=broken]');await wait($(note)+'.textContent.includes("初始化失败")');
   for(const [name,contents,error] of [['demo.json','{}','请选择 npm .tgz'],['legacy.codex-backend.json','{"manifest":{},"files":{}}','请选择 npm .tgz'],
-    ['empty.tgz',0,'文件为空'],['team.tgz',32*1024*1024+1,'超过 32 MiB']]) {
+    ['empty.tgz',0,'文件为空'],['team.tgz',128*1024*1024+1,'超过 128 MiB']]) {
     await upload(name,contents);assert.equal(await evalJs($('#wb-plugin-install')+'.disabled'),true);await click('#wb-plugin-install');
     assert.ok((await evalJs($(note)+'.textContent')).includes(error));
   }
-  await upload('TEAM.TGZ',32*1024*1024);assert.equal(await evalJs($('#wb-plugin-install')+'.disabled'),false);
+  await upload('TEAM.TGZ',128*1024*1024);assert.equal(await evalJs($('#wb-plugin-install')+'.disabled'),false);
   assert.equal(requests.filter(r=>r.action==='backends/install').length,0);
   await evalJs(`(async()=>{
     const link=`+$(sampleLink)+`, bytes=await (await fetch(link.href)).arrayBuffer(), transfer=new DataTransfer();

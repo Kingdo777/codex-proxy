@@ -60,10 +60,14 @@ async function main() {
     : join(process.env.XDG_STATE_HOME || join(homedir(), '.local', 'state'), 'codex-proxy'));
   const codex = createLocalCodexClient({ executable: await localCodexExecutable() });
   const updater = new WindowsUpdater();
-  const store = new Store(dataDir);
+  const transportSessionId = process.env.CODEX_PROXY_OFFICE_TRANSPORT_SESSION_ID;
+  const store = new Store(dataDir, {officeTransportSessionId:transportSessionId});
   const connections = new CodexConnections({ localClient: codex, store });
   const worker = new OfficeWorker(store, connections);
   const sendSimulatorCommand = createSimulatorAgent({ codex: connections, store });
+  if (transportSessionId) {
+    worker.enableTransport(transportSessionId,sendSimulatorCommand);
+  }
   const workbench = createWorkbench({ sendSimulatorCommand, dataDir });
   const admin = adminServer({ store, codex: connections, worker, callbackOrigin, updater, workbench, sendSimulatorCommand });
   const callback = callbackServer({ store, worker });

@@ -4,14 +4,19 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { createWorkbench } from '../src/workbench/index.mjs';
+import { createTransportPeer } from '../src/workbench/transport.mjs';
 import { tgz, tarEntry } from '../test-support/workbench-tar.mjs';
 
-const manifest = {apiVersion:1,id:'example',name:'测试后端',version:'1.2.3-beta.1+build'};
-const moduleSource = `import {title} from './lib/value.mjs';
-export function createBackend() {
-  return {projects:()=>title,threads(){},content(){},send(){},read(){}};
+const manifest = {apiVersion:2,id:'example',name:'测试后端',version:'1.2.3-beta.1+build'};
+const moduleSource = `import {getPeer} from './lib/value.mjs';
+export function createBackend({onMessage}) {
+  const peer = getPeer();
+  return {async send(message) { onMessage(await peer(message)); }};
 }`;
-const files = {'index.mjs':moduleSource,'lib/value.mjs':"export const title = 'installed backend';"};
+const files = {'index.mjs':moduleSource,'lib/value.mjs':'export const getPeer = () => globalThis.transportTest.peer;'};
+const configuredRelay = `export function createBackend({onMessage}) {
+  return {async send(message) { onMessage(await globalThis.transportTest.configuredPeer(message)); }};
+}`;
 function bytes({version,...codexProxy} = manifest, contents = files) {
   const pkg = {name:'test-backend', version, main:'index.mjs', codexProxy};
   return tgz(Object.entries({'package.json':JSON.stringify(pkg), ...contents})
@@ -24,13 +29,15 @@ async function fixture(t) {
   const dataDir = join(dir,'user-data'), configPath = join(dir,'deployment','config.json');
   await mkdir(join(dir,'deployment'),{recursive:true});
   await writeFile(configPath,JSON.stringify({backend:'simulator'}));
+  globalThis.transportTest={peer:createTransportPeer(async()=>'installed backend')};
+  t.after(()=>{delete globalThis.transportTest;});
   const options = {dataDir,configPath,sendSimulatorCommand:async()=>'simulator'};
   return {dir,dataDir,configPath,options,manager:createWorkbench(options)};
 }
 
 test('the plugin manager requires a valid npm manifest and never installs the retired text package format',async t=>{
   const {manager} = await fixture(t);
-  for (const invalid of [{id:'con'}, {id:'a/b'}, {id:'A'}, {apiVersion:2}, {name:'x\ny'}, {version:'latest'}]) {
+  for (const invalid of [{id:'con'}, {id:'a/b'}, {id:'A'}, {apiVersion:1}, {apiVersion:3}, {name:'x\ny'}, {version:'latest'}]) {
     await assert.rejects(manager.installBackend(bytes({...manifest,...invalid})),{status:400});
   }
   await assert.rejects(manager.installBackend(Buffer.from(JSON.stringify({manifest,files}))),{status:400});
@@ -53,27 +60,24 @@ test('install is inert, idempotent and persistent outside the app; selected vers
   const selecting=await manager.selectBackend('example');
   assert.equal(selecting.active,'example');
   assert.equal(await readFile(marker,'utf8'),'loaded');
-  assert.equal(await manager('projects',{},'example'),'installed backend');
+  assert.equal(await manager('projects',{},manager.backendId),'installed backend');
   await assert.rejects(manager('send',{},'simulator'),{status:412});
-  await assert.rejects(manager('skills',{},'example'),{status:501});
+  assert.equal(await manager('skills',{connectionId:'local',projectId:'p',threadId:'t'},manager.backendId),'installed backend');
   const otherConfig=join(dir,'updated-app','config.json');
   await mkdir(join(dir,'updated-app'));await writeFile(otherConfig,'{"backend":"simulator"}');
   const restarted=createWorkbench({...options,configPath:otherConfig});
-  assert.equal(await restarted('projects',{},'example'),'installed backend');
+  assert.equal(await restarted('projects',{},manager.backendId),'installed backend');
   assert.equal((await restarted.selectBackend('simulator')).active,'simulator');
   assert.equal(await restarted('projects',{}),'simulator');
   assert.deepEqual(JSON.parse(await readFile(join(dataDir,'workbench','selection.json'),'utf8')),{id:'simulator',source:'builtin'});
-  assert.deepEqual(await readdir(join(dataDir,'workbench','npm-plugins')),['example']);
+  assert.deepEqual(await readdir(join(dataDir,'workbench','transport-plugins')),['example']);
 });
 
 test('invalid plugin initialization preserves the previous selection, deployment configuration and running calls',async t=>{
   const {dir,manager,options,dataDir,configPath}=await fixture(t);
   const deploy=join(dir,'deployment','backends','legacy');
   await mkdir(deploy,{recursive:true});
-  const legacy=`export function createBackend({sendSimulatorCommand}) {
-    return {projects:()=>sendSimulatorCommand(),threads(){},content(){},send(){},read(){}};
-  }`;
-  await writeFile(join(deploy,'index.mjs'),legacy);
+  await writeFile(join(deploy,'index.mjs'),configuredRelay);
   await writeFile(configPath,'{"backend":"legacy"}');
   assert.equal((await manager.listBackends()).active,'legacy');
   await assert.rejects(manager.installBackend(bytes({...manifest,id:'legacy'})),{status:409});
@@ -85,16 +89,17 @@ test('invalid plugin initialization preserves the previous selection, deployment
   await assert.rejects(manager.selectBackend('partial'),{status:503});
   await assert.rejects(manager.selectBackend('missing'),{status:404});
   const gate=Promise.withResolvers(), started=Promise.withResolvers(), callbacks=[];
-  const concurrent=createWorkbench({...options,sendSimulatorCommand:()=>{started.resolve();return gate.promise;}});
+  globalThis.transportTest.configuredPeer=createTransportPeer(()=>{started.resolve();return gate.promise;});
+  const concurrent=createWorkbench(options);
   const pending=concurrent('projects',{},'legacy',id=>callbacks.push(id));
   await started.promise;
   await concurrent.installBackend(bytes());
   await concurrent.selectBackend('example');
-  assert.equal(await concurrent('projects',{},'example',id=>callbacks.push(id)),'installed backend');
+  assert.equal(await concurrent('projects',{},concurrent.backendId,id=>callbacks.push(id)),'installed backend');
   gate.resolve('old response');
   assert.equal(await pending,'old response');
-  assert.deepEqual(callbacks,['legacy','example']);
-  assert.equal(concurrent.backendId,'example');
+  assert.match(concurrent.backendId,/^example@[0-9a-f]{64}$/);
+  assert.deepEqual(callbacks,['legacy',concurrent.backendId]);
 });
 
 test('concurrent installs and selections are atomic, and staged storage cannot be redirected through a junction',async t=>{
@@ -117,17 +122,16 @@ test('a switched backend releases resources after its in-flight call, and the ac
   const {options} = await fixture(t);
   const started = Promise.withResolvers(), finish = Promise.withResolvers(), disposed = Promise.withResolvers();
   let closed = 0;
-  const manager = createWorkbench({...options,sendSimulatorCommand:command=>{
-    if (command==='released') { closed++; disposed.resolve(); return; }
-    started.resolve(); return finish.promise;
-  }});
-  const source = `export function createBackend({sendSimulatorCommand}) {
-    return {projects:()=>sendSimulatorCommand('hold'), threads(){},content(){},send(){},read(){},
-      dispose:()=>sendSimulatorCommand('released')};
+  const manager = createWorkbench(options);
+  globalThis.transportTest.peer=createTransportPeer(()=>{started.resolve();return finish.promise;});
+  globalThis.transportTest.disposed=()=>{closed++;disposed.resolve();};
+  const source = `export function createBackend({onMessage}) {
+    return {async send(message) { onMessage(await globalThis.transportTest.peer(message)); },
+      dispose:globalThis.transportTest.disposed};
   }`;
   await manager.installBackend(bytes({...manifest,id:'pooled'},{'index.mjs':source}));
   await manager.selectBackend('pooled');
-  const previous = manager('projects',{},'pooled');
+  const previous = manager('projects',{},manager.backendId);
   await started.promise;
   await manager.selectBackend('simulator');
   assert.equal(closed,0);
@@ -152,14 +156,31 @@ test('installing a package cannot activate it through an old config that refers 
   assert.equal(await manager('projects',{}),'installed backend');
 });
 
+test('shutdown releases pending requests on both the old and current relay', {timeout:3000}, async t=>{
+  const {manager}=await fixture(t);
+  const started=Promise.withResolvers(), otherStarted=Promise.withResolvers();
+  for (const [id,signal] of [['first',started],['second',otherStarted]]) {
+    globalThis.transportTest[id]=signal.resolve;
+    const source=`export const createBackend=()=>({send(){globalThis.transportTest.${id}();}});`;
+    await manager.installBackend(bytes({...manifest,id},{'index.mjs':source}));
+  }
+  await manager.selectBackend('first');
+  const oldRead=assert.rejects(manager('projects',{}),{status:503});
+  await started.promise;
+  await manager.selectBackend('second');
+  const write=assert.rejects(manager('send',{connectionId:'host',projectId:'p',threadId:'t',text:'继续',requestId:'r'}),
+    {status:409,code:'outcome_unknown'});
+  await otherStarted.promise;
+  await Promise.all([manager.close(),oldRead,write]);
+});
+
 test('a tab switching with a stale selection cannot replace the winner of a concurrent switch',async t=>{
   const {options,dataDir}=await fixture(t);
   const starting=Promise.withResolvers(), finish=Promise.withResolvers();
-  const manager=createWorkbench({...options,sendSimulatorCommand:()=>{
-    starting.resolve();return finish.promise;
-  }});
-  const initializing=moduleSource.replace('function createBackend() {',
-    'async function createBackend({sendSimulatorCommand}) { await sendSimulatorCommand("fixture");');
+  const manager=createWorkbench(options);
+  globalThis.transportTest.start=()=>{starting.resolve();return finish.promise;};
+  const initializing=moduleSource.replace('function createBackend({onMessage}) {',
+    'async function createBackend({onMessage}) { await globalThis.transportTest.start();');
   await manager.installBackend(bytes(manifest,{...files,'index.mjs':initializing}));
   const {active}=await manager.listBackends();
   const first=manager.selectBackend('example',active);
@@ -179,7 +200,7 @@ test('a damaged installed entry or selection still lets the administrator recove
   const path=join(dataDir,'workbench');
   await manager.installBackend(bytes());
   await manager.selectBackend('example');
-  await rm(join(path,'npm-plugins','example','files','index.mjs'));
+  await rm(join(path,'transport-plugins','example','files','index.mjs'));
   assert.equal((await manager.listBackends()).active,'example','the existing in-memory backend still serves this process');
   assert.equal(await manager('projects',{}),'installed backend');
   const restarted=createWorkbench(options);
@@ -203,7 +224,8 @@ test('legacy deployments beside the selection file and installed packages keep s
   const {dataDir,options}=await fixture(t);
   const configPath=join(dataDir,'workbench','config.json'), deploy=join(dataDir,'workbench','backends','legacy');
   await mkdir(deploy,{recursive:true});
-  await writeFile(join(deploy,'index.mjs'),`export const createBackend=()=>({projects:()=>true,threads(){}, content(){},send(){},read(){}});`);
+  globalThis.transportTest.configuredPeer=createTransportPeer(()=>true);
+  await writeFile(join(deploy,'index.mjs'),configuredRelay);
   await writeFile(configPath,'{"backend":"legacy"}');
   const manager=createWorkbench({...options,configPath});
   const result=await manager.installBackend(bytes());

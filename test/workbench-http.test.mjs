@@ -62,7 +62,7 @@ test('plugin management accepts packages only from the local interface and rejec
   assert.equal((await fetch(origin + '/workbench/plugins/example.codex-backend.json')).status,404);
   const guide = await fetch(origin + '/workbench/plugins/guide.md');
   assert.equal(guide.status,200);
-  assert.match(await guide.text(), /createBackend\(context\)/);
+  assert.match(await guide.text(), /onMessage/);
   const legacy = JSON.stringify({manifest:{apiVersion:1,id:'old',name:'旧后端',version:'1.0.0'},
     files:{'index.mjs':'export function createBackend() {}'}});
   assert.equal((await install(legacy, {origin:'https://other.invalid'})).status,403);
@@ -95,8 +95,23 @@ test('default workbench and direct simulator machine entry delegate identical st
   }
 });
 
-test('the downloadable npm pack installs offline and its nested module and bundled dependency answer a chat', async t => {
+async function configureRelayPeer(t, handler) {
+  const peer = await listen(t, adminServer({sendSimulatorCommand:handler}));
+  const previous = process.env.CODEX_PROXY_PEER_URL;
+  process.env.CODEX_PROXY_PEER_URL = peer+'/api/simulator/transport';
+  t.after(()=>{
+    if (previous === undefined) delete process.env.CODEX_PROXY_PEER_URL;
+    else process.env.CODEX_PROXY_PEER_URL = previous;
+  });
+}
+
+test('the downloaded relay delegates every workbench operation to the peer, including after restart', async t => {
   const {dir} = await configuration(t);
+  const calls = [];
+  await configureRelayPeer(t, (command,args) => {
+    calls.push({command,args});
+    return {reply:args};
+  });
   const serve = () => listen(t, adminServer({workbench:createWorkbench({dataDir:dir})}));
   const origin = await serve();
   const release = await fetch(origin+'/workbench/plugins/example-backend.tgz');
@@ -105,38 +120,40 @@ test('the downloadable npm pack installs offline and its nested module and bundl
   const types = await fetch(origin+'/workbench/plugins/backend.d.ts');
   assert.equal(types.status,200);
   assert.match(await types.text(),/CreateBackend/);
-  const payload = Buffer.from(await release.arrayBuffer());
   const management = '/api/workbench/backends';
   const installed = await fetch(origin+management+'/install',{method:'POST',
-    headers:{origin,'content-type':'application/octet-stream'},body:payload});
+    headers:{origin,'content-type':'application/octet-stream'},body:await release.arrayBuffer()});
   assert.equal(installed.status,200);
   const added = await installed.json();
   assert.equal(added.installed,'example-npm');
   assert.equal(added.active,'simulator');
   assert.deepEqual(added.backends.find(b=>b.id===added.installed),
-    {id:'example-npm',label:'示例 · 项目后端',version:'1.0.0',source:'installed'});
+    {id:'example-npm',label:'示例 · HTTP 中继',version:'2.0.0',source:'installed'});
   assert.equal((await post(origin,management+'/select',{id:'example-npm'})).status,200);
   const restarted = await serve();
-  const request = async (op,args) => {
-    const res = await post(restarted,'/api/workbench/'+op,args,{'x-workbench-backend':'example-npm'});
-    assert.equal(res.status,200);
-    return res.json();
-  };
-  const {threads:[row]} = await request('recent',{});
-  const chat = {connectionId:row.connectionId,projectId:row.projectId,threadId:row.id};
-  const message = {...chat,text:'整包测试',requestId:'npm-test'};
-  const sent = await request('send',message);
-  assert.equal(sent.accepted,true);
-  assert.deepEqual(await request('send',message),sent);
-  assert.deepEqual((await request('content',chat)).turns.map(turn=>turn.assistantText),['收到：整包测试']);
-  assert.deepEqual(await request('read',{...chat,turnId:sent.turnId}),{acknowledged:true});
+  let identity;
+  for (const [operation,args] of Object.entries(requests)) {
+    const headers=identity ? {'x-workbench-backend':identity} : {};
+    const res=await post(restarted,'/api/workbench/'+operation,args,headers);
+    assert.equal(res.status,200,operation);
+    assert.deepEqual(await res.json(),{reply:args});
+    identity ??= res.headers.get('x-workbench-backend');
+    assert.match(identity,/^example-npm@[a-f0-9]{64}$/);
+    assert.deepEqual(calls.splice(0),[{command:'/agent-dummy-UI/'+operation,args}]);
+  }
+  // Escaping an already serialized command can double its HTTP envelope size.
+  const quoted = {...requests.send,text:'"'.repeat(100_000)};
+  const large = await post(restarted,'/api/workbench/send',quoted,{'x-workbench-backend':identity});
+  assert.equal(large.status,200);
+  assert.deepEqual((await large.json()).reply,quoted);
   assert.equal((await post(restarted,management+'/select',{id:'simulator'},{'x-workbench-backend':'simulator'})).status,412);
   assert.equal((await post(restarted,management+'/select',{id:'simulator'})).status,200);
-  assert.equal((await post(restarted,'/api/workbench/send',message,{'x-workbench-backend':'example-npm'})).status,412);
+  assert.equal((await post(restarted,'/api/workbench/send',requests.send,{'x-workbench-backend':identity})).status,412);
 });
 
 test('a retired plugin selection falls back to the simulator and a stale tab cannot send to a same-ID replacement', async t => {
   const {dir} = await configuration(t);
+  await configureRelayPeer(t, command=>command==='/agent-dummy-UI/recent' ? {threads:[{connectionId:'local',projectId:'p',id:'t'}]} : {accepted:true});
   const id = 'example-npm';
   const oldRoot = join(dir,'workbench','plugins',id);
   const manifest = {apiVersion:1,id,name:'旧包',version:'1.0.0'};
@@ -190,13 +207,17 @@ test('a second backend needs only a directory and deployment config; a bad confi
   const empty = await post(origin, '/api/workbench/projects', {});
   assert.equal(empty.status, 503);
   assert.match((await empty.json()).error, /index\.mjs/);
+  const peer=await listen(t, adminServer({sendSimulatorCommand:(command,args)=>{
+    if (command==='/agent-dummy-UI/projects') return {hosts:[{id:'custom',name:'备用主机',projects:[]}]};
+    return {echo:args};
+  }}));
   await writeFile(join(backendDir, 'index.mjs'), `
-    export function createBackend() {
-      return {
-        projects() { return { hosts:[{ id:'custom', name:'备用主机', projects:[] }] }; },
-        threads() { return { threads:[] }; }, content() { return { turns:[], hasMore:false }; },
-        send() { return { accepted:true, mode:'start' }; }, read() { return { acknowledged:true }; },
-      };
+    export function createBackend({onMessage}) {
+      return {async send(message) {
+        const res=await fetch(${JSON.stringify(peer+'/api/simulator/transport')},{method:'POST',
+          headers:{origin:${JSON.stringify(peer)},'content-type':'application/json'},body:JSON.stringify(message)});
+        onMessage(await res.json());
+      }};
     }
   `);
   const response = await post(origin, '/api/workbench/projects', {});
@@ -205,14 +226,15 @@ test('a second backend needs only a directory and deployment config; a bad confi
   assert.equal((await post(origin, '/api/workbench/send', requests.send, {'x-workbench-backend':'simulator'})).status, 412);
   assert.equal((await post(origin, '/api/workbench/send', requests.send, {'x-workbench-backend':'second'})).status, 200);
   for (const [key,args] of Object.entries(requests)) {
-    if (!['projects','threads','content','send','read'].includes(key)) {
-      assert.equal((await post(origin, '/api/workbench/'+key,args)).status,501,key);
-    }
+    if (key==='projects') continue;
+    const result=await post(origin, '/api/workbench/'+key,args);
+    assert.equal(result.status,200,key);
+    assert.deepEqual(await result.json(),{echo:args});
   }
   assert.equal(machineCalls, 0);
 });
 
-test('configured backend identifiers cannot escape the backend directory, follow a junction outside it, or omit required methods', async t => {
+test('configured backend identifiers cannot escape the backend directory, follow a junction outside it, or omit message delivery', async t => {
   const {dir, configPath, select} = await configuration(t);
   const execute = () => createWorkbench({configPath})('projects', {});
   for (const id of ['../elsewhere', 'x/y', 'file:bad', 'x%2Fy', '.', 'a\\other', '', null, {}, 'A', 'x'.repeat(64)]) {
@@ -248,7 +270,7 @@ test('only same-origin admin JSON can reach machine operations and chosen backen
   const callback = await listen(t, callbackServer({store,worker}));
   const machine = '/api/simulator/commands', send = '/api/workbench/send';
   const body = {text:command, args:requests.send};
-  for (const [path,args] of [[machine,body],[send,requests.send]]) {
+  for (const [path,args] of [[machine,body],[send,requests.send],['/api/simulator/transport',{sessionId:'s',text:command}]]) {
     assert.equal((await post(callback, path, args)).status, 404);
     assert.equal((await fetch(admin + path)).status, 405);
     assert.equal((await post(admin, path, args, {'content-type':'text/plain'})).status, 415);

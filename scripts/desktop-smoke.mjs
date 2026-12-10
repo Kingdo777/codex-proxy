@@ -5,6 +5,7 @@ import { createServer, connect } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { installSmokeRelay, startSmokePeer } from './desktop-smoke-backend.mjs';
 
 const [app, temp] = process.argv.slice(2);
 assert.ok(app && temp && process.platform === 'win32');
@@ -22,18 +23,15 @@ const reserved = await Promise.all(Array.from({length:2}, () => new Promise(reso
   server.listen(0,'127.0.0.1',()=>resolve(server));
 })));
 const [admin, callback] = reserved.map(s=>s.address().port);
-await Promise.all(reserved.map(s=>new Promise(resolve=>s.close(resolve))));
 const home = 'http://127.0.0.1:'+admin;
 const env = {...process.env, CODEX_PROXY_PORT:String(admin), CODEX_PROXY_CALLBACK_PORT:String(callback),
   CODEX_HOME:join(temp,'codex-home'),
   CODEX_PROXY_DATA_DIR:join(temp,'data'), WEBVIEW2_USER_DATA_FOLDER:join(temp,'browser-profile'),
   CODEX_PROXY_DESKTOP_DIAGNOSTICS:'1'};
-// Exercise backend switching against an installed build without editing the application.
+// Keep every local setting in the test's private directory.
 env.CODEX_PROXY_WORKBENCH_CONFIG=join(temp,'workbench','config.json');
-const smokeBackend=join(temp,'workbench','backends','smoke');
-mkdirSync(smokeBackend,{recursive:true});
-cpSync(fileURLToPath(new URL('./desktop-smoke-backend.mjs',import.meta.url)),join(smokeBackend,'index.mjs'));
-writeFileSync(env.CODEX_PROXY_WORKBENCH_CONFIG,JSON.stringify({backend:'smoke'}));
+mkdirSync(dirname(env.CODEX_PROXY_WORKBENCH_CONFIG),{recursive:true});
+writeFileSync(env.CODEX_PROXY_WORKBENCH_CONFIG,JSON.stringify({backend:'simulator'}));
 const traceFile=join(env.CODEX_PROXY_DATA_DIR,'desktop-diagnostics.log');
 mkdirSync(env.CODEX_HOME,{recursive:true});
 const desktopRegistry=join(env.CODEX_HOME,'.codex-global-state.json');
@@ -148,11 +146,15 @@ function stageNextVersion() {
   writeFileSync(join(updates,'current'),version);
   return version;
 }
-let updatedWindow;
+let updatedWindow, peer;
 try {
+  peer=await startSmokePeer(app,temp);
+  env.CODEX_PROXY_PEER_URL=peer.url;
+  await Promise.all(reserved.map(s=>new Promise(resolve=>s.close(resolve))));
   const owned=launch(exe);
   const first=await until('owned backend',async()=>{const s=await status();return s.product==='codex-proxy' && s;});
   assert.ok(await listening(callback));
+  await installSmokeRelay(home);
   await checkpoint(owned.pid,'discovery-ready');
   writeFileSync(desktopRegistry,JSON.stringify({'codex-managed-remote-connections':[
     { hostId:'remote-control:smoke', displayName:'Smoke remote host' },
@@ -165,6 +167,7 @@ try {
   await checkpoint(owned.pid,'version-and-check');
   assert.ok(trace().includes(' '+owned.pid+' WebView2 status bar enabled=False'));
   await checkpoint(owned.pid,'workbench-chat');
+  assert.deepEqual(peer.prompts,['验证客户端发送'],'The packaged relay must deliver the original prompt exactly once');
   await checkpoint(owned.pid,'chat-menu');
   await verifyTaskbarActivation(owned.pid,first.pid);
   closeWindow(owned.pid);
@@ -212,4 +215,6 @@ try {
 } finally {
   if (updatedWindow) { try {closeWindow(updatedWindow);} catch {} }
   for (const child of children) if (child.exitCode===null && !child.killed) child.kill();
+  for(const socket of reserved) if(socket.listening) socket.close();
+  await peer?.close();
 }

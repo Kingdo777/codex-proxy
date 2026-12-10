@@ -1,12 +1,10 @@
 import { createHash } from 'node:crypto';
-import { lstat, readFile, readdir } from 'node:fs/promises';
-import { join } from 'node:path';
 import { posix } from 'node:path';
 import { promisify } from 'node:util';
 import { gunzip } from 'node:zlib';
 import { backendError, parseManifest, validPluginPath } from './plugin-package.mjs';
 
-export const MAX_NPM_PACKAGE_BYTES = 32 * 1024 * 1024;
+export const MAX_NPM_PACKAGE_BYTES = 128 * 1024 * 1024;
 const maxTarBytes = 128 * 1024 * 1024, maxEntries = 8192, maxMetadata = 1024 * 1024;
 const unzip = promisify(gunzip);
 const invalid = message => backendError(400,message || 'npm 插件的 tar 结构无效。');
@@ -202,66 +200,4 @@ export async function parseNpmPackage(bytes) {
   const sorted=sortFiles(files);
   const digest=contentHash(sorted,executables).update(JSON.stringify([...directories].sort())).digest('hex');
   return {format:'npm',manifest,files:sorted,directories:[...directories],executables,entry,digest};
-}
-
-// One preview used the same unmarked storage for two formats. Only npm could
-// persist an entry other than index.mjs. For the ambiguous entry, verify the
-// original, domain-separated content digest before allowing any import.
-export async function historicalFormat(directory, saved, manifest) {
-  if (!Object.hasOwn(saved,'entry')) return 'retired';
-  if (!validPluginPath(saved.entry)) return 'unknown';
-  if (saved.entry!=='index.mjs') {
-    const path=join(directory,'package.json'), stat=await lstat(path);
-    if (!stat.isFile() || stat.size>maxMetadata) return 'unknown';
-    const npm=describePackage(packageJson(new Map([['package.json',await readFile(path)]]),'package.json'));
-    return npm.entry===saved.entry && JSON.stringify(npm.manifest)===JSON.stringify(manifest) ? 'npm' : 'unknown';
-  }
-  const files=new Map(), dirs=[], empty=[], executable=new Set(), script=new Set(), bins=new Set();
-  const stack=['']; let count=0, size=0;
-  while (stack.length) {
-    const parent=stack.pop(), children=await readdir(join(directory,parent),{withFileTypes:true});
-    if (parent && !children.length) empty.push(parent);
-    for (const child of children) {
-      const name=parent ? parent+'/'+child.name : child.name;
-      if (++count>maxEntries || !validPluginPath(name)) return 'unknown';
-      if (child.isDirectory()) { dirs.push(name);stack.push(name);continue; }
-      if (!child.isFile()) return 'unknown';
-      const path=join(directory,name), info=await lstat(path);
-      if (!info.isFile() || (size+=info.size)>maxTarBytes) return 'unknown';
-      const body=await readFile(path);
-      files.set(name,body);
-      if (info.mode & 0o111) executable.add(name);
-      if (body[0]===35 && body[1]===33) script.add(name);
-      if (child.name==='package.json' && body.length<=maxMetadata) {
-        try {
-          const {bin}=JSON.parse(utf8(body));
-          for (const p of typeof bin==='string' ? [bin] : Object.values(bin ?? {})) {
-            if (typeof p==='string') bins.add(posix.join(parent,p));
-          }
-        } catch { /* Only the root package.json is required for identification. */ }
-      }
-    }
-  }
-  const sorted=sortFiles(files);
-  // Old JSON had at most 64 text files and a 1 MiB upload. This is a
-  // read-only provenance check, not an importer for the discontinued format.
-  if (sorted.length<=64 && size<=1024*1024) {
-    const textFiles=sorted.map(([name,bytes])=>[name,bytes.toString('utf8')]);
-    if (createHash('sha256').update(JSON.stringify([manifest,textFiles])).digest('hex')===saved.digest) return 'retired';
-  }
-  let pkg;
-  try { pkg=describePackage(packageJson(files,'package.json')); } catch { return 'unknown'; }
-  if (pkg.entry!==saved.entry || JSON.stringify(pkg.manifest)!==JSON.stringify(manifest) || !files.has(pkg.entry)) return 'unknown';
-  const directoryVariants=new Set([[],empty.sort(),dirs.sort()].map(d=>JSON.stringify(d)));
-  const knownExecutableSets=new Set();
-  for (const x of [executable,new Set(),bins,new Set([...script,...bins]),new Set(files.keys())]) {
-    const flags=JSON.stringify([...x].sort());
-    if (knownExecutableSets.has(flags)) continue;
-    knownExecutableSets.add(flags);
-    const hash=contentHash(sorted,x);
-    for (const variant of directoryVariants) {
-      if (hash.copy().update(variant).digest('hex')===saved.digest) return 'npm';
-    }
-  }
-  return 'unknown';
 }

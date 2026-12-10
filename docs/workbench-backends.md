@@ -1,26 +1,31 @@
-# 接入对话工作台
+# 开发工作台传输插件
 
-后端插件是一个实现工作台 v1 接口的 Node.js 包。可以让现有的远程服务、数据库或任务系统出现在工作台的主机树、最近对话和聊天面板中。服务本身可以使用任意语言，随包交付的 Node.js 入口负责将工作台操作映射到它。Windows 桌面应用自带运行时。
+插件让 Codex Proxy 通过指定的 HTTP 服务、消息队列或办公聊天会话收发文本。工作台负责生成请求和识别回复。插件按原样转发 `{sessionId, text}`，业务服务和传输系统可以使用任意语言。插件的入口由桌面应用自带的 Node.js 运行。
 
-从工作台打开「管理后端」，下载示例 `example-backend.tgz`，选中后点击「安装插件」，再启用「示例 · 项目后端」。打开「插件示例项目 → 试发一条消息」，发送 `你好` 可以看到 `收到：你好`。
+## 试用 HTTP 中继
 
-## 从工程生成安装包
+1. 在工作台打开「管理后端」，下载 `example-backend.tgz`，选择该包，点击「安装插件」。
+2. 启用「示例 · HTTP 中继」。默认对端是当前机器的 Codex Proxy 模拟器。在「最近对话」或项目树中打开一条已有对话，即可通过这个中继读取对端的真实内容。
+3. 要接另一台机器，可以将对端的管理端口通过可信隧道转发到本机的同号端口，在启动本机 Codex Proxy 的环境中设置 `CODEX_PROXY_PEER_URL` 为完整端点，例如 `http://127.0.0.1:4317/api/simulator/transport`。本机与对端使用支持此传输协议的版本。向打开的对话发送消息会交给所选对端实际执行。
 
-用 Node.js 24 或更新版本和 npm 9 或更新版本，在仓库根目录运行以下命令。示例的第三方包通过一个随源码提供的本地 npm 依赖演示，因此可以离线打包。
+## 使用办公平台的消息通道
+
+在保存 Codex 项目的对端机器上配置办公机器人，把 `CODEX_PROXY_OFFICE_TRANSPORT_SESSION_ID` 设为指定办公会话的实际 ID，再重启代理。在工作台一侧，插件返回相同的 `sessionId`，通过平台 SDK 发信，只将该会话中来自对端机器人的原始回复交给 `onMessage`。对端内置的工作台处理器会自动完成请求，其他办公会话继续使用普通聊天菜单。[完整接入步骤](../public/workbench-plugins/guide.md#通过真实办公会话连接两端)
+
+## 从源码打包
+
+在仓库根目录用 Node.js 24 或更新版本、npm 9 或更新版本执行以下命令。示例的 HTTP 客户端依赖已随源码提供，可以离线生成 `codex-proxy-example-2.0.0.tgz`。
 
 ```sh
 cd docs/examples/npm-backend
-npm install --offline --install-links --ignore-scripts --no-audit --no-fund
+npm install --offline --ignore-scripts --install-links --no-audit --no-fund --no-package-lock
 npm pack --ignore-scripts
 ```
 
-上传生成的 `codex-proxy-example-1.0.0.tgz` 即可。自己的工程同样用 `package.json.main` 指定编译后的入口，通过 `codexProxy` 声明 API 版本、插件 ID 和显示名。运行依赖通过 `bundleDependencies` 随包交付，宿主在安装时只校验和解包。
+自有工程在 `package.json` 中声明 `codexProxy.apiVersion: 2` 和入口。入口导出 `createBackend({onMessage})`，返回对象至少实现 `send({sessionId,text})`。收到对端消息时调用 `onMessage`。每次发送可以在回复到达前先结束，多个回复也可以乱序到达。下面的指南和类型文件分别给出完整约定和可直接用于 JS/TS 类型检查的签名。
 
-## 开发资源
-
-| 开发资源 | 内容 |
+| 资源 | 用途 |
 | --- | --- |
-| [后端插件开发指南](../public/workbench-plugins/guide.md) | npm 包格式、入口与释放钩子、依赖、内容分页、追加消息、幂等、错误码、管理 API 和兼容的目录部署 |
-| [TypeScript 类型声明](../public/workbench-plugins/backend.d.ts) | JS 和 TS 工程均可用来检查必需方法、可选能力、参数和结果类型 |
-| [可编辑 npm 工程](examples/npm-backend/) · [可上传的 npm 包](../public/workbench-plugins/example-backend.tgz) | 多个源码模块及随包的作用域依赖，可安装并试聊 |
-| [内置模拟器适配器](../src/workbench/backends/simulator/index.mjs) | 将工作台方法映射为独立的模拟器命令 |
+| [插件开发指南](../public/workbench-plugins/guide.md) | 实现收发、配置对端、打包安装、处理并发和迁移 v1 插件 |
+| [类型声明](../public/workbench-plugins/backend.d.ts) | `CreateBackend`、`BackendContext`、`Backend` 和 `TransportMessage` |
+| [HTTP 中继工程](examples/npm-backend/) · [可安装的包](../public/workbench-plugins/example-backend.tgz) | 多模块 Node.js 工程，包含随包交付的 HTTP 客户端依赖 |

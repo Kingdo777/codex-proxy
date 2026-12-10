@@ -18,12 +18,12 @@ body.wb-page { height: 100vh; height: 100dvh; display: flex; flex-direction: col
 .wb-recent-row strong {font-size:13px;font-weight:580;}.wb-recent-row small {font-size:11px;color:#58705c;}
 .wb-backend-row {display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 0;border-bottom:1px solid #dce5d9;}
 .wb-backend-row > div {display:grid;gap:2px;min-width:0;overflow-wrap:anywhere;}
-.wb-backend-row > div strong {font-size:14px;}.wb-backend-row small,.wb-plugin-upload p {color:#5a6b5d;font-size:12px;}
+.wb-backend-row > div strong {font-size:14px;}.wb-backend-row small {color:#5a6b5d;font-size:12px;}
 .wb-backend-row .button {min-height:28px;padding:3px 10px;flex:none;}
 .wb-backend-active {font-size:12px;color:#376341;white-space:nowrap;}
 #wb-backends-list {max-height:min(27dvh,200px);overflow:auto;}
 .wb-plugin-upload {display:grid;gap:9px;margin-top:17px;}
-.wb-plugin-upload h3 {font-size:15px;}.wb-plugin-upload .button {justify-self:start;min-height:30px;padding:4px 10px;}
+.wb-plugin-upload .button {justify-self:start;min-height:30px;padding:4px 10px;}
 .wb-plugin-links {display:flex;gap:12px;font-size:12px;}.wb-plugin-links a {color:#315e42;text-decoration:underline;}
 .wb-backend-dialog .wb-dialog-field input[type=file] {height:auto;overflow:hidden;}
 @media(max-width:620px) {

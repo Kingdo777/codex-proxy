@@ -1,8 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
-import { backendError, parseManifest, validBackendId, validPluginPath } from './plugin-package.mjs';
-import { historicalFormat } from './npm-package.mjs';
+import { BACKEND_API_VERSION, backendError, parseManifest, validBackendId, validPluginPath } from './plugin-package.mjs';
 
 // Managed paths are created beneath the configured data directory. Never
 // traverse a substituted junction or a link when reading or writing a plugin.
@@ -30,35 +29,22 @@ function storageError(error) {
 
 export function pluginStorage(dataDir) {
   const root = dataDir && resolve(dataDir,'workbench');
-  const plugins = root && join(root,'npm-plugins');
-  const previous = root && join(root,'plugins');
-  const inspected = new Map();
+  const plugins = root && join(root,'transport-plugins');
   async function ready(write) {
     if (!root && write) throw backendError(503,'此服务未配置工作台插件数据目录。');
     if (!root) return false;
     if (write) await mkdir(dirname(root),{recursive:true,mode:0o700});
     return await directory(root,write);
   }
-  async function recordAt(base,id) {
-    if (!validBackendId(id) || !await ready(false) || !await directory(base) || !await directory(join(base,id))) return null;
-    const saved = await readRecord(join(base,id,'manifest.json'));
+  async function recordAt(id) {
+    if (!validBackendId(id) || !await ready(false) || !await directory(plugins) || !await directory(join(plugins,id))) return null;
+    const saved = await readRecord(join(plugins,id,'manifest.json'));
     const manifest = parseManifest(saved);
     if (manifest.id !== id || typeof saved.digest !== 'string' || !/^[0-9a-f]{64}$/.test(saved.digest)) {
       throw backendError(503,'插件安装记录无效。');
     }
-    const files = join(base,id,'files');
+    const files = join(plugins,id,'files');
     return {manifest,saved,files};
-  }
-  function formatOf({manifest,saved,files}) {
-    const key=JSON.stringify([manifest,saved.digest,saved.entry]);
-    if (!inspected.has(key)) {
-      const result=(async()=>{
-        if (!await directory(files)) throw backendError(503,'已安装插件的文件目录不可用。');
-        return historicalFormat(files,saved,manifest);
-      })().catch(error=>{inspected.delete(key);throw error;});
-      inspected.set(key,result);
-    }
-    return inspected.get(key);
   }
   async function handle({manifest,saved,files}) {
     const {id}=manifest, {entry}=saved;
@@ -71,31 +57,21 @@ export function pluginStorage(dataDir) {
     const entryPath = join(files,entry);
     if (!(await lstat(entryPath)).isFile()) throw backendError(503,'已安装插件的入口不可用。');
     return {id,label:manifest.name,version:manifest.version,source:'installed',entry:entryPath,digest:saved.digest,
-      ...(saved.distinctIdentity===true && {identity:id+'@'+saved.digest})};
+      identity:id+'@'+saved.digest};
   }
   async function installed(id) {
-    const current = await recordAt(plugins,id);
-    if (current) {
-      if (current.saved.format!=='npm') throw backendError(503,'插件安装格式无效。');
-      return handle(current);
-    }
-    const old = await recordAt(previous,id);
-    if (old && await formatOf(old)==='npm') return handle(old);
-    return null;
+    const current = await recordAt(id);
+    if (!current) return null;
+    if (current.saved.format!=='npm') throw backendError(503,'插件安装格式无效。');
+    return handle(current);
   }
   const operations = {
     async list() {
-      if (!await ready(false)) return [];
-      const ids=new Set(), result=[];
-      for (const base of [plugins,previous]) {
-        if (!await directory(base)) continue;
-        for (const dir of await readdir(base,{withFileTypes:true})) {
-          if (dir.isDirectory() && validBackendId(dir.name)) ids.add(dir.name);
-        }
-      }
-      // Check one old package at a time to bound the migration's peak memory.
-      for (const id of ids) {
-        try { const item=await installed(id); if (item) result.push(item); }
+      if (!await ready(false) || !await directory(plugins)) return [];
+      const result=[];
+      for (const dir of await readdir(plugins,{withFileTypes:true})) {
+        if (!dir.isDirectory() || !validBackendId(dir.name)) continue;
+        try { const item=await installed(dir.name); if (item) result.push(item); }
         catch { /* One damaged installation must not hide working backends. */ }
       }
       return result;
@@ -109,18 +85,13 @@ export function pluginStorage(dataDir) {
       await directory(plugins,true);
       const {id} = manifest;
       const sameVersion = async () => {
-        const current = await recordAt(plugins,id);
+        const current = await recordAt(id);
         if (!current) return false;
         if (current.saved.format!=='npm' || current.saved.digest!==digest) throw backendError(409,'该插件 ID 已安装了不同内容，请使用其他 ID。');
         await handle(current);
         return true;
       };
       if (await sameVersion()) return;
-      const old=await recordAt(previous,id);
-      const distinctIdentity=Boolean(old && old.saved.digest!==digest);
-      if (distinctIdentity && await formatOf(old)!=='retired') {
-        throw backendError(409,'该 ID 已有其他或无法验证的安装，请上传原始 npm 包或使用其他 ID。');
-      }
       const stage = await mkdtemp(join(plugins,'.install-'));
       try {
         const fileRoot = join(stage,'files');
@@ -135,7 +106,7 @@ export function pluginStorage(dataDir) {
           await writeFile(target,body,{flag:'wx',mode:executables.has(name) ? 0o700 : 0o600});
         }
         if (!validPluginPath(entry) || !(await lstat(join(fileRoot,entry))).isFile()) throw backendError(400,'插件入口不存在。');
-        await writeFile(join(stage,'manifest.json'),JSON.stringify({...manifest,format,digest,entry,distinctIdentity}),{flag:'wx',mode:0o600});
+        await writeFile(join(stage,'manifest.json'),JSON.stringify({...manifest,format,digest,entry}),{flag:'wx',mode:0o600});
         try { await rename(stage,join(plugins,id)); }
         catch (error) {
           // Another instance may have finished installing the identical package.
@@ -152,20 +123,12 @@ export function pluginStorage(dataDir) {
         throw backendError(503,'已保存的工作台后端选择无效，请重新选择。');
       }
       if (selected.source!=='installed') return selected;
-      if (selected.format==='npm') {
-        const active=await installed(selected.id);
-        if (active && active.digest===selected.digest) return selected;
-      } else if (selected.format===undefined) {
-        const old=await recordAt(previous,selected.id);
-        if (old) {
-          // A re-uploaded original archive proves provenance even when Windows
-          // did not retain all POSIX execute bits and explicit tar directories.
-          const current=await recordAt(plugins,selected.id);
-          if (current?.saved.format==='npm' && current.saved.digest===old.saved.digest) return selected;
-          const type=await formatOf(old);
-          if (type==='retired') return {id:'simulator',source:'builtin'};
-          if (type==='npm' && !current) return selected;
-        }
+      // Older releases saved their selection without an API version. Keep
+      // their files on disk and require a fresh selection for a v2 replacement.
+      if (selected.apiVersion === undefined || selected.apiVersion === 1) return {id:'simulator',source:'builtin'};
+      if (selected.apiVersion === BACKEND_API_VERSION && selected.format === 'npm') {
+        const active = await installed(selected.id);
+        if (active && active.digest === selected.digest) return selected;
       }
       throw backendError(503,'无法验证原先选择的插件，请重新选择后端或上传原始 npm 包。');
     },
@@ -173,7 +136,7 @@ export function pluginStorage(dataDir) {
       await ready(true);
       const stage = join(root,'.selection-'+randomUUID());
       try {
-        const selection=source==='installed'?{id,source,format:'npm',digest}:{id,source};
+        const selection=source==='installed'?{id,source,apiVersion:BACKEND_API_VERSION,format:'npm',digest}:{id,source};
         await writeFile(stage,JSON.stringify(selection)+'\n',{flag:'wx',mode:0o600,flush:true});
         await rename(stage,join(root,'selection.json'));
       } finally { await rm(stage,{force:true}); }

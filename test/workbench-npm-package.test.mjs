@@ -1,16 +1,15 @@
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
-import { createHash } from 'node:crypto';
 import { tarEntry, tgz } from '../test-support/workbench-tar.mjs';
 import { MAX_NPM_PACKAGE_BYTES, parseNpmPackage } from '../src/workbench/npm-package.mjs';
 import { createWorkbench } from '../src/workbench/index.mjs';
 import { pluginStorage } from '../src/workbench/plugin-storage.mjs';
 
-const manifest={apiVersion:1,id:'npm-demo',name:'测试插件'};
+const manifest={apiVersion:2,id:'npm-demo',name:'测试插件'};
 const pkg={name:'@sample/plugin',version:'1.2.3',main:'./dist/main.cjs',codexProxy:manifest,
   dependencies:{'my-client':'1'},bundleDependencies:['my-client']};
 const entry="exports.createBackend=()=>require('my-client')";
@@ -46,7 +45,7 @@ test('standard npm tarballs install CJS, binary files and bundled dependencies t
   await store.install(await parseNpmPackage(tgz(entries().reverse())));
   const loaded=await pluginStorage(root).installed(manifest.id);
   assert.equal((await import(pathToFileURL(loaded.entry))).createBackend(),'loaded nested dependency');
-  assert.deepEqual(await readFile(join(root,'workbench','npm-plugins',manifest.id,'files','fixtures','binary.dat')),files['fixtures/binary.dat']);
+  assert.deepEqual(await readFile(join(root,'workbench','transport-plugins',manifest.id,'files','fixtures','binary.dat')),files['fixtures/binary.dat']);
   await assert.rejects(store.install({...bundle,format:'json'}),{status:400});
   assert.equal((await store.installed(manifest.id)).digest,bundle.digest);
 });
@@ -64,7 +63,7 @@ test('npm PAX, USTAR prefix, UTF-8 and GNU long names preserve bytes and ordinar
   assert.ok(bundle.executables.has(gnu.slice(8)));
   assert.ok(parsed.has('notes/notes.txt'));
   await store.install(bundle);
-  assert.deepEqual(await readdir(join(root,'workbench','npm-plugins',manifest.id,'files','empty')),[]);
+  assert.deepEqual(await readdir(join(root,'workbench','transport-plugins',manifest.id,'files','empty')),[]);
 });
 
 test('missing direct, hoisted peer and transitive runtime dependencies have actionable errors, while absent optional/dev ones are allowed',async()=>{
@@ -102,15 +101,23 @@ test('untrusted archives reject unsafe paths, links, conflicting entries, malfor
   await assert.rejects(parseNpmPackage(tgz([bad])),{status:400});
   await assert.rejects(parseNpmPackage(tgz([tarEntry('package/huge','','0',{size:128*1024*1024+1})])),{status:413});
   await assert.rejects(parseNpmPackage(tgz(Array(8193).fill(tarEntry('package/','','5')))),{status:413});
-  const huge=Buffer.alloc(MAX_NPM_PACKAGE_BYTES+1);huge[0]=31;huge[1]=139;
-  await assert.rejects(parseNpmPackage(huge),{status:413});
   await assert.rejects(parseNpmPackage(Buffer.from([31,139,0,0])),{status:400});
+});
+
+test('npm upload accepts exactly 128 MiB and rejects one extra byte',async()=>{
+  const limit=128*1024*1024;
+  assert.equal(MAX_NPM_PACKAGE_BYTES,limit);
+  // Gzip permits trailing zero padding, so the same valid package tests both sizes.
+  const archive=Buffer.alloc(limit+1);
+  tgz(entries()).copy(archive);
+  assert.equal((await parseNpmPackage(archive.subarray(0,limit))).manifest.id,manifest.id);
+  await assert.rejects(parseNpmPackage(archive),{status:413});
 });
 
 test('a modified persistent entry cannot resolve outside the package or through a junction',async t=>{
   const {root,store}=await fixture(t);
   await store.install(await parseNpmPackage(tgz(entries())));
-  const dir=join(root,'workbench','npm-plugins',manifest.id), record=join(dir,'manifest.json');
+  const dir=join(root,'workbench','transport-plugins',manifest.id), record=join(dir,'manifest.json');
   const meta=JSON.parse(await readFile(record));
   const outside=join(root,'outside');await mkdir(outside);await writeFile(join(outside,'external.cjs'),'');
   await symlink(outside,join(dir,'files','jump'),process.platform==='win32'?'junction':'dir');
@@ -119,77 +126,27 @@ test('a modified persistent entry cannot resolve outside the package or through 
   }
 });
 
-async function previousInstallation(dataDir,manifest,files,record){
-  const dir=join(dataDir,'workbench','plugins',manifest.id);
-  for (const [name,body] of files){
-    const target=join(dir,'files',name);
-    await mkdir(dirname(target),{recursive:true});
-    await writeFile(target,body);
-  }
-  await writeFile(join(dir,'manifest.json'),JSON.stringify({...manifest,...record}));
-  await writeFile(join(dataDir,'workbench','selection.json'),JSON.stringify({id:manifest.id,source:'installed'}));
-  return dir;
-}
-
-const methods="export const createBackend=()=>({projects:()=>'npm',threads(){},content(){},send:()=>'sent',read(){}});";
-const identity={...manifest,version:'1.0.0'};
-const rootMetadata=JSON.stringify({name:'fixture',version:identity.version,codexProxy:manifest,main:'index.mjs'});
-
-test('retired JSON selections fall back to the built-in simulator and same-ID npm installs require fresh selection and routing',async t=>{
-  for (const entryRecord of [{},{entry:'index.mjs'}]){
-    const {root}=await fixture(t);
-    const snapshot=[['index.mjs',"throw new Error('obsolete module was loaded');"],['package.json',rootMetadata]];
-    const digest=createHash('sha256').update(JSON.stringify([identity,snapshot])).digest('hex');
-    const path=await previousInstallation(root,identity,snapshot,{...entryRecord,digest});
-    const configPath=join(root,'config.json'), shadow=join(root,'backends','simulator');
-    await mkdir(shadow,{recursive:true});await writeFile(join(shadow,'index.mjs'),"throw Error('shadow simulator must not load');");
-    await writeFile(configPath,'{"backend":"simulator"}');
-    const options={dataDir:root,configPath,sendSimulatorCommand:async()=>'builtin'};
+test('existing v1 installations are never imported and a v2 package can reuse their ID',async t=>{
+  for (const base of ['plugins','npm-plugins']) {
+    const {root,store}=await fixture(t);
+    const id=manifest.id, old=join(root,'workbench',base,id), digest='a'.repeat(64);
+    await mkdir(join(old,'files'),{recursive:true});
+    const source="throw Error('old module loaded');";
+    await writeFile(join(old,'files','index.mjs'),source);
+    const saved={...manifest,apiVersion:1,version:'1.0.0',digest,entry:'index.mjs'};
+    await writeFile(join(old,'manifest.json'),JSON.stringify(saved));
+    const selection={id,source:'installed',...(base==='npm-plugins' && {format:'npm',digest})};
+    await writeFile(join(root,'workbench','selection.json'),JSON.stringify(selection));
+    const options={dataDir:root,sendSimulatorCommand:()=>'builtin'};
     const manager=createWorkbench(options);
-    const incoming=tgz(entries({'package.json':rootMetadata,'index.mjs':methods}));
-    assert.deepEqual((await manager.listBackends()).backends.map(b=>[b.id,b.source]),[['simulator','builtin']]);
     assert.equal((await manager.listBackends()).active,'simulator');
+    assert.deepEqual(await store.list(),[]);
     assert.equal(await manager('projects',{}),'builtin');
-    await assert.rejects(manager('send',{},identity.id),{status:412});
-    await assert.rejects(manager.installBackend(Buffer.from(JSON.stringify({manifest:identity,files:Object.fromEntries(snapshot)}))),{status:400});
-    assert.equal((await manager.installBackend(incoming)).active,'simulator');
-    const cold=createWorkbench(options);
-    assert.equal((await cold.listBackends()).active,'simulator');
-    assert.equal(await cold('projects',{}),'builtin');
-    await cold.selectBackend(identity.id,'simulator');
-    await assert.rejects(cold('send',{},identity.id),{status:412});
-    let tag;assert.equal(await cold('projects',{},undefined,value=>{tag=value;}),'npm');
-    assert.ok(tag.startsWith(identity.id+'@'));
-    assert.equal(await cold('send',{},tag),'sent');
-    const enabled=createWorkbench(options);
-    assert.equal((await enabled.listBackends()).active,identity.id);
-    assert.equal(await enabled('projects',{},tag),'npm');
-    assert.equal(await readFile(join(path,'files','index.mjs'),'utf8'),snapshot[0][1],'the retired files must remain untouched');
+    await manager.installBackend(tgz(entries()));
+    assert.equal((await createWorkbench(options).listBackends()).active,'simulator');
+    assert.match((await store.installed(id)).identity,new RegExp('^'+id+'@[a-f0-9]{64}$'));
+    assert.equal(await readFile(join(old,'files','index.mjs'),'utf8'),source);
+    const oldArchive=tgz(entries({...files,'package.json':JSON.stringify({...pkg,codexProxy:{...manifest,apiVersion:1}})}));
+    await assert.rejects(manager.installBackend(oldArchive),e=>e.status===400 && /apiVersion.*2/.test(e.message));
   }
-});
-
-test('genuine unmarked npm selections keep working for index.mjs and other entry paths',async t=>{
-  for (const name of ['index.mjs','deep/main.mjs']) {
-    const {root}=await fixture(t);
-    const pkg={name:'genuine',version:identity.version,main:'./'+name,codexProxy:manifest};
-    const b=await parseNpmPackage(tgz(entries({'package.json':JSON.stringify(pkg),[name]:methods})));
-    await previousInstallation(root,b.manifest,b.files,{entry:b.entry,digest:b.digest});
-    const manager=createWorkbench({dataDir:root});
-    assert.equal((await manager.listBackends()).active,identity.id);
-    assert.equal(await manager('projects',{},identity.id),'npm');
-    const alternate=await parseNpmPackage(tgz(entries({'package.json':JSON.stringify(pkg),[name]:methods+'\n'})));
-    await assert.rejects(pluginStorage(root).install(alternate),{status:409});
-  }
-});
-
-test('a lost tar mode field can be recovered by uploading the exact npm archive without trusting a mismatched digest',async t=>{
-  const {root}=await fixture(t);
-  const archive=tgz([...entries({'package.json':rootMetadata,'index.mjs':methods}),tarEntry('package/opaque.bin','data','0',{executable:true})]);
-  const b=await parseNpmPackage(archive);
-  await previousInstallation(root,b.manifest,b.files,{entry:b.entry,digest:b.digest});
-  const manager=createWorkbench({dataDir:root});
-  assert.equal((await manager.listBackends()).active,null);
-  await assert.rejects(manager('projects',{}),{status:503});
-  assert.equal((await manager.installBackend(archive)).active,identity.id);
-  assert.equal(await createWorkbench({dataDir:root})('projects',{},identity.id),'npm');
 });

@@ -40,10 +40,10 @@ try {
         'src/windows-update-network.ps1','src/ssh.mjs','src/shared-codex.mjs','public/index.html',
         'public/workbench.js','public/workbench-render.js','public/workbench-tools.js','public/workbench-backends.js','public/workbench.css',
         'public/workbench-plugins/guide.md','public/workbench-plugins/backend.d.ts','public/workbench-plugins/example-backend.tgz',
-        'src/simulator-agent.mjs',
+        'src/simulator-agent.mjs','src/office-transport.mjs',
         'src/simulator-agent-projects.mjs','src/completion-content.mjs','src/workbench/config.json','src/workbench/index.mjs',
         'src/workbench/contract.mjs','src/workbench/plugin-package.mjs','src/workbench/npm-package.mjs',
-        'src/workbench/plugin-storage.mjs','src/workbench/backends/simulator/index.mjs') {
+        'src/workbench/plugin-storage.mjs','src/workbench/transport.mjs','src/workbench/backends/simulator/index.mjs') {
         Check (Test-Path -LiteralPath (Join-Path $payload $asset) -PathType Leaf) "Incomplete update: $asset"
     }
     $runtimeNode = Join-Path $portable 'runtime/node.exe'
@@ -66,6 +66,8 @@ try {
     try {
         & $runtimeNode --test
         if ($LASTEXITCODE -ne 0) { throw 'Tests failed under packaged Node.' }
+        & $runtimeNode (Join-Path $PSScriptRoot 'desktop-smoke-backend.mjs') $portable $work
+        if ($LASTEXITCODE -ne 0) { throw 'Packaged npm relay failed its loopback transport test.' }
     } finally { Pop-Location }
     Write-Output 'Portable and update contents, version, checksums and runtime tests passed.'
     if (!$SkipInstaller) {

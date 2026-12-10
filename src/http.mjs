@@ -6,6 +6,7 @@ import { effectiveScene, mobileMenuActions } from './chat.mjs';
 import { loadWorkspace, threadStatus } from './chat-data.mjs';
 import { simulatorCommandPrefix, validateWorkbenchArgs, workbenchOperations } from './workbench/contract.mjs';
 import { MAX_NPM_PACKAGE_BYTES } from './workbench/npm-package.mjs';
+import { createTransportPeer } from './workbench/transport.mjs';
 
 const files = new Map([
   ['/', ['index.html', 'text/html']],
@@ -57,8 +58,9 @@ async function readBytes(request, type, limit, tooLarge) {
   return Buffer.concat(chunks, size);
 }
 
-async function readBody(request) {
-  const bytes = await readBytes(request, 'application/json', 256 * 1024, '消息超过 256 KiB。');
+async function readBody(request, maxKiB = 256, onSize) {
+  const bytes = await readBytes(request, 'application/json', maxKiB * 1024, '消息超过 ' + maxKiB + ' KiB。');
+  onSize?.(bytes.length);
   let data;
   try { data = JSON.parse(bytes.toString('utf8')); } catch { throw new HttpError(400, 'JSON 格式错误。'); }
   if (!data || typeof data !== 'object' || Array.isArray(data)) throw new HttpError(400, '请求体必须是 JSON 对象。');
@@ -113,11 +115,14 @@ function requireSessionId(sessionId) {
   return sessionId;
 }
 
-async function readMessage(request, simulator = false) {
-  const { sessionId, text, expectedCompletionId } = await readBody(request);
+async function readMessage(request, simulator = false, transportSession) {
+  let size;
+  const { sessionId, text, expectedCompletionId } = await readBody(request,transportSession ? 1024 : 256,n=>{ size=n; });
+  const machine = transportSession !== undefined && sessionId === transportSession;
+  if (!machine && size>256*1024) throw new HttpError(413,'消息超过 256 KiB。');
   requireSessionId(sessionId);
   if (typeof text !== 'string' || !text.trim()) throw new HttpError(400, 'text 必须是非空字符串。');
-  if (text.trimStart().startsWith(simulatorCommandPrefix)) {
+  if (!machine && text.trimStart().startsWith(simulatorCommandPrefix)) {
     throw new HttpError(400, '此命令需要通过本机模拟器的专用命令入口提交。');
   }
   if (simulator && expectedCompletionId !== undefined) {
@@ -143,10 +148,14 @@ export function callbackServer({ store, worker }) {
     const path = '/callbacks/office/' + store.settings().secret;
     if (req.url !== path) throw new HttpError(404, '回调地址不存在。');
     only(req, res, 'POST');
-    const message = await readMessage(req);
+    const message = await readMessage(req,false,worker.transport?.sessionId);
     const settings = store.settings();
     if (req.url !== '/callbacks/office/' + settings.secret) throw new HttpError(404, '回调地址已变更。');
     if (!settings.token) throw new HttpError(503, '请先在设置页配置机器人。');
+    if (worker.transport?.sessionId===message.sessionId) {
+      worker.transport.enqueue(settings,message);
+      return json(res,202,{accepted:true});
+    }
     acceptMessage(store, worker, res, accountKey(settings), message);
   });
 }
@@ -189,6 +198,7 @@ async function hostOverview(codex, host) {
 }
 
 export function adminServer({ store, codex, callbackOrigin, worker, updater, workbench, sendSimulatorCommand }) {
+  const transportPeer = sendSimulatorCommand && createTransportPeer(sendSimulatorCommand);
   return listener(async (req, res) => {
     const host = req.headers.host;
     const port = req.socket.localPort;
@@ -207,12 +217,19 @@ export function adminServer({ store, codex, callbackOrigin, worker, updater, wor
       only(req, res, 'POST');
       if (!workbench?.installBackend || !workbench?.selectBackend) throw new HttpError(503, '工作台后端管理暂不可用。');
       if (path === '/api/workbench/backends/install') {
-        const bytes = await readBytes(req, 'application/octet-stream', MAX_NPM_PACKAGE_BYTES, '后端插件包超过 32 MiB。');
+        const bytes = await readBytes(req, 'application/octet-stream', MAX_NPM_PACKAGE_BYTES, '后端插件包超过 ' + MAX_NPM_PACKAGE_BYTES / (1024 * 1024) + ' MiB。');
         return json(res, 200, await workbench.installBackend(bytes));
       }
       const body = await readBody(req);
       if (typeof body.id !== 'string' || !body.id || Object.keys(body).length !== 1) throw new HttpError(400, '请选择一个后端。');
       return json(res, 200, await workbench.selectBackend(body.id,req.headers['x-workbench-backend']));
+    }
+    if (path === '/api/simulator/transport') {
+      only(req, res, 'POST');
+      requireWorkbenchOrigin(req, host);
+      if (!transportPeer) throw new HttpError(503, '模拟器消息服务暂不可用。');
+      // The wire envelope escapes the serialized command inside a JSON string.
+      return json(res, 200, await transportPeer(await readBody(req, 1024)));
     }
     if (path.startsWith('/api/workbench/') || path === '/api/simulator/commands') {
       only(req, res, 'POST');
@@ -235,7 +252,8 @@ export function adminServer({ store, codex, callbackOrigin, worker, updater, wor
     if (path === '/api/desktop/status') {
       only(req, res, 'GET');
       return json(res, 200, { product: 'codex-proxy', pid: process.pid,
-        busy: Boolean(worker.jobs?.size || worker.simulatorJobs?.size || sendSimulatorCommand?.busy?.()) });
+        busy: Boolean(worker.jobs?.size || worker.simulatorJobs?.size || worker.transport?.jobs.size ||
+          worker.transport?.deliveries.size || sendSimulatorCommand?.busy?.()) });
     }
     if (path === '/api/simulator/messages') {
       only(req, res, 'POST', 'GET');

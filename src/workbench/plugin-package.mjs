@@ -1,4 +1,4 @@
-export const BACKEND_API_VERSION = 1;
+export const BACKEND_API_VERSION = 2;
 const devices = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i;
 const versionNumber = '(?:0|[1-9][0-9]*)';
 const version = new RegExp('^' + [versionNumber,versionNumber,versionNumber].join('\\.') +
@@ -28,7 +28,7 @@ function record(value) {
 
 export function parseManifest(value) {
   if (!record(value) || value.apiVersion !== BACKEND_API_VERSION) {
-    throw backendError(400,'插件 manifest 必须声明 apiVersion 为 1。');
+    throw backendError(400,'请上传使用消息收发接口的 v2 插件，在 package.json 的 codexProxy 中声明 apiVersion 为 2。');
   }
   const {apiVersion,id,name,version:release} = value;
   if (!validBackendId(id)) throw backendError(400,'插件 ID 需要以小写字母开头，仅含小写字母、数字或短横线，并可用作 Windows 目录名。');

@@ -1,7 +1,8 @@
 import { readFile, readdir, realpath } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { requiredWorkbenchOperations, workbenchOperations } from './contract.mjs';
+import { workbenchOperations } from './contract.mjs';
+import { createTransportBackend, createTransportPeer } from './transport.mjs';
 import { backendError, validBackendId } from './plugin-package.mjs';
 import { parseNpmPackage } from './npm-package.mjs';
 import { pluginStorage } from './plugin-storage.mjs';
@@ -52,20 +53,21 @@ async function disposeBackend(backend) {
   catch { console.error('工作台插件释放资源时遇到错误。'); }
 }
 
-async function instantiate(candidate, sendSimulatorCommand) {
+async function instantiate(candidate, simulatorPeer) {
   const module = await import(pathToFileURL(candidate.entry).href);
   const factory = module.createBackend ?? module.default?.createBackend;
   if (typeof factory !== 'function') throw new BackendConfigurationError('工作台入口需要导出 createBackend 函数。');
-  const backend = await factory(Object.freeze({sendSimulatorCommand}));
-  if (!requiredWorkbenchOperations.every(op=>typeof backend?.[op] === 'function')) {
-    await disposeBackend(backend);
-    throw new BackendConfigurationError('工作台后端需要提供 projects、threads、content、send 和 read 方法。');
-  }
+  // Only the embedded simulator has an in-process peer. External transports
+  // receive the same message callback regardless of how they deliver text.
+  const builtInSimulator = candidate.source === 'builtin' && candidate.id === 'simulator';
+  const backend = await createTransportBackend(builtInSimulator ? context => factory(context, simulatorPeer) : factory,
+    {unversionedDirectory:candidate.source === 'configured'});
   return {...candidate,backend};
 }
 
 function loadError(error) {
-  return backendError(503,error instanceof BackendConfigurationError ? error.message : '所选工作台后端无法加载，请检查入口代码和文件权限。');
+  return backendError(503,error instanceof BackendConfigurationError || error?.code === 'invalid_transport'
+    ? error.message : '所选工作台后端无法加载，请检查入口代码和文件权限。');
 }
 
 export function createWorkbench({ sendSimulatorCommand, dataDir, configPath = process.env.CODEX_PROXY_WORKBENCH_CONFIG || defaultConfig }) {
@@ -74,19 +76,18 @@ export function createWorkbench({ sendSimulatorCommand, dataDir, configPath = pr
   const directories = external === builtInBackends ? [['builtin',builtInBackends]] :
     [['configured',external],['builtin',builtInBackends]];
   const storage = pluginStorage(dataDir);
+  const simulatorPeer = createTransportPeer(sendSimulatorCommand ?? (() => { throw backendError(503,'模拟器服务暂不可用。'); }));
   let current, activeBackend, closed = false, mutations = Promise.resolve();
-  const retiring = new Set();
+  const retiring = new Map();
 
   // Swapping the current instance stops new calls immediately. Existing
   // calls keep their original connections until the last response settles.
   function retire(instance) {
     if (!instance) return;
-    const cleanup = Promise.allSettled([...instance.calls]).then(async () => {
-      const handle = await instance.ready.catch(()=>null);
-      await disposeBackend(handle?.backend);
-    });
-    retiring.add(cleanup);
-    cleanup.finally(()=>retiring.delete(cleanup));
+    const dispose = () => instance.disposal ??= instance.ready.then(handle=>disposeBackend(handle.backend),()=>{});
+    const cleanup = Promise.allSettled([...instance.calls]).then(dispose);
+    retiring.set(instance,{cleanup,dispose});
+    cleanup.finally(()=>retiring.delete(instance));
   }
 
   async function locate(id, source) {
@@ -107,7 +108,7 @@ export function createWorkbench({ sendSimulatorCommand, dataDir, configPath = pr
   async function initial() {
     const saved = await storage.selection();
     const candidate = await locate(saved?.id ?? await configuredId(config),saved?.source);
-    return instantiate(candidate,sendSimulatorCommand);
+    return instantiate(candidate,simulatorPeer);
   }
 
   async function listBackends() {
@@ -158,9 +159,6 @@ export function createWorkbench({ sendSimulatorCommand, dataDir, configPath = pr
     if (expectedBackend !== undefined && expectedBackend !== identity) {
       throw Object.assign(new Error('工作台后端已切换，请重新打开对话。'), {status:412});
     }
-    if (typeof backend[operation] !== 'function') {
-      throw Object.assign(new Error('所选工作台后端不支持此操作。'), { status: 501 });
-    }
     return backend[operation](args);
   }
   async function dispatch(operation, args, expectedBackend, onBackend) {
@@ -193,7 +191,7 @@ export function createWorkbench({ sendSimulatorCommand, dataDir, configPath = pr
     let selected;
     try {
       const candidate = await locate(id,source);
-      selected = activeBackend?.entry === candidate.entry ? activeBackend : await instantiate(candidate,sendSimulatorCommand);
+      selected = activeBackend?.entry === candidate.entry ? activeBackend : await instantiate(candidate,simulatorPeer);
     } catch (error) { throw loadError(error); }
     try { await storage.select(selected); }
     catch (error) {
@@ -214,7 +212,9 @@ export function createWorkbench({ sendSimulatorCommand, dataDir, configPath = pr
     await mutations;
     retire(current);
     current = activeBackend = undefined;
-    await Promise.all(retiring);
+    // On shutdown there is no next caller to consume late transport replies.
+    // Dispose now to release pending sends on both active and retiring relays.
+    await Promise.all([...retiring.values()].map(async ({dispose,cleanup}) => { await dispose(); await cleanup; }));
   };
   return dispatch;
 }
