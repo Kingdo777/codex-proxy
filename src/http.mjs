@@ -4,11 +4,14 @@ import { accountKey, SIMULATOR_ACCOUNT } from './store.mjs';
 import { parseSettings } from './office.mjs';
 import { effectiveScene, mobileMenuActions } from './chat.mjs';
 import { loadWorkspace, threadStatus } from './chat-data.mjs';
+import { simulatorCommandPrefix, validateWorkbenchArgs, workbenchOperations } from './workbench/contract.mjs';
 
 const files = new Map([
   ['/', ['index.html', 'text/html']],
   ['/chat', ['index.html', 'text/html']],
   ['/chat/', ['index.html', 'text/html']],
+  ['/workbench', ['index.html', 'text/html']],
+  ['/workbench/', ['index.html', 'text/html']],
   ['/settings/robot', ['index.html', 'text/html']],
   ['/settings/robot/', ['index.html', 'text/html']],
   ['/settings/scene', ['index.html', 'text/html']],
@@ -18,6 +21,9 @@ const files = new Map([
   ['/app.js', ['app.js', 'text/javascript']],
   ['/simulator.js', ['simulator.js', 'text/javascript']],
   ['/simulator.css', ['simulator.css', 'text/css']],
+  ['/workbench.js', ['workbench.js', 'text/javascript']],
+  ['/workbench-render.js', ['workbench-render.js', 'text/javascript']],
+  ['/workbench.css', ['workbench.css', 'text/css']],
   ['/styles.css', ['styles.css', 'text/css']]
 ]);
 
@@ -54,6 +60,17 @@ function only(request, response, ...methods) {
   }
 }
 
+function requireWorkbenchOrigin(request, host) {
+  const site = request.headers['sec-fetch-site'];
+  const origin = 'http://' + host;
+  if (site && site !== 'same-origin') throw new HttpError(403, '工作台仅接受本机同源请求。');
+  if (site === 'same-origin' || request.headers.origin === origin) return;
+  if (request.headers.referer) {
+    try { if (new URL(request.headers.referer).origin === origin) return; } catch { /* Invalid referrer. */ }
+  }
+  throw new HttpError(403, '工作台仅接受本机同源请求。');
+}
+
 function listener(handler) {
   return createServer({ requestTimeout: 30_000, headersTimeout: 15_000 }, (req, res) => {
     res.setHeader('cache-control', 'no-store');
@@ -61,7 +78,10 @@ function listener(handler) {
     res.setHeader('referrer-policy', 'no-referrer');
     handler(req, res).catch(error => {
       if (!error.status) console.error('处理 HTTP 请求时遇到内部错误。');
-      if (!res.headersSent) json(res, error.status || 500, { error: error.status ? error.message : '服务暂时无法完成请求。' });
+      if (!res.headersSent) json(res, error.status || 500, {
+        error: error.status ? error.message : '服务暂时无法完成请求。',
+        ...(error.status === 409 && error.code === 'outcome_unknown' && {code:'outcome_unknown'}),
+      });
       else res.end();
     });
   });
@@ -85,6 +105,9 @@ async function readMessage(request, simulator = false) {
   const { sessionId, text, expectedCompletionId } = await readBody(request);
   requireSessionId(sessionId);
   if (typeof text !== 'string' || !text.trim()) throw new HttpError(400, 'text 必须是非空字符串。');
+  if (text.trimStart().startsWith(simulatorCommandPrefix)) {
+    throw new HttpError(400, '此命令需要通过本机模拟器的专用命令入口提交。');
+  }
   if (simulator && expectedCompletionId !== undefined) {
     if (!Number.isSafeInteger(expectedCompletionId) || expectedCompletionId <= 0 ||
         !/^[1-9]\d*$/.test(text.trim()) || !Number.isSafeInteger(Number(text.trim()))) {
@@ -153,7 +176,7 @@ async function hostOverview(codex, host) {
   return { id: host.id, name: host.name, connected: false, error, projects, projectCount: projects.length };
 }
 
-export function adminServer({ store, codex, callbackOrigin, worker, updater }) {
+export function adminServer({ store, codex, callbackOrigin, worker, updater, workbench, sendSimulatorCommand }) {
   return listener(async (req, res) => {
     const host = req.headers.host;
     const port = req.socket.localPort;
@@ -162,10 +185,28 @@ export function adminServer({ store, codex, callbackOrigin, worker, updater }) {
     if (req.headers.origin && req.headers.origin !== 'http://' + host) throw new HttpError(403, '请求来源不匹配。');
     res.setHeader('content-security-policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'");
     const path = req.url.split('?')[0];
+    if (path.startsWith('/api/workbench/') || path === '/api/simulator/commands') {
+      only(req, res, 'POST');
+      requireWorkbenchOrigin(req, host);
+      const body = await readBody(req);
+      const machine = path === '/api/simulator/commands';
+      if (machine && (typeof body.text !== 'string' || !body.text.startsWith(simulatorCommandPrefix))) {
+        throw new HttpError(400, '模拟器命令需以 ' + simulatorCommandPrefix + ' 开头。');
+      }
+      const operation = machine ? body.text.slice(simulatorCommandPrefix.length) : path.slice('/api/workbench/'.length);
+      if (!workbenchOperations.includes(operation)) throw new HttpError(404, '工作台操作不存在。');
+      const args = machine ? body.args : body;
+      validateWorkbenchArgs(operation, args);
+      const dispatch = machine ? sendSimulatorCommand : workbench;
+      if (!dispatch) throw new HttpError(503, '工作台服务暂不可用。');
+      const result = machine ? await dispatch(body.text, args) : await dispatch(operation, args, req.headers['x-workbench-backend']);
+      if (!machine && workbench.backendId) res.setHeader('x-workbench-backend', workbench.backendId);
+      return json(res, 200, result);
+    }
     if (path === '/api/desktop/status') {
       only(req, res, 'GET');
       return json(res, 200, { product: 'codex-proxy', pid: process.pid,
-        busy: Boolean(worker.jobs?.size || worker.simulatorJobs?.size) });
+        busy: Boolean(worker.jobs?.size || worker.simulatorJobs?.size || sendSimulatorCommand?.busy?.()) });
     }
     if (path === '/api/simulator/messages') {
       only(req, res, 'POST', 'GET');
@@ -283,6 +324,7 @@ export function adminServer({ store, codex, callbackOrigin, worker, updater }) {
     const file = files.get(path);
     if (!file) throw new HttpError(404, '页面不存在。');
     only(req, res, 'GET', 'HEAD');
+    if (path === '/workbench' || path === '/workbench/') res.setHeader('referrer-policy', 'same-origin');
     const buffer = await readFile(new URL('../public/' + file[0], import.meta.url));
     res.writeHead(200, { 'content-type': file[1] + '; charset=utf-8' });
     res.end(req.method === 'HEAD' ? undefined : buffer);

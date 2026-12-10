@@ -28,6 +28,12 @@ const env = {...process.env, CODEX_PROXY_PORT:String(admin), CODEX_PROXY_CALLBAC
   CODEX_HOME:join(temp,'codex-home'),
   CODEX_PROXY_DATA_DIR:join(temp,'data'), WEBVIEW2_USER_DATA_FOLDER:join(temp,'browser-profile'),
   CODEX_PROXY_DESKTOP_DIAGNOSTICS:'1'};
+// Exercise backend switching against an installed build without editing the application.
+env.CODEX_PROXY_WORKBENCH_CONFIG=join(temp,'workbench','config.json');
+const smokeBackend=join(temp,'workbench','backends','smoke');
+mkdirSync(smokeBackend,{recursive:true});
+cpSync(fileURLToPath(new URL('./desktop-smoke-backend.mjs',import.meta.url)),join(smokeBackend,'index.mjs'));
+writeFileSync(env.CODEX_PROXY_WORKBENCH_CONFIG,JSON.stringify({backend:'smoke'}));
 const traceFile=join(env.CODEX_PROXY_DATA_DIR,'desktop-diagnostics.log');
 mkdirSync(env.CODEX_HOME,{recursive:true});
 const desktopRegistry=join(env.CODEX_HOME,'.codex-global-state.json');
@@ -158,6 +164,7 @@ try {
     'The page should fill the whole window client area below the Windows title bar');
   await checkpoint(owned.pid,'version-and-check');
   assert.ok(trace().includes(' '+owned.pid+' WebView2 status bar enabled=False'));
+  await checkpoint(owned.pid,'workbench-chat');
   await checkpoint(owned.pid,'chat-menu');
   await verifyTaskbarActivation(owned.pid,first.pid);
   closeWindow(owned.pid);

@@ -6,7 +6,7 @@
 
 下载并运行 [Windows x64 安装包](https://github.com/Kingdo777/codex-proxy/releases/latest/download/CodexProxy-Setup-x64.exe)，在开始菜单打开 **Codex Proxy**。也可以下载[免安装 ZIP](https://github.com/Kingdo777/codex-proxy/releases/latest/download/CodexProxy-Windows-x64.zip)，完整解压到可写目录，再双击 `CodexProxy.exe`。桌面版自带 Node.js，界面使用 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)。
 
-在本机安装并登录 Codex，即可在工作台查看已有项目和对话。选择 **聊天模拟器**，发送 `00` 可以先体验数字菜单。接入真实办公机器人时，请在 **设置 → 机器人接入** 保存凭据和回调地址，并在需要收发消息时保持代理运行。
+在本机安装并登录 Codex，打开 **对话工作台**，点项目和对话即可阅读进展、发送消息。选择 **聊天模拟器**，发送 `00` 可以体验办公聊天的数字菜单。接入真实办公机器人时，请在 **设置 → 机器人接入** 保存凭据和回调地址，并在需要收发消息时保持代理运行。
 
 在 **设置 → 应用更新** 点击 **检查更新**。有新版时点击 **下载更新**，完成后点击 **重启应用**。更新包来自本仓库的 GitHub Release，桌面版会核对 SHA-256，复用内置运行时。配置、聊天记录和消息队列保存在安装目录之外。
 
@@ -32,6 +32,14 @@ GitHub API 限流或暂时无法连接时，更新器会尝试从本仓库的正
 启动服务后，打开[聊天模拟器](http://127.0.0.1:4317/chat)，直接回复数字。无需填写机器人凭据。页面将输入按办公软件相同的 `{sessionId, text}` 格式交给代理，项目列表、进展和最终回复都会出现在当前聊天窗口。
 
 每个模拟会话独立保存聊天记录和对话选择。可以新建一个模拟会话从主菜单开始，也可以切回原会话。选择「继续对话」或创建新的 Codex 对话后，发送的任务会交给对应主机上的真实 Codex 执行。
+
+## 在对话工作台直接聊天
+
+从左栏进入 **对话工作台**，按主机选择项目，再点对话标题阅读消息。输入文字可继续当前对话，正在生成时可向该轮追加提示。选定已有项目后也可以新建对话。宽屏同时保留项目、对话列表和正文，窄屏可逐级返回。使用默认端口时也可以直接打开[本机对话工作台](http://127.0.0.1:4317/workbench)。
+
+工作台默认每 30 秒刷新项目，每 12 秒刷新所选项目的对话列表，每 6 秒刷新打开的正文。生成中约每 1.4 秒查看一次新输出。点击「刷新」可立即重查，查看较长对话时可向前加载历史。页面切到后台会暂停轮询，回到前台时刷新。机器读取使用独立的模拟器命令，保留人工模拟会话中的菜单和聊天记录。
+
+工作台默认使用聊天模拟器后端。可以通过一个配置文件改用自己的后端，新增后端的代码放在单独的目录中。接口、目录布局和切换示例见[工作台后端接入说明](docs/workbench-backends.md)。
 
 ## 在办公软件里操作
 
@@ -155,6 +163,7 @@ x-app-token: <Token>
 | `CODEX_PROXY_CALLBACK_PORT` | 接收办公软件回调的端口，默认 `4318` |
 | `CODEX_PROXY_PUBLIC_URL` | 办公软件实际可访问的代理基础地址，例如 `https://codex-hook.example.com`。外部地址含路径前缀时，反向代理应先移除前缀 |
 | `CODEX_PROXY_DATA_DIR` | 保存配置、会话选择和收发队列的本机目录 |
+| `CODEX_PROXY_WORKBENCH_CONFIG` | 工作台后端配置文件路径，可放在安装目录外，供更新后的客户端继续使用 |
 | `CODEX_BIN` | 指定 Codex CLI 可执行文件路径。Windows 默认查找 Codex 桌面环境、PATH 和当前用户的 Microsoft Store 安装 |
 | `CODEX_APP_SERVER_URL` | 可选的共享 Codex App Server WebSocket 地址 |
 | `CODEX_APP_SERVER_TOKEN_FILE` | 共享 App Server 的 Bearer 令牌文件 |

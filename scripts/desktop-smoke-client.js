@@ -56,7 +56,7 @@
       const version=()=>document.querySelector('#app-version')?.textContent;
       if (phase==='check') {
         await wait(()=>version()?.includes(currentVersion) && !action()?.disabled && action()?.textContent==='检查更新');
-        report('version-and-check'); setPhase('chat'); click('#chat-link');
+        report('version-and-check'); setPhase('workbench'); click('#workbench-link');
       } else if (phase==='restart') {
         await wait(()=>action()?.textContent==='重启应用' && !action().hidden && !action().disabled);
         setPhase('applied'); report('restart-button'); click('#update-action');
@@ -64,6 +64,20 @@
         await wait(()=>version()?.includes(nextVersion));
         report('updated-version'); setPhase('done');
       }
+    } else if (location.pathname==='/workbench' && phase==='workbench') {
+      const project='[data-wb-project="project:desktop-smoke"]', thread='[data-wb-thread="smoke-chat"]';
+      await wait(()=>document.querySelector(project));
+      click(project);
+      await wait(()=>document.querySelector(thread));
+      click(thread);
+      await wait(()=>document.querySelector('#wb-input') && !document.querySelector('#wb-input').disabled);
+      const input=document.querySelector('#wb-input');
+      input.value='验证客户端发送';
+      input.dispatchEvent(new Event('input',{bubbles:true}));
+      await wait(()=>!document.querySelector('#wb-send').disabled);
+      click('#wb-send');
+      await wait(()=>document.querySelector('#wb-transcript')?.textContent.includes('工作台消息已送达。'));
+      report('workbench-chat'); setPhase('chat'); click('#chat-link');
     } else if (location.pathname==='/chat' && phase==='chat') {
       await wait(()=>document.querySelector('#sim-state')?.dataset.state==='ready');
       const input=document.querySelector('#sim-input');

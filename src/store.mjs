@@ -100,6 +100,13 @@ export class Store {
         role TEXT NOT NULL CHECK (role IN ('user','assistant')), text TEXT NOT NULL, createdAt INTEGER NOT NULL,
         scene TEXT NOT NULL DEFAULT 'pc' CHECK (scene IN ('pc','mobile')), readTurn TEXT
       );
+      CREATE TABLE IF NOT EXISTS simulator_agent_requests (
+        id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, status INTEGER, result TEXT
+      );
+      CREATE TABLE IF NOT EXISTS simulator_agent_views (
+        connectionId TEXT NOT NULL, projectId TEXT NOT NULL, threadId TEXT NOT NULL, turnId TEXT NOT NULL,
+        completedAt INTEGER, PRIMARY KEY(connectionId,projectId,threadId,turnId)
+      );
       CREATE TABLE IF NOT EXISTS completion_targets (
         subscriptionId INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL, sessionId TEXT NOT NULL,
         enabledAt INTEGER NOT NULL, UNIQUE(account,sessionId)
@@ -442,6 +449,48 @@ export class Store {
     return this.transaction(() => this.recordSeenCompletion(account, sessionId, event));
   }
 
+  claimAgentRequest(id, fingerprint) {
+    const claim = this.db.prepare('INSERT OR IGNORE INTO simulator_agent_requests(id,fingerprint) VALUES(?,?)').run(id, fingerprint);
+    if (claim.changes) return null;
+    // Keep ownership of the key when only a read-only preflight failed. The
+    // same operation may retry, but another payload must never acquire its ID.
+    const retry = this.db.prepare(`UPDATE simulator_agent_requests SET status=NULL,result=NULL WHERE id=? AND fingerprint=?
+      AND status=503 AND json_extract(result,'$.retryable')=1`).run(id,fingerprint);
+    if (retry.changes) return null;
+    return this.db.prepare('SELECT fingerprint,status,result FROM simulator_agent_requests WHERE id=?').get(id);
+  }
+
+  finishAgentRequest(id, status, result) {
+    this.db.prepare('UPDATE simulator_agent_requests SET status=?,result=? WHERE id=? AND status IS NULL')
+      .run(status, JSON.stringify(result), id);
+  }
+
+  exposeAgentTurns(connectionId, projectId, threadId, turns) {
+    if (!turns.length) return;
+    this.transaction(() => {
+      const add = this.db.prepare('INSERT OR IGNORE INTO simulator_agent_views VALUES(?,?,?,?,?)');
+      for (const turn of turns) add.run(connectionId, projectId, threadId, turn.turnId, turn.completedAt ?? null);
+    });
+  }
+
+  singleOfficeRecipient() {
+    const office = this.db.prepare('SELECT account,sessionId FROM completion_targets WHERE account=? LIMIT 2').all(this.activeOfficeAccount());
+    return office.length === 1 ? office[0] : null;
+  }
+
+  acknowledgeAgentTurn(connectionId, projectId, threadId, turnId) {
+    return this.transaction(() => {
+      const row = this.db.prepare(`SELECT completedAt FROM simulator_agent_views WHERE connectionId=? AND projectId=?
+        AND threadId=? AND turnId=?`).get(connectionId, projectId, threadId, turnId);
+      if (!row) return false;
+      const read = {connectionId, threadId, turnId, completedAt:row.completedAt, readThrough:false};
+      this.recordSeenCompletion('simulator-agent', 'workbench', read);
+      const office = this.singleOfficeRecipient();
+      if (office) this.recordSeenCompletion(office.account, office.sessionId, read);
+      return true;
+    });
+  }
+
   enqueue(account, sessionId, text, expectedCompletionId) {
     return this.transaction(() => {
       const activeId = this.db.prepare("SELECT id FROM completion_actions WHERE account=? AND sessionId=? AND phase='active'").get(account,sessionId)?.id ?? null;
@@ -464,12 +513,11 @@ export class Store {
         role='assistant' AND readTurn IS NOT NULL AND id IN (SELECT value FROM json_each(?))`).all(sessionId, JSON.stringify(messageIds));
       // The local desktop can also be the personal robot's read surface. Multiple
       // office destinations have no user identity in the office callback protocol.
-      const office = this.db.prepare('SELECT account,sessionId FROM completion_targets WHERE account=? LIMIT 2')
-        .all(this.activeOfficeAccount());
+      const office = this.singleOfficeRecipient();
       for (const message of messages) {
         const read = JSON.parse(message.readTurn);
         this.recordSeenCompletion(SIMULATOR_ACCOUNT, sessionId, read);
-        if (office.length === 1) this.recordSeenCompletion(office[0].account, office[0].sessionId, read);
+        if (office) this.recordSeenCompletion(office.account, office.sessionId, read);
         this.db.prepare('UPDATE simulator_messages SET readTurn=NULL WHERE id=?').run(message.id);
       }
     });

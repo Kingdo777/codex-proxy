@@ -217,6 +217,7 @@ export class CodexClient {
     this.observers = new Map();
     this.liveOutput = new Map();
     this.recentTurns = new Map();
+    this.historyCursors = new Map();
     this.statusRequests = new Map();
     this.turnErrors = new Map();
     this.systemErrors = new Map();
@@ -858,7 +859,55 @@ export class CodexClient {
     return models.map(m => ({ id: m.model || m.id, name: m.displayName || m.id, isDefault: m.isDefault }));
   }
 
-  async getThread(threadId, { limit = 10, observe = true, includeContextUsage = true } = {}) {
+  async pagedHistory(threadId, limit, beforeTurnId) {
+    const key = id => JSON.stringify([threadId, id]);
+    const saved = beforeTurnId && this.historyCursors.get(key(beforeTurnId));
+    let cursor = saved?.cursor;
+    let anchor = saved ? saved.anchor : beforeTurnId;
+    const turns = [], seen = new Set(!anchor && beforeTurnId ? [beforeTurnId] : []), cursors = new Set();
+    while (!saved?.end) {
+      if (cursors.has(cursor)) throw new Error('Codex 返回了重复的分页位置。');
+      cursors.add(cursor);
+      let page;
+      try {
+        page = await this.request('thread/turns/list', {
+          threadId, cursor, limit:anchor ? 100 : Math.min(100, limit - turns.length), sortDirection:'desc', itemsView:'full',
+        });
+      } catch (error) {
+        if (!saved || !/cursor/i.test(error.message) || !/invalid|expired|not found/i.test(error.message)) throw error;
+        this.historyCursors.delete(key(beforeTurnId));
+        return this.pagedHistory(threadId, limit, beforeTurnId);
+      }
+      if (page.nextCursor && cursors.has(page.nextCursor)) throw new Error('Codex 返回了重复的分页位置。');
+      for (const [index, turn] of page.data.entries()) {
+        if (seen.has(turn.id)) continue;
+        seen.add(turn.id);
+        if (anchor) {
+          if (turn.id === anchor) anchor = null;
+          continue;
+        }
+        turns.push(turn);
+        if (turns.length === limit) {
+          const withinPage = index + 1 < page.data.length;
+          const next = withinPage ? {cursor, anchor:turn.id} : {cursor:page.nextCursor, end:!page.nextCursor};
+          this.historyCursors.delete(key(turn.id));
+          this.historyCursors.set(key(turn.id), next);
+          if (this.historyCursors.size > 1024) this.historyCursors.delete(this.historyCursors.keys().next().value);
+          return {turns:turns.reverse(), hasMoreTurns:!next.end};
+        }
+      }
+      if (!page.nextCursor) break;
+      cursor = page.nextCursor;
+    }
+    if (anchor && saved) {
+      this.historyCursors.delete(key(beforeTurnId));
+      return this.pagedHistory(threadId, limit, beforeTurnId);
+    }
+    if (anchor) throw Object.assign(new Error('历史分页位置已失效，请重新载入。'), {status:409});
+    return {turns:turns.reverse(), hasMoreTurns:false};
+  }
+
+  async getThread(threadId, { limit = 10, beforeTurnId, observe = true, includeContextUsage = true } = {}) {
     // Some hosts negotiate their shared transport on first connect.
     if (observe) {
       this.viewed.delete(threadId);
@@ -870,24 +919,17 @@ export class CodexClient {
     let turns;
     let hasMoreTurns;
     if (thread.historyMode === 'paginated') {
-      turns = [];
-      let cursor;
-      do {
-        const page = await this.request('thread/turns/list', {
-          threadId, cursor, limit: Math.min(100, limit - turns.length), sortDirection: 'desc', itemsView: 'full',
-        });
-        turns.push(...page.data);
-        if (cursor && cursor === page.nextCursor) throw new Error('Codex 返回了重复的分页位置。');
-        cursor = page.nextCursor;
-      } while (cursor && turns.length < limit);
-      hasMoreTurns = Boolean(cursor);
-      turns.reverse();
+      ({turns, hasMoreTurns} = await this.pagedHistory(threadId, limit, beforeTurnId));
     } else {
       const read = await this.request('thread/read', { threadId, includeTurns: true });
-      hasMoreTurns = read.thread.turns.length > limit;
-      turns = read.thread.turns.slice(-limit);
+      const all = read.thread.turns;
+      const end = beforeTurnId ? all.findIndex(turn => turn.id === beforeTurnId) : all.length;
+      if (end < 0) throw Object.assign(new Error('历史分页位置已失效，请重新载入。'), {status:409});
+      hasMoreTurns = end > limit;
+      turns = all.slice(Math.max(0, end - limit), end);
     }
     const summaries = turns.map(turn => summarizeTurn(turn, this.observedError(threadId, turn.id)));
+    if (beforeTurnId) return {...this.metadata(thread), turns:summaries, hasMoreTurns};
     const last = summaries.at(-1);
     if (last?.status === 'inProgress') Object.assign(last, visibleDraft(turns.at(-1), this.liveOutput.get(threadId)));
     const item = this.metadata(thread);
@@ -1015,7 +1057,7 @@ export class CodexClient {
     return this.request('turn/steer', { threadId, expectedTurnId: currentId, input: textInput(text) });
   }
 
-  async sendTurn(threadId, text, { model, onProgress, onCompleted } = {}) {
+  async sendTurn(threadId, text, { model, onProgress, onStarted, onCompleted } = {}) {
     if (this.compactions.has(threadId)) throw new Error('这条对话正在压缩上下文，请稍后继续。');
     if (this.turns.has(threadId)) throw new Error('这个对话正在处理上一条消息。');
     const tracker = new TurnTracker(onProgress);
@@ -1035,6 +1077,9 @@ export class CodexClient {
         ...(model ? { model } : {}),
       });
       tracker.started(result.turn);
+      if (onStarted) {
+        try { onStarted({id:result.turn.id}); } catch { /* The native turn is already accepted. */ }
+      }
       const { answer, completed } = await tracker.done;
       if (onCompleted) {
         // A display callback cannot change the outcome of a completed Codex turn.

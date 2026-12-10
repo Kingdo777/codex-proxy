@@ -6,7 +6,9 @@ const settingsPage = /^\/settings\/(?:robot|scene|updates)\/?$/.test(location.pa
 const scenePage = /^\/settings\/scene\/?$/.test(location.pathname);
 const updatesPage = /^\/settings\/updates\/?$/.test(location.pathname);
 const chatPage = /^\/chat\/?$/.test(location.pathname);
+const workbenchPage = /^\/workbench\/?$/.test(location.pathname);
 const iconPaths = {
+  workspace: 'M4 4h16v16H4z M9 4v16 M12 9h5 M12 13h4',
   overview: 'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z',
   sliders: 'M3 6h4m5 0h9 M3 12h10m5 0h3 M3 18h2m5 0h11 M7 4h4v4H7z M13 10h4v4h-4z M5 16h4v4H5z',
   panel: 'M4 4h16q1 0 1 1v14q0 1-1 1H4q-1 0-1-1V5q0-1 1-1z M9 4v16',
@@ -676,9 +678,23 @@ function renderUpdates() {
   refresh();
 }
 
-const pageName = updatesPage ? '应用更新' : scenePage ? '显示场景' : settingsPage ? '机器人接入' : chatPage ? '聊天模拟器' : '工作台概览';
-byId(updatesPage ? 'updates-link' : scenePage ? 'scene-link' : settingsPage ? 'settings-link' : chatPage ? 'chat-link' : 'overview-link').setAttribute('aria-current','page');
+async function renderWorkbenchPage() {
+  paintIcons();
+  try {
+    const { mountWorkbench } = await import('/workbench.js');
+    const cleanup = mountWorkbench(main);
+    window.addEventListener('pagehide', event => { if (!event.persisted) cleanup(); });
+  } catch {
+    const message = make('p','hint','无法加载对话工作台。');
+    const retry = make('button','button','重新加载');
+    retry.onclick = () => location.reload();
+    main.replaceChildren(message, retry);
+  }
+}
+
+const pageName = updatesPage ? '应用更新' : scenePage ? '显示场景' : settingsPage ? '机器人接入' : workbenchPage ? '对话工作台' : chatPage ? '聊天模拟器' : '工作台概览';
+byId(updatesPage ? 'updates-link' : scenePage ? 'scene-link' : settingsPage ? 'settings-link' : workbenchPage ? 'workbench-link' : chatPage ? 'chat-link' : 'overview-link').setAttribute('aria-current','page');
 byId('crumb-group').textContent = settingsPage ? '设置' : '工作空间';
 byId('crumb-page').textContent = pageName;
 document.title = pageName + ' · Codex Proxy';
-if (updatesPage) renderUpdates(); else if (scenePage) renderScene(); else if (settingsPage) renderSettings(); else if (chatPage) renderSimulator(); else renderOverview();
+if (updatesPage) renderUpdates(); else if (scenePage) renderScene(); else if (settingsPage) renderSettings(); else if (workbenchPage) renderWorkbenchPage(); else if (chatPage) renderSimulator(); else renderOverview();

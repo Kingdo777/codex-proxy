@@ -8,6 +8,7 @@
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/styles.css">
   <link rel="stylesheet" href="/simulator.css">
+  <link rel="stylesheet" href="/workbench.css">
   <script src="/simulator.js" defer></script>
   <script src="/app.js" defer></script>
   <title>Codex Proxy · 本地控制台</title>
@@ -21,12 +22,13 @@
     </a>
     <nav aria-label="主导航">
       <div class="nav-caption">工作空间</div>
-      <a class="nav-item" id="overview-link" href="/"><i data-icon="overview"></i>工作台概览</a>
-      <a class="nav-item" id="chat-link" href="/chat"><i data-icon="chat"></i>聊天模拟器</a>
+      <a class="nav-item" id="overview-link" href="/" aria-label="工作台概览" data-short="概览"><i data-icon="overview"></i><span>工作台概览</span></a>
+      <a class="nav-item" id="workbench-link" href="/workbench" aria-label="对话工作台" data-short="工作台"><i data-icon="workspace"></i><span>对话工作台</span></a>
+      <a class="nav-item" id="chat-link" href="/chat" aria-label="聊天模拟器" data-short="模拟器"><i data-icon="chat"></i><span>聊天模拟器</span></a>
       <div class="nav-caption settings-caption">设置</div>
-      <a class="nav-item" id="settings-link" href="/settings/robot"><i data-icon="sliders"></i>机器人接入</a>
-      <a class="nav-item" id="scene-link" href="/settings/scene"><i data-icon="monitor"></i>显示场景</a>
-      <a class="nav-item" id="updates-link" href="/settings/updates"><i data-icon="refresh"></i>应用更新</a>
+      <a class="nav-item" id="settings-link" href="/settings/robot" aria-label="机器人接入" data-short="机器人"><i data-icon="sliders"></i><span>机器人接入</span></a>
+      <a class="nav-item" id="scene-link" href="/settings/scene" aria-label="显示场景" data-short="场景"><i data-icon="monitor"></i><span>显示场景</span></a>
+      <a class="nav-item" id="updates-link" href="/settings/updates" aria-label="应用更新" data-short="更新"><i data-icon="refresh"></i><span>应用更新</span></a>
     </nav>
     <div class="sidebar-foot"><span class="cli-icon" aria-hidden="true">›_</span><div><strong>本地工作区</strong><small>Codex CLI</small></div></div>
   </aside>

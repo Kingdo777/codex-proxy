@@ -7,6 +7,8 @@ import { CodexConnections } from './src/connections.mjs';
 import { Store } from './src/store.mjs';
 import { OfficeWorker } from './src/office.mjs';
 import { adminServer, callbackServer } from './src/http.mjs';
+import { createSimulatorAgent } from './src/simulator-agent.mjs';
+import { createWorkbench } from './src/workbench/index.mjs';
 
 function port(name, fallback) {
   const value = Number(process.env[name] ?? fallback);
@@ -61,7 +63,9 @@ async function main() {
   const store = new Store(dataDir);
   const connections = new CodexConnections({ localClient: codex, store });
   const worker = new OfficeWorker(store, connections);
-  const admin = adminServer({ store, codex: connections, worker, callbackOrigin, updater });
+  const sendSimulatorCommand = createSimulatorAgent({ codex: connections, store });
+  const workbench = createWorkbench({ sendSimulatorCommand });
+  const admin = adminServer({ store, codex: connections, worker, callbackOrigin, updater, workbench, sendSimulatorCommand });
   const callback = callbackServer({ store, worker });
   try {
     await listen(admin, adminPort, '127.0.0.1');
@@ -69,6 +73,7 @@ async function main() {
     worker.start();
   } catch (error) {
     await Promise.all([close(admin), close(callback)]);
+    sendSimulatorCommand.dispose();
     store.close();
     throw error;
   }
@@ -79,6 +84,7 @@ async function main() {
   async function stop(drain = false) {
     if (stopping) return;
     stopping = true;
+    sendSimulatorCommand.dispose();
     const stopped = worker.stop();
     const serversClosed = Promise.all([close(admin), close(callback)]);
     const updateStopped = updater.stop();
