@@ -130,6 +130,15 @@ test('a previous success cannot notify while the thread is active, in error, or 
   assert.equal(requests.length,latest.size+1);
 });
 
+test('renaming a thread or refreshing its updatedAt never gives an old turn a new completion time', async () => {
+  let updatedAt=11;
+  const client=wire(new CodexClient(),method=>method==='thread/list'
+    ? page([thread('t',{updatedAt,name:'renamed'})]) : page([turn('finished',10)]));
+  assert.deepEqual((await client.scanCompletedTurns({since:9000,until:12000})).map(e=>[e.turnId,e.completedAt]),[['finished',10000]]);
+  updatedAt=40;
+  assert.deepEqual(await client.scanCompletedTurns({since:20000,until:40000}),[]);
+});
+
 test('fully read threads across pages need no turn requests, including receipts that omit the optional firstUnread', async () => {
   const requests = [];
   const client = wire(new CodexClient(), (method,{cursor}) => {

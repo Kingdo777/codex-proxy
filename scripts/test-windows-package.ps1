@@ -38,8 +38,8 @@ try {
     foreach ($asset in 'CodexProxy.exe','Microsoft.Web.WebView2.Core.dll','Microsoft.Web.WebView2.WinForms.dll',
         'WebView2Loader.dll','WebView2-LICENSE.txt','server.mjs','src/windows-updater.mjs','src/windows-update.ps1',
         'src/windows-update-network.ps1','src/ssh.mjs','src/shared-codex.mjs','public/index.html',
-        'public/workbench.js','public/workbench-render.js','public/workbench.css','src/simulator-agent.mjs',
-        'src/simulator-agent-projects.mjs','src/workbench/config.json','src/workbench/index.mjs',
+        'public/workbench.js','public/workbench-render.js','public/workbench-tools.js','public/workbench.css','src/simulator-agent.mjs',
+        'src/simulator-agent-projects.mjs','src/completion-content.mjs','src/workbench/config.json','src/workbench/index.mjs',
         'src/workbench/contract.mjs','src/workbench/backends/simulator/index.mjs') {
         Check (Test-Path -LiteralPath (Join-Path $payload $asset) -PathType Leaf) "Incomplete update: $asset"
     }

@@ -1,10 +1,12 @@
 import { element, markdown } from './workbench-render.js';
+import { selectedSkills, updateMentions, skillPicker, workbenchActions } from './workbench-tools.js';
 
 const states = {
   active:'进行中', idle:'空闲', error:'出错', unknown:'状态未确认',
   inProgress:'进行中', completed:'已完成', failed:'失败', interrupted:'已中断',
 };
 const refreshMs = {projects:30000, connecting:2000, threads:12000, content:6000, generating:1400};
+const newThreadSyncMs=10000;
 const keyOf = scope => JSON.stringify([scope.connectionId,scope.projectId,scope.threadId]);
 function getSaved(key) {
   try { return JSON.parse(sessionStorage.getItem(key)); } catch { return null; }
@@ -33,7 +35,7 @@ function definitivelyRejected(error) {
 
 export function mountWorkbench(root) {
   const life = new AbortController();
-  let disposed = false, savedRoute = null, backend = null, reloading = false;
+  let disposed = false, savedRoute = null, backend = null, reloading = false, hasTreeState=false;
   const storageKey = name => 'codex-proxy.workbench.v2/'+encodeURIComponent(backend)+'/'+name;
   const draftKey = selected => storageKey('draft/'+keyOf(selected));
   async function post(action,payload,signal) {
@@ -52,110 +54,191 @@ export function mountWorkbench(root) {
     if (!backend && action==='projects' && !signal.aborted && !disposed) {
       backend=response.headers.get('X-Workbench-Backend') || 'simulator';
       savedRoute=getSaved(storageKey('selection'));
+      const tree=getSaved(storageKey('tree'));
+      hasTreeState=Boolean(tree);
+      for (const [id,open] of tree?.hosts || []) hostOpen.set(id,open);
+      for (const key of tree?.projects || []) projectOpen.add(key);
     }
     return data;
   }
-  let hosts = [], threads = [], project = null, current = null;
-  let projectsVersion = '', threadsVersion = '', manual = false;
-  const requests = new Map(), timers = new Map(), drafts = new Map(), creations = new Map();
+  let hosts=[], current=null, projectsVersion='', catalogError=false, manual=false, intent=0;
+  const hostOpen=new Map(), projectOpen=new Set(), branches=new Map();
+  const labels=new Map();
+  const filteredHosts=new Map(), filteredProjects=new Map();
+  const requests=new Map(), timers=new Map(), drafts=new Map(), creations=new Map();
   root.classList.add('wb-root');
   document.body.classList.add('wb-page');
-  root.innerHTML = '<header class="wb-head"><h1>对话工作台</h1><button type="button" class="button wb-refresh" id="wb-refresh"><span aria-hidden="true">↻</span>刷新</button></header>'+
-    '<div class="wb-layout" data-step="projects">'+
-    '<section class="wb-pane wb-projects" aria-labelledby="wb-project-heading"><div class="wb-pane-head"><h2 id="wb-project-heading">项目</h2><span class="wb-count" id="wb-project-count"></span></div>'+
-    '<input class="wb-search" id="wb-project-filter" type="search" aria-label="搜索项目或主机" placeholder="搜索项目或主机"><div class="wb-note" id="wb-project-note" role="status"></div><div class="wb-list wb-project-list" id="wb-project-list"></div></section>'+
-    '<section class="wb-pane wb-threads" aria-labelledby="wb-thread-heading"><div class="wb-back-row"><button type="button" class="wb-back" id="wb-back-projects">‹ 返回项目</button></div><div class="wb-pane-head"><h2 id="wb-thread-heading">项目对话</h2><button id="wb-create" class="wb-new" type="button" hidden>新对话</button></div><p id="wb-thread-location" class="wb-location"></p>'+
-    '<input class="wb-search" id="wb-thread-filter" type="search" aria-label="搜索对话" placeholder="搜索对话"><div class="wb-note" id="wb-threads-note" role="status"></div><div class="wb-note" id="wb-create-note" role="status"></div><button class="wb-resolve" id="wb-resolve-create" type="button" hidden>已核对，结束本次请求</button><div class="wb-list" id="wb-thread-list"></div></section>'+
-    '<section class="wb-pane wb-chat" aria-labelledby="wb-chat-title"><div class="wb-chat-head"><button type="button" class="wb-back" id="wb-back-threads">‹ 返回对话列表</button><div class="wb-chat-subject"><h2 id="wb-chat-title">对话</h2><span id="wb-chat-status"></span></div><p id="wb-chat-location" class="wb-location"></p></div>'+
-    '<div class="wb-note" id="wb-content-note" role="status"></div><div class="wb-transcript" id="wb-transcript" role="region" aria-label="对话正文" tabindex="0"></div>'+
-    '<form class="wb-compose" id="wb-compose"><div class="wb-send-note" role="status" id="wb-send-note"></div><button class="wb-resolve" id="wb-resolve-send" type="button" hidden>已核对，结束本次请求</button><label class="wb-label" for="wb-input">消息</label><textarea id="wb-input" rows="2" placeholder="继续这条对话…" aria-label="消息"></textarea><div class="wb-compose-actions"><small>Enter 发送 · Shift + Enter 换行</small><button class="button primary" type="submit" id="wb-send">发送</button></div></form></section></div>';
-  const find = selector => root.querySelector(selector);
-  const layout=find('.wb-layout'), pList=find('#wb-project-list'), tList=find('#wb-thread-list'), log=find('#wb-transcript');
-  const input=find('#wb-input'), sendButton=find('#wb-send'), createButton=find('#wb-create'), refreshButton=find('#wb-refresh');
-  const pFilter=find('#wb-project-filter'), tFilter=find('#wb-thread-filter');
+  root.innerHTML='<header class="wb-head"><h1>对话工作台</h1><button type="button" class="button wb-refresh" id="wb-refresh"><span aria-hidden="true">↻</span>刷新</button></header>'+
+    '<div class="wb-layout" data-step="tree"><nav class="wb-pane wb-tree" aria-labelledby="wb-tree-heading"><div class="wb-pane-head"><h2 id="wb-tree-heading">主机与项目</h2></div>'+
+    '<div class="wb-tree-tools"><button type="button" id="wb-new-project">创建项目</button><button type="button" id="wb-add-connection">添加远程连接</button></div><input class="wb-search" id="wb-tree-filter" type="search" aria-label="搜索主机、项目或已加载的对话" placeholder="搜索主机、项目或对话"><div class="wb-note" id="wb-tree-note" role="status"></div><div class="wb-list" id="wb-tree-list"></div></nav>'+
+    '<section class="wb-pane wb-chat" aria-label="对话正文"><p id="wb-chat-empty" class="wb-chat-empty">选择一条对话，查看进展与聊天记录。</p><div class="wb-chat-head" hidden><button type="button" class="wb-back" id="wb-back-tree">‹ 主机与项目</button><div class="wb-chat-subject"><h2 id="wb-chat-title">对话</h2><span id="wb-chat-status"></span></div><p id="wb-chat-location" class="wb-location"></p><div class="wb-chat-tools"><button id="wb-rename" type="button">重命名</button><button id="wb-model" type="button">切换模型</button><button id="wb-context" type="button">上下文</button></div></div>'+
+    '<div class="wb-note" id="wb-content-note" role="status"></div><div class="wb-transcript" id="wb-transcript" role="region" aria-label="聊天记录" tabindex="0" hidden></div>'+
+    '<form class="wb-compose" id="wb-compose" hidden><div class="wb-send-note" role="status" id="wb-send-note"></div><button class="wb-resolve" id="wb-resolve-send" type="button" hidden>已核对，结束本次请求</button><label class="wb-label" for="wb-input">消息</label><div class="wb-input-wrap"><textarea id="wb-input" rows="2" placeholder="继续这条对话…" aria-label="消息" aria-autocomplete="list" aria-controls="wb-skills" aria-expanded="false"></textarea><div class="wb-skills" id="wb-skills" role="listbox" aria-label="可用技能" hidden></div></div><div class="wb-compose-actions"><small>输入 $ 选技能 · Enter 发送</small><button class="button primary" type="submit" id="wb-send">发送</button></div></form></section></div>';
+  const find=selector=>root.querySelector(selector);
+  const layout=find('.wb-layout'), tree=find('.wb-tree'), list=find('#wb-tree-list'), filter=find('#wb-tree-filter');
+  const log=find('#wb-transcript'), input=find('#wb-input'), sendButton=find('#wb-send'), refreshButton=find('#wb-refresh');
+  const picker=skillPicker({input,popup:find('#wb-skills'),current:()=>current,post,signal:life.signal,commit:acceptInput});
+  const actions=workbenchActions({root,post,signal:life.signal,current:()=>current,hosts:()=>hosts,hostLabel,storageKey,getSaved,save,
+    onProject(id,item){
+      if (!item?.id) return;
+      hostOpen.set(id,true); projectOpen.add(keyFor(id,item.id)); saveTree();filter.value='';filteredHosts.clear();filteredProjects.clear();
+      updateHosts({hosts:hosts.map(h=>h.id!==id?h:{...h,projects:[item,...(h.projects || []).filter(p=>p.id!==item.id)]})});
+      forceCatalog();
+    },
+    onHost(host){
+      if (!host?.id) return;
+      hostOpen.set(host.id,true);saveTree();filter.value='';filteredHosts.clear();filteredProjects.clear();
+      updateHosts({hosts:[...hosts.filter(h=>h.id!==host.id),{...host,projects:hosts.find(h=>h.id===host.id)?.projects || [],pending:true}]});
+      forceCatalog();
+    },
+    onRename(v,thread){
+      if(thread?.id!==v.id) return;
+      const branch=branchFor(v.scope);
+      if (branch) {
+        branch.threads=branch.threads.map(t=>t.id===v.id?{...t,...thread}:t);branch.version='';
+        const recent=branch.recent.get(v.id);if(recent) recent.thread={...recent.thread,...thread};
+      }
+      if (current && keyOf(current.scope)===keyOf(v.scope)) {
+        current.summary={...current.summary,...thread};setText(find('#wb-chat-title'),thread.title);
+        stopLayer('content');refresh('content');
+      }
+      displayTree();
+    }
+  });
+  function forceCatalog() {stopLayer('projects');refresh('projects',null,false,true);}
 
   function note(id,text,bad=false) {
     const target=find('#wb-'+id+'-note');
     setText(target,text); target.classList.toggle('wb-error',bad);
   }
-  function updateRoute() {
-    save(storageKey('selection'),project && {connectionId:project.host.id,projectId:project.item.id,threadId:current?.id});
-    layout.dataset.step=current?'content':project?'threads':'projects';
+  function isLocal(host) {
+    if (host.kind==='endpoint') return host.locationName==='本地' || /^本机(?:\s|·|$)/.test(host.name || '');
+    return host.kind==='local' || (!host.kind && host.id==='local');
   }
-  function scope() { return {connectionId:project.host.id,projectId:project.item.id}; }
-  function chosenProject() {
-    return project && hosts.find(h=>h.id===project.host.id)?.projects?.find(p=>p.id===project.item.id);
+  function baseLabel(host) {
+    if (isLocal(host)) return '本地';
+    const name=String(host.locationName || host.name || host.id).replace(/^(?:(?:远程|WSL|SSH)\s*[·・]\s*)+/i,'');
+    return '远程 · '+name;
   }
-  function displayProjects() {
-    const filter=pFilter.value.trim().toLocaleLowerCase(), fragment=document.createDocumentFragment();
-    let count=0;
-    for (const host of hosts) {
-      const match=String(host.name||host.id).toLocaleLowerCase().includes(filter);
-      const rows=(host.projects || []).filter(p=>match || [p.name,p.path].join(' ').toLocaleLowerCase().includes(filter));
-      if (!rows.length && filter && !match) continue;
-      const group=element('section','wb-host'), heading=element('h3','wb-host-name');
-      const mark=element('span','wb-host-mark'); mark.setAttribute('aria-hidden','true');
-      if (host.error) mark.classList.add('wb-bad');
-      heading.append(mark,document.createTextNode(host.name || host.id)); group.append(heading);
-      if (host.error) group.append(element('p','wb-host-note',host.error));
-      if (host.pending) group.append(element('p','wb-hint','正在连接…'));
-      else if (!rows.length && !host.error) group.append(element('p','wb-hint','暂无项目。'));
-      for (const p of rows) {
-        count++;
-        const button=element('button','wb-project-row'); button.type='button';
-        button.dataset.wbProject=p.id; button.dataset.connectionId=host.id;
-        button.setAttribute('aria-pressed',String(project?.host.id===host.id && project.item.id===p.id));
-        const info=element('span','wb-item-text');
-        info.append(element('strong','',p.name || p.id));
-        if (p.path) { info.append(element('small','wb-path',p.path)); button.title=p.path; }
-        const folder=element('span','wb-folder'); folder.setAttribute('aria-hidden','true');
-        button.append(folder,info);
-        if (Number.isSafeInteger(p.threadCount)) button.append(element('span','wb-count',String(p.threadCount)));
-        group.append(button);
+  function hostLabel(host) { return labels.get(host.id) || baseLabel(host); }
+  function labelHosts(hosts) {
+    labels.clear();
+    const groups=Map.groupBy(hosts,baseLabel);
+    for (const [name,group] of groups) {
+      if (group.length<2 || name==='本地') continue;
+      const parallels=Map.groupBy(group,host=>({wsl:'WSL',ssh:'SSH',endpoint:'服务端'}[host.kind] || '连接'));
+      for (const [kind,items] of parallels) {
+        items.sort((a,b)=>a.id.localeCompare(b.id)).forEach((host,i)=>{
+          labels.set(host.id,name+'（'+kind+(items.length>1?' '+(i+1):'')+'）');
+        });
       }
-      fragment.append(group);
     }
-    if (!fragment.childNodes.length) fragment.append(element('p','wb-hint',filter?'没有匹配的项目或主机。':'暂无可用项目。'));
-    const focus=document.activeElement?.closest('[data-wb-project]');
-    const top=pList.scrollTop;
-    pList.replaceChildren(fragment); pList.scrollTop=top;
-    if (focus) [...pList.querySelectorAll('[data-wb-project]')].find(b=>b.dataset.wbProject===focus.dataset.wbProject&&b.dataset.connectionId===focus.dataset.connectionId)?.focus({preventScroll:true});
-    setText(find('#wb-project-count'),String(count));
   }
-  function displayThreads() {
-    const fragment=document.createDocumentFragment(), filter=tFilter.value.trim().toLocaleLowerCase();
-    for (const t of threads) {
-      const title=t.title || '未命名对话';
-      if (filter && !title.toLocaleLowerCase().includes(filter)) continue;
-      const button=element('button','wb-thread-row'); button.type='button'; button.dataset.wbThread=t.id;
-      button.setAttribute('aria-pressed',String(t.id===current?.id));
-      button.append(element('strong','',title));
-      const meta=element('span','wb-thread-meta');
-      meta.append(statusNode(t.status));
-      if (t.updatedAt) meta.append(element('time','',displayTime(t.updatedAt)));
-      button.append(meta); fragment.append(button);
-    }
-    if (!fragment.childNodes.length) fragment.append(element('p','wb-hint',filter?'没有匹配的对话。':'这个项目暂无对话。'));
-    const focused=document.activeElement?.dataset.wbThread, top=tList.scrollTop;
-    tList.replaceChildren(fragment); tList.scrollTop=top;
-    if (focused) [...tList.querySelectorAll('[data-wb-thread]')].find(b=>b.dataset.wbThread===focused)?.focus({preventScroll:true});
+  function isHostOpen(host) { return hostOpen.get(host.id) ?? isLocal(host); }
+  function saveTree() { hasTreeState=true; save(storageKey('tree'),{hosts:[...hostOpen],projects:[...projectOpen]}); }
+  function saveSelection() {
+    save(storageKey('selection'),current && {...current.scope,pane:layout.dataset.step,
+      ...(current.syncUntil>Date.now() && {syncUntil:current.syncUntil,title:current.summary.title})});
   }
-  function displayProjectHead() {
-    if (!project) return;
-    setText(find('#wb-thread-heading'),project.item.name || '项目对话');
-    setText(find('#wb-thread-location'),project.host.name || project.host.id);
-    const key=keyOf(scope());
-    if (!creations.has(key)) {
-      const saved=getSaved(storageKey('create/'+key));
-      if (saved?.id || typeof saved==='string') creations.set(key,typeof saved==='string'?{id:saved}:saved);
+  function showPane(step) {
+    layout.dataset.step=step;
+    find('#wb-chat-empty').hidden=Boolean(current);
+    for (const target of [find('.wb-chat-head'),log,find('#wb-compose')]) target.hidden=!current;
+    saveSelection();
+  }
+  function keyFor(hostId,projectId) { return keyOf({connectionId:hostId,projectId}); }
+  function branchFor(scope) { return branches.get(keyFor(scope.connectionId,scope.projectId)); }
+  function branchKey(button,id) { return branches.get(keyFor(button.dataset.connectionId,id)); }
+  function currentBranch(branch) {
+    return current?.scope.connectionId===branch.scope.connectionId && current.scope.projectId===branch.scope.projectId;
+  }
+  function bind(button,field,id,branch) {
+    button.type='button'; button.dataset[field]=id;
+    if (branch) {button.dataset.connectionId=branch.scope.connectionId; button.dataset.projectId=branch.scope.projectId;}
+    return button;
+  }
+  function chevron() { const icon=element('span','wb-chevron'); icon.setAttribute('aria-hidden','true'); return icon; }
+  function creationFor(branch) {
+    if (!creations.has(branch.key)) {
+      const saved=getSaved(storageKey('create/'+branch.key));
+      if (saved?.id || typeof saved==='string') creations.set(branch.key,typeof saved==='string'?{id:saved}:saved);
     }
-    const creation=creations.get(key);
-    createButton.hidden=project.item.canCreateThread!==true;
-    createButton.disabled=Boolean(creation?.pending || project.host.error || project.host.pending);
-    setText(createButton,creation?.pending?'创建中…':'新对话');
-    note('create',creation?.error || '',true);
-    find('#wb-resolve-create').hidden=!creation?.unknown || creation.pending;
-    if (current) setText(find('#wb-chat-location'),[project.host.name || project.host.id,project.item.name].filter(Boolean).join(' / '));
+    return creations.get(branch.key);
+  }
+  function threadRow(branch,thread) {
+    const b=bind(element('button','wb-thread-row'),'wbThread',thread.id,branch);
+    if (currentBranch(branch) && current.id===thread.id) b.setAttribute('aria-current','page');
+    b.append(element('strong','',thread.title || '未命名对话'));
+    const meta=element('span','wb-thread-meta'); meta.append(statusNode(thread.status));
+    if (thread.updatedAt) meta.append(element('time','',displayTime(thread.updatedAt)));
+    b.append(meta); return b;
+  }
+  function projectRow(branch,rows,open) {
+    const {item}=branch, name=item.name || item.id;
+    const group=element('div','wb-project'), line=element('div','wb-project-line');
+    const b=bind(element('button','wb-project-row'),'wbProject',item.id,branch);
+    b.setAttribute('aria-expanded',String(open));
+    if (item.path) b.title=item.path;
+    b.append(chevron(),element('strong','wb-item-text',name));
+    if (Number.isSafeInteger(item.threadCount)) b.append(element('span','wb-count',String(item.threadCount)));
+    line.append(b); group.append(line);
+    if (!open) return group;
+    const creation=creationFor(branch);
+    if (item.canCreateThread) {
+      const add=bind(element('button','wb-new',creation?.pending?'创建中…':'新对话'),'wbCreate',item.id,branch);
+      add.disabled=Boolean(creation?.pending || branch.host.pending || branch.host.error);
+      add.setAttribute('aria-label','在'+name+'中新建对话'); line.append(add);
+    }
+    const children=element('div','wb-project-children');
+    if (creation?.error) children.append(element('p','wb-create-note wb-note wb-error',creation.error));
+    if (creation?.unknown && !creation.pending) children.append(bind(element('button','wb-resolve','已核对，结束本次请求'),'wbResolveCreate',item.id,branch));
+    if (branch.error) children.append(element('p','wb-note wb-error',branch.error));
+    for (const thread of rows) children.append(threadRow(branch,thread));
+    if (!rows.length && !branch.error) children.append(element('p','wb-hint',branch.loaded?'暂无对话。':'正在读取对话…'));
+    branch.rendered=true;
+    group.append(children); return group;
+  }
+  function displayTree() {
+    const query=filter.value.trim().toLowerCase(), fragment=document.createDocumentFragment();
+    for (const branch of branches.values()) branch.rendered=false;
+    for (const host of hosts) {
+      const title=hostLabel(host), matches=[title,host.name].join(' ').toLowerCase().includes(query);
+      const rows=[];
+      for (const item of host.projects || []) {
+        const branch=branches.get(keyFor(host.id,item.id));
+        const matchProject=matches || [item.name,item.path].join(' ').toLowerCase().includes(query);
+        const matchedThreads=query ? branch.threads.filter(t=>(t.title || '未命名对话').toLowerCase().includes(query)) : [];
+        if (!matchProject && !matchedThreads.length) continue;
+        const open=filteredProjects.get(branch.key) ?? (projectOpen.has(branch.key) || matchedThreads.length>0);
+        rows.push({branch,threads:matchProject?branch.threads:matchedThreads,open});
+      }
+      if (!matches && !rows.length) continue;
+      const open=filteredHosts.get(host.id) ?? (isHostOpen(host) || (!matches && rows.length>0));
+      const section=element('div','wb-host');
+      const b=bind(element('button','wb-host-row'),'wbHost',host.id);
+      b.setAttribute('aria-expanded',String(open)); b.append(chevron(),element('strong','wb-host-name',title));
+      section.append(b);
+      if (open) {
+        const children=element('div','wb-host-children');
+        if (host.error || host.pending) children.append(element('p','wb-host-note',host.error || '正在连接…'));
+        if (!rows.length && !host.error && !host.pending) children.append(element('p','wb-hint','暂无项目。'));
+        for (const row of rows) children.append(projectRow(row.branch,row.threads,row.open));
+        section.append(children);
+      }
+      fragment.append(section);
+    }
+    if (!fragment.childNodes.length) fragment.append(element('p','wb-hint',query?'没有匹配的主机、项目或已加载的对话。':'暂无可用主机。'));
+    const focus=list.contains(document.activeElement)?JSON.stringify(document.activeElement.dataset):null, top=list.scrollTop;
+    list.replaceChildren(fragment); list.scrollTop=top;
+    if (focus) [...list.querySelectorAll('button')].find(b=>JSON.stringify(b.dataset)===focus)?.focus({preventScroll:true});
+    syncLists();
+  }
+  function syncLists() {
+    const visible=!document.hidden && !disposed && tree.getClientRects().length>0;
+    for (const branch of branches.values()) {
+      if (!visible || !branch.rendered || branch.host.error || branch.host.pending) stopLayer(branch.key);
+      else if (!requests.has(branch.key) && !timers.has(branch.key)) refresh('threads',branch);
+    }
   }
   function updateComposer(v) {
     if (v!==current) return;
@@ -163,7 +246,7 @@ export function mountWorkbench(root) {
     const running = v.status==='active';
     v.steerId=running && turn?.status==='inProgress' ? turn.id : null;
     const pending=Boolean(draft.sending);
-    const retry=draft.retry?.text===input.value;
+    const retry=matchesRetry(draft);
     sendButton.disabled = !v.loaded || !input.value.trim() || pending || (running && !v.steerId && !retry);
     setText(sendButton,pending?'发送中…':retry?'重试发送':running?'追加提示':'发送');
     input.placeholder=running?'向正在进行的这一轮追加提示…':'继续这条对话…';
@@ -176,41 +259,35 @@ export function mountWorkbench(root) {
     requests.delete(layer); running?.controller.abort();
   }
   function closeThread() {
+    picker.clear();actions.threadChanged();
     stopLayer('content');
     current?.olderController?.abort();
     if (current) { current.observer.disconnect(); clearTimeout(current.readTimer); current.readsController.abort(); }
     current=null; log.replaceChildren(); input.value=''; note('content',''); note('send','');
   }
-  function chooseProject(host,item,restoreThread) {
-    savedRoute=null; stopLayer('threads'); closeThread(); note('threads','正在读取对话…');
-    project={host,item,restoreThread}; threads=[]; threadsVersion=''; tList.replaceChildren(); tFilter.value='';
-    updateRoute(); displayProjects(); displayProjectHead(); refresh('threads');
-  }
-  function toProjects() {
-    stopLayer('threads'); closeThread(); project=null; threads=[]; threadsVersion='';
-    updateRoute(); displayProjects(); pFilter.focus({preventScroll:true});
-  }
-  function toThreads() {
-    closeThread(); updateRoute(); displayThreads(); refresh('threads'); tFilter.focus({preventScroll:true});
-  }
   function removedThread(message) {
-    closeThread(); updateRoute(); displayThreads(); note('threads',message,true);
-    tFilter.focus({preventScroll:true});
+    closeThread(); showPane('tree'); displayTree(); note('tree',message,true);
+    filter.focus({preventScroll:true});
   }
-  function chooseThread(thread) {
-    if (current?.id===thread.id) return;
+  function chooseThread(branch,thread,step='content',syncUntil=0) {
+    const selected={...branch.scope,threadId:thread.id}, key=keyOf(selected);
+    syncUntil=Math.max(syncUntil,branch.recent.get(thread.id)?.until || 0);
+    if (syncUntil>Date.now()) branch.recent.set(thread.id,{thread,until:syncUntil});
+    savedRoute=null; intent++;
+    if (current && keyOf(current.scope)===key) {
+      showPane(step); updateVisibility(); return;
+    }
     closeThread();
-    const selected={...scope(),threadId:thread.id}, key=keyOf(selected);
     if (!drafts.has(key)) {
       const saved=getSaved(draftKey(selected));
-      drafts.set(key,{text:typeof saved?.text==='string'?saved.text:'', retry:saved?.retry || null,
+      drafts.set(key,{text:typeof saved?.text==='string'?saved.text:'', mentions:Array.isArray(saved?.mentions)?saved.mentions:[], retry:saved?.retry || null,
         unknown:Boolean(saved?.unknown),error:saved?.unknown?'上次发送结果待确认，请先核对对话。':''});
     }
-    current={id:thread.id,scope:selected,draft:drafts.get(key),status:thread.status,loaded:false,
+    current={id:thread.id,scope:selected,summary:thread,syncUntil,draft:drafts.get(key),status:thread.status,loaded:false,
       order:[],rounds:new Map(),nodes:new Map(),gaps:new Set(),visible:new Set(),acknowledged:new Set(),readsController:new AbortController()};
-    observeResults(current);
-    updateRoute(); displayThreads(); displayProjectHead();
+    observeResults(current); showPane(step); displayTree();
     setText(find('#wb-chat-title'),thread.title || '未命名对话');
+    setText(find('#wb-chat-location'),hostLabel(branch.host)+' / '+(branch.item.name || branch.item.id));
     find('#wb-chat-status').replaceChildren(statusNode(thread.status));
     input.value=current.draft.text; updateComposer(current); note('content','正在读取对话正文…'); refresh('content');
   }
@@ -338,121 +415,174 @@ export function mountWorkbench(root) {
       if (v===current) for (const b of log.querySelectorAll('[data-before]')) b.disabled=false;
     }
   }
-  async function refresh(layer) {
-    if (document.hidden || disposed || (layer==='threads' && !project) || (layer==='content' && !current)) return;
-    if (requests.has(layer)) return requests.get(layer).promise;
-    clearTimeout(timers.get(layer));
-    const controller=new AbortController(), p=project, v=current;
-    const token={controller}; requests.set(layer,token);
-    const payload=layer==='projects'?(manual?{refresh:true}:{}):layer==='threads'?scope():v.scope;
+  function updateHosts(data) {
+    const version=JSON.stringify(data.hosts);
+    if (projectsVersion===version) return;
+    projectsVersion=version;
+    labelHosts(data.hosts);
+    hosts=[...data.hosts].sort((a,b)=>Number(isLocal(b))-Number(isLocal(a)) || hostLabel(a).localeCompare(hostLabel(b),'zh-CN'));
+    const found=new Set();
+    for (const host of hosts) {
+      for (const item of host.projects || []) {
+        const key=keyFor(host.id,item.id);
+        const branch=branches.get(key) || {key,scope:{connectionId:host.id,projectId:item.id},threads:[],recent:new Map()};
+        Object.assign(branch,{host,item}); branches.set(key,branch); found.add(key);
+      }
+    }
+    for (const [key,branch] of branches) {
+      if (found.has(key)) continue;
+      const host=hosts.find(h=>h.id===branch.scope.connectionId);
+      stopLayer(key);
+      if (host?.error || host?.pending) {branch.host=host; continue;}
+      branches.delete(key); projectOpen.delete(key);
+      if (currentBranch(branch)) removedThread('原项目已移除，请重新选择。');
+    }
+    if (current) {
+      const branch=branchFor(current.scope);
+      if (branch) setText(find('#wb-chat-location'),hostLabel(branch.host)+' / '+(branch.item.name || branch.item.id));
+    }
+    if (savedRoute) {
+      const branch=branchFor(savedRoute), host=hosts.find(h=>h.id===savedRoute.connectionId);
+      if (branch) {
+        if (savedRoute.threadId) {
+          if (!hasTreeState) {hostOpen.set(host.id,true); projectOpen.add(branch.key); saveTree();}
+          chooseThread(branch,{id:savedRoute.threadId,title:savedRoute.title},savedRoute.pane==='tree'?'tree':'content',
+            Math.min(Number(savedRoute.syncUntil) || 0,Date.now()+newThreadSyncMs));
+        }
+        else {hostOpen.set(host.id,true); projectOpen.add(branch.key); savedRoute=null; saveTree();}
+      } else if (!host?.pending && !host?.error) { savedRoute=null; saveSelection(); }
+    }
+    displayTree();
+  }
+  function contentVisible() { return Boolean(current && log.getClientRects().length); }
+  async function refresh(layer,branch=null,verifyMissing=false,forceCatalog=false) {
+    if (document.hidden || disposed || (layer==='content' && !(contentVisible() || (verifyMissing && current))) ||
+        (branch && (!branch.rendered || !tree.getClientRects().length || branch.host.error || branch.host.pending))) return;
+    const key=branch?.key || layer;
+    if (requests.has(key)) return requests.get(key).promise;
+    clearTimeout(timers.get(key)); timers.delete(key);
+    const controller=new AbortController(), v=current;
+    const token={controller}; requests.set(key,token);
+    let waitingForNewThread=false;
+    const payload=layer==='projects'?(manual || forceCatalog?{refresh:true}:{}):branch?branch.scope:v.scope;
     token.promise=(async()=>{
       try {
         const data=await post(layer,payload,controller.signal);
         if (controller.signal.aborted || disposed || document.hidden) return;
         if (layer==='projects') {
-          const version=JSON.stringify(data.hosts);
-          if (version===projectsVersion) { note('project',''); return; }
-          projectsVersion=version; hosts=data.hosts;
-          if (project) {
-            const host=hosts.find(h=>h.id===project.host.id), item=chosenProject();
-            if (!host || (!host.pending && !host.error && !item)) { toProjects(); note('project','原项目已移除，请重新选择。'); return; }
-            project.host=host; if (item) project.item=item;
-            displayProjectHead();
+          if (!find('#wb-tree-note').classList.contains('wb-error') || catalogError) note('tree','');
+          catalogError=false; updateHosts(data);
+        } else if (layer==='threads') {
+          const selected=currentBranch(branch)?current:null;
+          const unlisted=selected && !data.threads.some(t=>t.id===selected.id);
+          // A list snapshot can predate creation or the first turn. Verify this exact
+          // conversation through content before removing its leaf or its composer.
+          const missing=new Map();
+          for (const [id,recent] of branch.recent) {
+            if (recent.until<=Date.now()) { branch.recent.delete(id);continue; }
+            if (!data.threads.some(t=>t.id===id)) missing.set(id,recent.thread);
           }
-          displayProjects(); note('project','');
-          if (savedRoute) {
-            const host=hosts.find(h=>h.id===savedRoute.connectionId), item=host?.projects?.find(x=>x.id===savedRoute.projectId);
-            if (item) chooseProject(host,item,savedRoute.threadId);
-          }
-        } else if (layer==='threads' && p===project) {
-          threads=data.threads;
-          const version=JSON.stringify(threads);
-          if (version!==threadsVersion) { threadsVersion=version; displayThreads(); }
-          note('threads','');
-          if (current && !threads.some(t=>t.id===current.id)) {
-            removedThread('这条对话已从项目列表移除，请选择其他对话。'); return;
-          }
-          if (p.restoreThread) {
-            const restored=threads.find(t=>t.id===p.restoreThread); delete p.restoreThread;
-            if (restored) chooseThread(restored);
-          }
-        } else if (layer==='content' && v===current) {
+          if (unlisted) missing.set(selected.id,selected.summary);
+          const rows=[...missing.values(),...data.threads];
+          const version=JSON.stringify(rows);
+          const changed=version!==branch.version || branch.error;
+          Object.assign(branch,{threads:rows,version,loaded:true,error:''});
+          if (changed) displayTree();
+          if (unlisted) refresh('content',null,true);
+        } else if (v===current) {
+          v.summary={...v.summary,...data.thread};
+          if (!contentVisible()) return;
           v.status=data.thread.status;
           setText(find('#wb-chat-title'),data.thread.title || '未命名对话');
           const status=find('#wb-chat-status');
           if (status.firstElementChild?.dataset.status!==v.status) status.replaceChildren(statusNode(v.status));
-          renderRounds(v,data.turns,data.hasMore);
-          v.loaded=true;
+          renderRounds(v,data.turns,data.hasMore); v.loaded=true;
           const latest=v.rounds.get(v.order.at(-1));
+          actions.content(v,data.thread,latest);
           if (latest && (latest.id===v.draft.acceptedTurnId || latest.userText===v.draft.lastSent) || Date.now()>=v.draft.followUntil) v.draft.notice='';
           note('content',data.thread.error || '',Boolean(data.thread.error)); updateComposer(v);
         }
       } catch (e) {
         if (!controller.signal.aborted && !disposed) {
           if (layer==='content' && e.status===404 && v===current) {
-            threads=threads.filter(t=>t.id!==v.id); threadsVersion='';
-            removedThread('这条对话已移除或无法访问，请重新选择。');
-          } else note(layer==='projects'?'project':layer,messageOf(e),true);
+            if (v.syncUntil>Date.now() || (v.syncUntil && v.draft.sending)) {
+              waitingForNewThread=true; v.loaded=false; updateComposer(v);
+              note('content','正在同步新对话，可先输入消息。');
+            } else {
+              const owner=branchFor(v.scope);
+              if (owner) {stopLayer(owner.key);owner.recent.delete(v.id);owner.threads=owner.threads.filter(t=>t.id!==v.id);owner.version='';}
+              removedThread('这条对话已移除或无法访问，请重新选择。');
+            }
+          } else if (branch) {
+            branch.error=messageOf(e); displayTree();
+          } else {
+            if (layer==='projects') catalogError=true;
+            note(layer==='projects'?'tree':'content',messageOf(e),true);
+          }
         }
       } finally {
-        if (requests.get(layer)===token) {
-          requests.delete(layer);
-          const active = v?.status==='active' || (v?.draft.notice && Date.now()<v.draft.followUntil);
+        if (requests.get(key)===token) {
+          requests.delete(key);
+          const active=v?.status==='active' || (v?.draft.notice && Date.now()<v.draft.followUntil);
           const interval=layer==='projects' && hosts.some(h=>h.pending)?refreshMs.connecting:
-            layer==='content' && active?refreshMs.generating:refreshMs[layer];
-          if (!document.hidden && !disposed) timers.set(layer,setTimeout(()=>refresh(layer),interval));
+            layer==='content' && (active || waitingForNewThread)?refreshMs.generating:refreshMs[layer];
+          if (!document.hidden && !disposed && (layer!=='content' || contentVisible())) timers.set(key,setTimeout(()=>refresh(layer,branch),interval));
         }
       }
     })();
     return token.promise;
   }
   function persistDraft(v) {
-    const {text,retry,unknown}=v.draft;
-    save(draftKey(v.scope),(text || retry)?{text,retry,unknown}:null);
+    const {text,retry,unknown,mentions}=v.draft;
+    save(draftKey(v.scope),(text || retry)?{text,retry,unknown,mentions}:null);
   }
+  function matchesRetry(draft) {return draft.retry?.text===draft.text && JSON.stringify(draft.retry.skills || [])===JSON.stringify(selectedSkills(draft));}
   async function send() {
     const v=current;
     if (!v || sendButton.disabled) return;
-    const draft=v.draft, text=input.value, same=draft.retry?.text===text;
-    const operation=same?draft.retry:{requestId:crypto.randomUUID(),text,...(v.steerId && {expectedTurnId:v.steerId})};
+    const draft=v.draft, text=input.value, skills=selectedSkills(draft), same=matchesRetry(draft);
+    const operation=same?draft.retry:{requestId:crypto.randomUUID(),text,...(skills.length && {skills}),...(v.steerId && {expectedTurnId:v.steerId})};
     draft.retry=operation; draft.sending=true; draft.error=''; draft.notice=''; persistDraft(v); updateComposer(v);
     try {
       const response=await post('send',{...v.scope,...operation},life.signal);
       if (response.accepted!==true) throw new Error('服务尚未确认发送，请重试。');
       draft.retry=null; draft.unknown=false; draft.lastSent=text; draft.acceptedTurnId=response.turnId; draft.followUntil=Date.now()+10000;
       draft.notice=response.mode==='steer'?'提示已追加到当前轮。':'已发送，正在等待回复。';
-      if (draft.text===text) draft.text='';
+      if (draft.text===text && JSON.stringify(selectedSkills(draft))===JSON.stringify(skills)) {draft.text='';draft.mentions=[];}
+      if (current===v) picker.hide();
       if (current===v && input.value!==draft.text) input.value=draft.text;
     } catch (e) {
       if (definitivelyRejected(e)) draft.retry=null;
       if (e.code==='outcome_unknown') draft.unknown=true;
-      draft.error=messageOf(e);
+      draft.error=e.status===404 && v.syncUntil>Date.now()?'新对话仍在同步，消息尚未发送。请稍后重试。':messageOf(e);
     } finally {
       draft.sending=false; persistDraft(v);
       if (current?.draft===draft && !disposed) {
         if (input.value!==draft.text) input.value=draft.text;
-        updateComposer(current); stopLayer('content'); refresh('content'); refresh('threads');
+        updateComposer(current); stopLayer('content'); refresh('content');
+        const branch=branchFor(v.scope); if (branch) refresh('threads',branch);
       }
     }
   }
-  async function createChat() {
-    if (!project || createButton.disabled || createButton.hidden) return;
-    const p=project, initialThread=current, selected=scope(), key=keyOf(selected);
-    let attempt=creations.get(key);
+  async function createChat(branch) {
+    if (!branch.rendered || branch.item.canCreateThread!==true || branch.host.error || branch.host.pending) return;
+    const key=branch.key, navigation=++intent;
+    let attempt=creationFor(branch);
     const savedKey=storageKey('create/'+key);
     if (!attempt) { attempt={id:crypto.randomUUID()}; creations.set(key,attempt); }
     if (attempt.pending) return;
-    attempt.pending=true; attempt.error=''; save(savedKey,{id:attempt.id,unknown:attempt.unknown}); displayProjectHead();
+    attempt.pending=true; attempt.error=''; save(savedKey,{id:attempt.id,unknown:attempt.unknown}); displayTree();
     try {
-      const data=await post('createThread',{...selected,requestId:attempt.id},life.signal);
+      const data=await post('createThread',{...branch.scope,requestId:attempt.id},life.signal);
       if (!data.thread?.id) throw new Error('服务尚未确认新对话，请重试。');
       creations.delete(key); save(savedKey,null);
-      if (p!==project || disposed) return;
-      stopLayer('threads');
-      if (!threads.some(t=>t.id===data.thread.id)) threads.unshift(data.thread);
-      threadsVersion='';
-      if (current===initialThread) { chooseThread(data.thread); input.focus({preventScroll:true}); }
-      displayThreads(); refresh('threads');
+      if (disposed || branches.get(key)!==branch) return;
+      stopLayer(key);
+      if (!branch.threads.some(t=>t.id===data.thread.id)) branch.threads.unshift(data.thread);
+      branch.recent.set(data.thread.id,{thread:data.thread,until:Date.now()+newThreadSyncMs});
+      branch.version='';
+      if (navigation===intent && branch.rendered) { chooseThread(branch,data.thread); input.focus({preventScroll:true}); }
+      displayTree();
     } catch (e) {
       attempt.error=messageOf(e);
       if (definitivelyRejected(e)) {
@@ -460,35 +590,64 @@ export function mountWorkbench(root) {
       } else if (e.code==='outcome_unknown') {
         attempt.unknown=true; save(savedKey,{id:attempt.id,unknown:true,error:attempt.error});
       }
-    } finally { attempt.pending=false; if (p===project && !disposed) displayProjectHead(); }
+    } finally { attempt.pending=false; if (!disposed) displayTree(); }
   }
-  function pollAll() { return Promise.all(['projects','threads','content'].map(refresh)); }
+  function stopAll() {
+    for (const key of new Set([...timers.keys(),...requests.keys()])) stopLayer(key);
+  }
+  function pollAll() {
+    const jobs=[refresh('projects'),refresh('content')];
+    for (const branch of branches.values()) if (branch.rendered) jobs.push(refresh('threads',branch));
+    return Promise.all(jobs);
+  }
   async function manualRefresh() {
     if (manual) return;
-    manual=true; refreshButton.disabled=true;
-    for (const layer of ['projects','threads','content']) stopLayer(layer);
+    manual=true; refreshButton.disabled=true; stopAll();
     try { await pollAll(); } finally { manual=false; refreshButton.disabled=false; }
   }
+  function updateVisibility() {
+    if (disposed) return;
+    syncLists();
+    if (document.hidden || !contentVisible()) {
+      stopLayer('content'); current?.olderController?.abort(); if (current) clearTimeout(current.readTimer);
+    } else if (!requests.has('content') && !timers.has('content')) {
+      refresh('content'); queueRead(current);
+    }
+  }
   const opts={signal:life.signal};
-  pList.addEventListener('click',e=>{
-    const button=e.target.closest('[data-wb-project]'), host=hosts.find(h=>h.id===button?.dataset.connectionId);
-    const item=host?.projects?.find(p=>p.id===button.dataset.wbProject);
-    if (item) chooseProject(host,item);
+  list.addEventListener('click',e=>{
+    const b=e.target.closest('button'); if (!b || b.disabled) return;
+    if (b.dataset.wbHost) {
+      const host=hosts.find(h=>h.id===b.dataset.wbHost);
+      if (!host) return;
+      const open=b.getAttribute('aria-expanded')!=='true';
+      if (filter.value.trim()) filteredHosts.set(host.id,open); else {hostOpen.set(host.id,open); saveTree();}
+      displayTree();
+    } else if (b.dataset.wbProject) {
+      const branch=branchKey(b,b.dataset.wbProject);
+      if (!branch) return;
+      const open=b.getAttribute('aria-expanded')!=='true';
+      if (filter.value.trim()) filteredProjects.set(branch.key,open);
+      else {if (open) projectOpen.add(branch.key); else projectOpen.delete(branch.key); saveTree();}
+      displayTree();
+    } else if (b.dataset.wbThread) {
+      const branch=branchKey(b,b.dataset.projectId), thread=branch?.threads.find(t=>t.id===b.dataset.wbThread);
+      if (thread) {note('tree',''); chooseThread(branch,thread);}
+    } else if (b.dataset.wbCreate) {
+      const branch=branchKey(b,b.dataset.wbCreate); if (branch) createChat(branch);
+    } else if (b.dataset.wbResolveCreate) {
+      const branch=branchKey(b,b.dataset.wbResolveCreate), attempt=branch && creationFor(branch);
+      if (attempt?.unknown && !attempt.pending) {
+        creations.delete(branch.key); save(storageKey('create/'+branch.key),null); displayTree();
+      }
+    }
   },opts);
-  tList.addEventListener('click',e=>{
-    const button=e.target.closest('[data-wb-thread]'), thread=threads.find(t=>t.id===button?.dataset.wbThread);
-    if (thread) chooseThread(thread);
+  filter.addEventListener('input',()=>{filteredHosts.clear();filteredProjects.clear();displayTree();},opts);
+  find('#wb-back-tree').addEventListener('click',()=>{
+    intent++; showPane('tree'); updateVisibility();
+    (list.querySelector('[aria-current="page"]') || filter).focus({preventScroll:true});
   },opts);
-  pFilter.addEventListener('input',displayProjects,opts); tFilter.addEventListener('input',displayThreads,opts);
-  find('#wb-back-projects').addEventListener('click',toProjects,opts);
-  find('#wb-back-threads').addEventListener('click',toThreads,opts);
-  refreshButton.addEventListener('click',manualRefresh,opts); createButton.addEventListener('click',createChat,opts);
-  find('#wb-resolve-create').addEventListener('click',()=>{
-    if (!project) return;
-    const key=keyOf(scope()), attempt=creations.get(key);
-    if (!attempt?.unknown || attempt.pending) return;
-    creations.delete(key); save(storageKey('create/'+key),null); displayProjectHead();
-  },opts);
+  refreshButton.addEventListener('click',manualRefresh,opts);
   find('#wb-resolve-send').addEventListener('click',()=>{
     if (!current?.draft.unknown || current.draft.sending) return;
     current.draft.retry=null; current.draft.unknown=false; current.draft.error='';
@@ -496,18 +655,23 @@ export function mountWorkbench(root) {
   },opts);
   log.addEventListener('click',e=>{const b=e.target.closest('[data-before]'); if (b && current) older(current,b.dataset.before);},opts);
   log.addEventListener('scroll',()=>{if (current) queueRead(current);},{...opts,passive:true});
+  function acceptInput(v) {
+    v.draft.text=input.value; v.draft.error='';
+    if (!v.draft.sending && !matchesRetry(v.draft)) {
+      v.draft.retry=null; v.draft.unknown=false;
+    }
+    persistDraft(v);updateComposer(v);
+  }
   input.addEventListener('input',()=>{
     if (!current) return;
-    current.draft.text=input.value; current.draft.error='';
-    if (!current.draft.sending && current.draft.retry?.text!==input.value) {
-      current.draft.retry=null; current.draft.unknown=false;
-    }
-    persistDraft(current); updateComposer(current);
+    updateMentions(current.draft,input.value);acceptInput(current);
+    if (!composing) picker.input();
   },opts);
   let composing=false;
   input.addEventListener('compositionstart',()=>{composing=true;},opts);
-  input.addEventListener('compositionend',()=>{composing=false;},opts);
+  input.addEventListener('compositionend',()=>{composing=false;picker.input();},opts);
   input.addEventListener('keydown',event=>{
+    if (!composing && picker.keydown(event)) return;
     if (event.key==='Enter' && !event.shiftKey && !event.isComposing && !composing && event.keyCode!==229) {
       event.preventDefault(); if (!event.repeat) send();
     }
@@ -515,17 +679,17 @@ export function mountWorkbench(root) {
   find('#wb-compose').addEventListener('submit',event=>{event.preventDefault();send();},opts);
   document.addEventListener('visibilitychange',()=>{
     if (document.hidden) {
-      for (const layer of ['projects','threads','content']) stopLayer(layer);
+      stopAll();
       current?.olderController?.abort();
       if (current) clearTimeout(current.readTimer);
     } else { pollAll(); if (current) queueRead(current); }
   },opts);
   window.addEventListener('focus',()=>{if (current) queueRead(current);},opts);
   window.addEventListener('blur',()=>{if (current) clearTimeout(current.readTimer);},opts);
-  note('project','正在读取项目…'); refresh('projects');
+  window.addEventListener('resize',updateVisibility,opts);
+  note('tree','正在读取主机与项目…'); refresh('projects');
   return ()=>{
-    disposed=true;
-    for (const layer of ['projects','threads','content']) stopLayer(layer);
+    disposed=true; stopAll();
     closeThread(); life.abort(); root.replaceChildren(); root.classList.remove('wb-root'); document.body.classList.remove('wb-page');
   };
 }

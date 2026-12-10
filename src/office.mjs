@@ -1,11 +1,31 @@
 import { validateHeaderValue } from 'node:http';
 import { accountKey, SIMULATOR_ACCOUNT } from './store.mjs';
-import { createChatHandler, effectiveScene, isCompletionNumber, withMenu } from './chat.mjs';
+import { createChatHandler, effectiveScene, isCompletionNumber, parseMessage, withMenu } from './chat.mjs';
 import { completionInterval, scanUnreadCompletions } from './completion-reminders.mjs';
 import { withCompletionChoices } from './completion-menu.mjs';
 
 function menuReply(body, state, defaultScene) {
   return {text:withMenu(body, state, defaultScene), scene:effectiveScene(state, defaultScene)};
+}
+
+function confirmedReport(codex, origin, turn) {
+  if (!turn || origin?.connectionId !== turn.connectionId) return turn;
+  const selected = origin.routes.find(h=>h.id===turn.connectionId);
+  const primaryId = selected?.canonicalId ?? turn.connectionId;
+  const group = origin.routes.filter(h=>(h.id===primaryId || h.canonicalId===primaryId) &&
+    Number.isSafeInteger(h.revision) && !h.unavailableReason);
+  if (group.length < 2) return turn;
+  try {
+    // Only copy a receipt to paths confirmed equivalent both before and after
+    // this turn. A retired client can finish after its SSH entry was replaced.
+    const current = codex.listConnections({includeAliases:true});
+    if (codex.forConnection(turn.connectionId) !== origin.client) return turn;
+    const stable = group.filter(h=>current.some(c=>c.id===h.id && c.revision===h.revision &&
+      c.canonicalId===h.canonicalId && !c.unavailableReason));
+    if (!stable.some(h=>h.id===primaryId && !h.canonicalId) || !stable.some(h=>h.id===turn.connectionId)) return turn;
+    const equivalentConnectionIds = stable.filter(h=>h.id!==turn.connectionId).map(h=>h.id);
+    return equivalentConnectionIds.length ? {...turn,equivalentConnectionIds} : turn;
+  } catch { return turn; }
 }
 
 export function parseSettings(body, previous) {
@@ -33,7 +53,7 @@ export function parseSettings(body, previous) {
 export async function postOfficeMessage(settings, sessionId, text, signal) {
   const response = await fetch(settings.url + '/v1/messages', {
     method: 'POST',
-    redirect: 'error',
+    redirect: 'manual',
     signal,
     headers: {
       'content-type': 'application/json',
@@ -42,11 +62,26 @@ export async function postOfficeMessage(settings, sessionId, text, signal) {
     },
     body: JSON.stringify({ sessionId, text, format: 'markdown' })
   });
-  await response.body?.cancel();
+  // The endpoint acknowledges the POST with its status; closing an unused
+  // response body after the headers cannot undo a received acknowledgment.
+  await response.body?.cancel().catch(() => {});
   if (!response.ok) throw Object.assign(new Error('HTTP ' + response.status), { status: response.status });
 }
 
 const CONCURRENCY = 6;
+
+const beforeHttp = new Set(['ENOTFOUND','EAI_AGAIN','ECONNREFUSED','ENETUNREACH','EHOSTUNREACH',
+  'UND_ERR_CONNECT_TIMEOUT','ERR_TLS_CERT_ALTNAME_INVALID','UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+  'DEPTH_ZERO_SELF_SIGNED_CERT','SELF_SIGNED_CERT_IN_CHAIN','CERT_HAS_EXPIRED']);
+
+function retryableNotice(error) {
+  // Authentication, anti-replay and rate limits reject the attempted POST.
+  // A 408/409 or gateway error can also follow an accepted submission.
+  if (Number.isInteger(error.status)) return [401,403,407,425,429].includes(error.status);
+  const cause = error.cause || error;
+  return beforeHttp.has(cause.code) || (Array.isArray(cause.errors) && cause.errors.length > 0 &&
+    cause.errors.every(e => beforeHttp.has(e.code)));
+}
 
 function splitRejectedReply(text) {
   const divider = '\n\n---\n\n';
@@ -155,13 +190,29 @@ export class OfficeWorker {
   async runJob(job, waiting) {
     let state;
     let consumeId;
+    let turnOrigin;
     let choosing = false;
     const replies = [];
     const getSession = () => this.store.session(job.account, job.sessionId);
     const getDefaultScene = () => this.store.defaultScene();
     const currentState = () => waiting.has(job.id) ? getSession() : state ?? getSession();
     const replyScene = scene => scene ?? effectiveScene(currentState(), getDefaultScene());
-    const action = this.store.completionForJob(job);
+    let action = this.store.completionForJob(job);
+    if (!action && job.completionActionId && this.store.unconfirmedCompletion(job.account,job.sessionId) === job.completionActionId) {
+      if (isCompletionNumber(job.text)) {
+        this.store.finishJob(job,undefined,[{text:'这条提醒的投递尚未确认。发送 `?` 查看未读对话和编号，或发送 `0` 返回原菜单。',
+          scene:replyScene()}]);
+        return;
+      }
+      const parsed = parseMessage(job.text);
+      const show = parsed.command === 'shortcuts' && !parsed.arg;
+      this.store.resolveUnconfirmedCompletion(job,show);
+      if (job.text.trim() === '0') {
+        this.store.finishJob(job,undefined,[menuReply('已返回原菜单。',getSession(),getDefaultScene())]);
+        return;
+      }
+      if (show) action = this.store.completionForJob(job);
+    }
     const expired = () => this.store.finishJob(job, undefined, [
       menuReply('这条提醒已处理或已失效。请按当前菜单继续。', getSession(), getDefaultScene()),
     ]);
@@ -183,19 +234,21 @@ export class OfficeWorker {
         choosing = disposition !== 'superseded';
       },
       saveSession: (_id, updated) => { state = updated; },
-      runPrompt: operation => {
+      runPrompt: (operation, origin) => {
         if (waiting.size >= CONCURRENCY) throw new Error('同时生成的对话已满，请稍后再发送。');
         // A new notice can arrive during a host lookup. The user's ordinary
         // prompt still belongs to the selected chat, even if the old card moved.
         if (!this.store.awaitTurn(job, state, consumeId)) this.store.awaitTurn(job, state);
         consumeId = undefined;
+        turnOrigin = origin;
         waiting.add(job.id);
         this.schedule();
         return operation();
       },
       sendProgress: (_id, text, scene) => { this.store.addReply(job, text, replyScene(scene)); this.schedule(); },
       send: (_id, text, scene, resultTurn) => {
-        replies.push({text, scene:replyScene(scene), readTurn:job.account === SIMULATOR_ACCOUNT ? resultTurn : undefined});
+        replies.push({text, scene:replyScene(scene), ...(job.account === SIMULATOR_ACCOUNT
+          ? {readTurn:resultTurn} : {reportedTurn:confirmedReport(this.codex,turnOrigin,resultTurn)})});
       }
     });
     try {
@@ -214,6 +267,7 @@ export class OfficeWorker {
     const action = !reply.completionId && this.store.activeCompletion(reply.account, reply.sessionId);
     const scene = action && effectiveScene(this.store.session(reply.account,reply.sessionId), this.store.defaultScene());
     const text = action ? withCompletionChoices(reply.text, action, scene) : reply.text;
+    if (this.stopSignal.signal.aborted || (reply.completionId && !this.store.beginNotice(reply))) return;
     try {
       const signal = AbortSignal.any([this.stopSignal.signal, AbortSignal.timeout(15_000)]);
       await this.deliver(settings, reply.sessionId, text, signal);
@@ -225,9 +279,15 @@ export class OfficeWorker {
           return;
         }
       }
-      if ([400, 413, 422].includes(error.status)) {
+      if ([400,413,422].includes(error.status) || (reply.completionId &&
+          [404,405,406,410,411,412,414,415,417,426,431,451].includes(error.status))) {
         this.store.rejectReply(reply);
         console.error('办公软件拒收了一条回复（HTTP ' + error.status + '），已保存在本地发件箱。');
+        return;
+      }
+      if (reply.completionId && !retryableNotice(error)) {
+        this.store.holdNotice(reply);
+        if (!this.stopSignal.signal.aborted) console.error('办公软件完成提醒的投递结果待确认，已停止自动重发。');
         return;
       }
       this.store.retry(reply);

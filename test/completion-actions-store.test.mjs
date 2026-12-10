@@ -90,8 +90,10 @@ test('simulator appends a card and activates it together; stale button IDs never
   f.store.markCompletionSeen(f.account,f.sessionId,f.event(2));
   assert.equal(f.active().id,current.id,'another read surface cannot repurpose the numbers already on screen');
   f.store.addReply(f.target,ordinary,'mobile');
-  assert.match(f.transcript().at(-1),/正文[\s\S]+任务 2[\s\S]+忽略/);
-  assert.doesNotMatch(f.transcript().at(-1),/最近对话/);
+  f.store.addReply(f.target,'执行进展\n\n---\n\n结果仍在生成。\n\n---\n\n`?` 查看快捷指令','mobile');
+  f.store.addReply(f.target,'执行完毕。\n\n---\n\n**可输入 · 对话交互**\n\n| 输入 | 操作 |','pc');
+  assert.deepEqual(f.transcript().slice(-3),['正文','执行进展\n\n---\n\n结果仍在生成。','执行完毕。']);
+  assert.equal(f.active().id,current.id);
   assert.equal(f.send('1',current.id),true);
   const job = f.job();
   // A reply-storage error rolls the selection and navigation back together.
@@ -199,6 +201,26 @@ function digest(f, events, fresh) {
   return f.store.enqueueCompletionDigest(f.target,items,new Set(fresh.map(completionEventKey)),formatCompletionDigest,'mobile');
 }
 
+test('a full office answer suppresses a queued reminder only after its final part is accepted, without marking the turn read', t=>{
+  const f = fixture(t);
+  const turn = f.event(1), next = f.event(2);
+  f.store.addReply(f.target,'final answer','pc',null,null,turn);
+  assert.equal(f.notice(1),true);
+  const reply = f.out();
+  f.store.replaceParts(reply.id,['part one','part two']);
+  f.store.delivered(f.out());
+  f.reopen();
+  assert.equal(f.store.db.prepare('SELECT count(*) AS n FROM outbox WHERE completionId IS NOT NULL').get().n,1);
+  assert.equal(f.out().text,'part two');
+  f.store.delivered(f.out());
+  assert.equal(f.out(),undefined);
+  f.reopen();
+  assert.equal(f.store.hasFreshCompletion(f.target,[turn]),false);
+  assert.equal(digest(f,[turn],[turn]),false);
+  assert.equal(digest(f,[turn,next],[next]),true);
+  assert.match(f.out().text,/`1` t1[\s\S]*`2` t2/);
+});
+
 test('one new turn triggers one complete recipient-specific inventory, including previously announced unread chats after ignore and restart', t=>{
   const f = fixture(t,true);
   const nativeOld = {...f.event(0),completedAt:91,nativeUnread:true};
@@ -254,6 +276,7 @@ test('a split or in-flight digest never renumbers earlier transmitted choices wh
   const a=f.event(1), b=f.event(2);
   digest(f,[a,b],[a,b]);
   const outgoing = f.out();
+  assert.equal(f.store.beginNotice(outgoing),true);
   f.store.replaceParts(outgoing.id,['intro','choices']);
   f.store.delivered(f.out());
   f.store.markCompletionSeen(f.account,f.sessionId,a);

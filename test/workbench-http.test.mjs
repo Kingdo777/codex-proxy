@@ -11,9 +11,17 @@ const requests = {
   projects: {},
   threads: { connectionId:thread.connectionId, projectId:thread.projectId },
   content: { ...thread, beforeTurnId:'earlier' },
-  send: { ...thread, requestId:'submission', expectedTurnId:'running', text:'继续' },
+  send: { ...thread, requestId:'submission', expectedTurnId:'running', text:'继续',skills:[{name:'docs',path:'/work/.agents/skills/docs/SKILL.md'}] },
   read: { ...thread, turnId:'seen' },
   createThread: { connectionId:thread.connectionId, projectId:thread.projectId, requestId:'new-thread' },
+  createProject: {connectionId:thread.connectionId,name:'编译器',path:'/work/compiler',requestId:'new-project'},
+  addConnection: {name:'实验室',target:'user@lab',port:2222,requestId:'new-connection'},
+  models: thread,
+  setModel: {...thread,model:'model-a',requestId:'set-model'},
+  context: thread,
+  compact: {...thread,requestId:'compact'},
+  renameThread: {...thread,name:'编译',requestId:'rename'},
+  skills: thread,
 };
 
 async function listen(t, server) {
@@ -83,7 +91,11 @@ test('a second backend needs only a directory and deployment config; a bad confi
   assert.deepEqual(await response.json(), {hosts:[{ id:'custom', name:'备用主机', projects:[] }]});
   assert.equal((await post(origin, '/api/workbench/send', requests.send, {'x-workbench-backend':'simulator'})).status, 412);
   assert.equal((await post(origin, '/api/workbench/send', requests.send, {'x-workbench-backend':'second'})).status, 200);
-  assert.equal((await post(origin, '/api/workbench/createThread', requests.createThread)).status, 501);
+  for (const [key,args] of Object.entries(requests)) {
+    if (!['projects','threads','content','send','read'].includes(key)) {
+      assert.equal((await post(origin, '/api/workbench/'+key,args)).status,501,key);
+    }
+  }
   assert.equal(machineCalls, 0);
 });
 
@@ -136,6 +148,12 @@ test('only same-origin admin JSON can reach machine operations and chosen backen
   }
   assert.equal((await post(admin, '/api/workbench/projects', {backend:'custom'})).status, 400);
   assert.equal((await post(admin, send, { ...requests.send, threadId:'' })).status, 400);
+  assert.equal((await post(admin, send, { ...requests.send, skills:[{name:'docs',path:'/work',text:'injected'}] })).status, 400);
+  assert.equal((await post(admin, send, { ...requests.send, model:'new-mid-turn' })).status, 400);
+  for (const port of [0,65536,'22']) {
+    assert.equal((await post(admin, '/api/workbench/addConnection', {...requests.addConnection,port})).status,400);
+  }
+  assert.equal((await post(admin, '/api/workbench/createProject', {...requests.createProject,path:'relative'})).status,400);
   assert.equal((await post(admin, machine, {text:command,args:[] })).status, 400);
   assert.equal((await post(admin, machine, {text:'hello',args:{}})).status, 400);
   for (const [origin,path] of [[admin,'/api/simulator/messages'],[callback,'/callbacks/office/fixture']]) {

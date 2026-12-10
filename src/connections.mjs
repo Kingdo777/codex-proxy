@@ -1,16 +1,23 @@
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, posix } from 'node:path';
+import { join, posix, win32 } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { SharedControlClient } from './shared-codex.mjs';
 import { createLocalCodexClient } from './windows-codex.mjs';
-import { socketProbe, sshRunner, validateSshTarget } from './ssh.mjs';
+import { socketProbe, sshDestination, sshRunner, validateNamedSshConnection, validateSshTarget } from './ssh.mjs';
 
 const wslPrefix = 'remote-wsl:';
 const discoveredSshPrefix = 'remote-ssh-discovered:';
 const desktopProjectPrefix = 'desktop-wsl-root:';
 const remoteProjectPrefix = 'desktop-remote-root:';
+const namedSshPrefix = 'workbench-ssh:';
+
+// Compare only the OpenSSH options that we actually pass to the child.
+// Different aliases can resolve through different Match/ProxyJump/IdentityFile rules.
+function sshRoute(config) {
+  return JSON.stringify([config.target,config.port ?? null,config.identity ?? null]);
+}
 
 function primaryNames(endpoint) {
   if (!endpoint) return { name:'本机 Codex', locationName:'本地' };
@@ -30,6 +37,14 @@ function wslRoot(value) {
   const match = typeof value === 'string' && value.replaceAll('\\', '/')
     .match(/^\/\/(?:\?\/UNC\/)?(?:wsl\$|wsl\.localhost)\/([^/]+)(\/.*)?$/i);
   return match ? { distro: match[1], path: posix.normalize(match[2] || '/') } : null;
+}
+
+function cwdKey(cwd) {
+  if (!cwd) return '';
+  if (/^(?:[a-z]:[\\/]|[\\/]{2})/i.test(cwd)) {
+    return win32.normalize(cwd).replace(/\\+$/, '').toLowerCase();
+  }
+  return posix.normalize(cwd).replace(/\/+$/, '') || '/';
 }
 
 function desktopSettings(file, sqlite) {
@@ -140,7 +155,8 @@ export class CodexConnections {
       client = new LinuxClient(run, remoteProjectPrefix, () => this.registeredProjects(id),
         '无法通过 SSH 连接远程 Codex。请确认该主机在线、此电脑已信任主机密钥并可免交互登录，且远程 SSH 环境中可以运行 codex。');
     }
-    const host = {id, name, locationName, signature, revision:++this.nextRevision, client, kind:config ? 'ssh' : 'remote',
+    const host = {id, name, locationName, signature, route:config && sshRoute(config), destination:config && sshDestination(config),
+      revision:++this.nextRevision, client, kind:config ? 'ssh' : 'remote',
       ...(!client && {unavailableReason})};
     this.entries.set(id,host);
     return host;
@@ -158,18 +174,18 @@ export class CodexConnections {
       // A later successful read recreates the verified hosts.
     }
     const projects = new Map();
-    const desktopIds = new Set();
+    const liveIds = new Set();
     const hostById = new Map();
     for (const row of Array.isArray(data?.['codex-managed-remote-connections']) ? data['codex-managed-remote-connections'] : []) {
       if (typeof row?.hostId === 'string') hostById.set(row.hostId, row);
     }
     const desktopHost = (id, autoOnly = false) => {
-      if (typeof id !== 'string' || !id.trim() || /[\x00-\x1f]/.test(id) || id === 'local') return null;
+      if (typeof id !== 'string' || !id.trim() || /[\x00-\x1f]/.test(id) || id === 'local' || id.startsWith(namedSshPrefix)) return null;
       const row = hostById.get(id);
       const customName = typeof row?.displayName === 'string' && row.displayName.trim() ? row.displayName : null;
       if (id.startsWith(wslPrefix)) {
         const host = this.platform === 'win32' ? this.wsl(id, customName) : null;
-        if (host) desktopIds.add(host.id);
+        if (host) liveIds.add(host.id);
         return host;
       }
       let config, target;
@@ -188,12 +204,12 @@ export class CodexConnections {
         const label = customName || (alias ? 'SSH · ' + alias : 'Codex 桌面远程主机');
         const locationName = customName || (alias ? target : target?.split('@').at(-1)) || '远程';
         const host = this.ssh(id, label, locationName, config || null);
-        if (host) desktopIds.add(host.id);
+        if (host) liveIds.add(host.id);
         return host;
       } catch {
         if (autoOnly) return null;
         const host = this.ssh(id, customName || 'Codex 桌面远程主机', customName || '远程', null);
-        if (host) desktopIds.add(host.id);
+        if (host) liveIds.add(host.id);
         return host;
       }
     };
@@ -212,9 +228,35 @@ export class CodexConnections {
         });
       }
     }
-    for (const host of this.entries.values()) {
-      if (host.id !== 'local' && !desktopIds.has(host.id)) this.removeHost(host);
+    // Only records explicitly created by this workbench can enter this namespace.
+    // Retired manual-connection tables and environment files are not discovery sources.
+    for (const row of this.store?.workbenchSshConnections?.() ?? []) {
+      if (typeof row.id !== 'string' || !row.id.startsWith(namedSshPrefix)) continue;
+      let connection;
+      try { connection = validateNamedSshConnection(row); } catch { continue; }
+      const {name,target,port} = connection;
+      this.ssh(row.id,name,name,{target,...(port !== null && {port})});
+      liveIds.add(row.id);
     }
+    for (const host of this.entries.values()) {
+      if (host.id !== 'local' && !liveIds.has(host.id)) this.removeHost(host);
+    }
+    // Keep an existing named route (and its sessions/cursors) stable when Desktop
+    // later discovers exactly the same target. Older Desktop routes remain addressable.
+    const namedByRoute = new Map([...this.entries.values()].filter(host => host.id.startsWith(namedSshPrefix))
+      .map(host => [host.route,host.id]));
+    this.sshAliases = new Map();
+    for (const host of this.entries.values()) {
+      const canonical = host.kind==='ssh' && namedByRoute.get(host.route);
+      if (!canonical || canonical===host.id) continue;
+      this.sshAliases.set(host.id,canonical);
+      const combined = projects.get(canonical) ?? new Map();
+      for (const [path,project] of projects.get(host.id) ?? []) {
+        if (!combined.has(path)) combined.set(path,project);
+      }
+      projects.set(canonical,combined);
+    }
+    for (const [alias,canonical] of this.sshAliases) projects.set(alias,projects.get(canonical));
     this.desktopProjects = projects;
     this.hasDesktopRegistry = Array.isArray(data?.['remote-projects']);
   }
@@ -240,11 +282,32 @@ export class CodexConnections {
     return host;
   }
 
-  listConnections() {
+  listConnections({includeAliases = false} = {}) {
     this.refresh();
-    return [...this.entries.values()].map(({id,name,locationName,kind,revision,unavailableReason})=>({
+    return [...this.entries.values()].filter(host=>includeAliases || !this.sshAliases.has(host.id)).map(({id,name,locationName,kind,revision,unavailableReason})=>({
       id, name, locationName, kind, ...(revision && {revision}), ...(unavailableReason && {unavailableReason}),
+      ...(this.sshAliases.has(id) && {canonicalId:this.sshAliases.get(id)}),
     }));
+  }
+
+  addConnection(input) {
+    if (!this.store?.addWorkbenchSshConnection) throw Object.assign(new Error('当前服务无法保存工作台 SSH 连接。'), {status:503});
+    let connection;
+    try { connection = validateNamedSshConnection(input); }
+    catch (error) { throw Object.assign(error,{status:400}); }
+    const destination = sshDestination(connection);
+    const hosts = this.listConnections();
+    const route = sshRoute(connection);
+    const sameName = host => host.name.normalize('NFC').toLowerCase() === connection.name.toLowerCase();
+    const sameTarget = host => host.id.startsWith(namedSshPrefix)
+      ? this.entries.get(host.id).destination === destination : this.entries.get(host.id).route === route;
+    const existing = hosts.find(host => host.id.startsWith(namedSshPrefix) && sameTarget(host) && sameName(host));
+    if (existing) return existing;
+    if (hosts.some(host => sameTarget(host) || sameName(host))) {
+      throw Object.assign(new Error('已有同名连接或相同 SSH 目标，请使用现有连接或修改配置。'), {status:409});
+    }
+    const id = this.store.addWorkbenchSshConnection(connection,destination);
+    return this.listConnections().find(host => host.id === id);
   }
 
   registeredProjects(id) {
@@ -289,6 +352,27 @@ export class CodexConnections {
     const primaryWindows = id==='local' && this.primaryWindows;
     const cwdByThread = new Map();
     const starting = new Map();
+    let readNumber = 0, activeReads = 0;
+    const overlappingResults = new Map();
+    const savedMemberships = threads => {
+      if (!this.store || !threads.length) return threads;
+      const saved = new Map(this.store.createdMemberships(id,threads.map(t=>t.id)).map(row => [row.id,row]));
+      const moved = [];
+      const restored = threads.map(t => {
+        const previous = saved.get(t.id);
+        if (!previous?.cwd || !t.cwd) return t;
+        if (cwdKey(t.cwd) !== cwdKey(previous.cwd) || (t.projectId && t.projectId !== previous.projectId) ||
+            (t.standalone && !previous.standalone)) {
+          moved.push(t.id);
+          return t;
+        }
+        if (t.projectId || t.standalone) return t;
+        if (previous.projectId) return {...t,projectId:previous.projectId};
+        return previous.standalone ? {...t,standalone:true} : t;
+      });
+      this.store.forgetIndexedMemberships(id,moved);
+      return restored;
+    };
     const track = thread => {
       if (primaryWindows) cwdByThread.set(thread.id,thread.cwd);
       return thread;
@@ -306,33 +390,67 @@ export class CodexConnections {
       listProjects: async () => (await this.projectCatalog(host)).projects,
       lastTurnStatuses: threads => client.lastTurnStatuses ? client.lastTurnStatuses(threads) : Promise.resolve(threads),
       scanCompletedTurns: window => client.scanCompletedTurns(window, thread => !primaryWindows || !wslRoot(thread.cwd)),
+      ...(client.confirmCompletionOutput && {confirmCompletionOutput:(events,options)=>client.confirmCompletionOutput(events,options)}),
       listRecentThreads: async options => {
         // Apply the connection boundary before the native cursor advances past a page.
+        const sequence = ++readNumber;
         const page = await client.listRecentThreads(options, thread => !primaryWindows || !wslRoot(thread.cwd));
-        page.threads.forEach(track);
-        return page;
+        if (this.store && page.threads.length) {
+          const native = new Map(page.threads.map(thread => [thread.id,thread]));
+          const pending = this.store.listCreatedThreads(id,[...native.keys()]);
+          this.store.indexCreatedThreads(id,pending.map(t=>t.id));
+          if (activeReads) for (const t of pending) {
+            if ((overlappingResults.get(t.id)?.sequence ?? -1) < sequence) {
+              overlappingResults.set(t.id,{sequence,thread:native.get(t.id)});
+            }
+          }
+        }
+        const threads = savedMemberships(page.threads);
+        threads.forEach(track);
+        return {...page, threads};
       },
       listThreads: async options => {
-        const threads = [...await client.listThreads(options)];
-        const native = new Set(threads.map(t=>t.id));
-        const wanted = options?.includedThreadIds && new Set(options.includedThreadIds);
-        const cached = (this.store?.listCreatedThreads(id, options?.includedThreadIds) || []).filter(t=>!wanted || wanted.has(t.id));
-        const missing = cached.filter(t => !native.has(t.id));
-        let visible = missing;
-        if (missing.length && client.visibleCreatedThreads) {
-          visible = await client.visibleCreatedThreads(missing);
-        } else if (missing.length) {
-          const archived = await client.archivedThreadIds(missing.map(t => t.id));
-          visible = missing.filter(t => !archived.has(t.id));
+        const sequence = ++readNumber;
+        activeReads++;
+        try {
+          const pending = () => this.store?.listCreatedThreads(id, options?.includedThreadIds) ?? [];
+          const atStart = new Map(pending().map(t => [t.id,t]));
+          const nativeRows = await client.listThreads(options);
+          const rows = new Map(nativeRows.map(t => [t.id,t]));
+          const missing = [...atStart.values()].filter(t => !rows.has(t.id));
+          let verified = [];
+          if (missing.length && client.visibleCreatedThreads) {
+            verified = await client.visibleCreatedThreads(missing,{includeTurnStatus:options?.includeTurnStatus !== false});
+          } else if (missing.length) {
+            const archived = await client.archivedThreadIds(missing.map(t => t.id));
+            verified = missing.filter(t => !archived.has(t.id));
+          }
+          const current = new Map(pending().map(t => [t.id,t]));
+          const indexed = [...current.keys()].filter(key => rows.has(key));
+          for (const t of verified) rows.set(t.id,t);
+          // An older list snapshot cannot disprove a creation accepted afterwards.
+          for (const [key,t] of current) if (!atStart.has(key) && !rows.has(key)) rows.set(key,t);
+          this.store?.indexCreatedThreads(id,indexed);
+          const scopes = options?.includedThreadIds && new Set(options.includedThreadIds);
+          const tracked = new Set([...atStart.keys(), ...current.keys(), ...overlappingResults.keys()]);
+          for (const key of tracked) {
+            if (scopes && !scopes.has(key)) continue;
+            const later = overlappingResults.get(key);
+            if (later && later.sequence > sequence) {
+              if (later.thread) rows.set(key,later.thread); else rows.delete(key);
+              continue;
+            }
+            const thread = rows.get(key);
+            if (!thread && current.has(key)) this.store.forgetCreatedThread(id,key);
+            if (activeReads > 1) overlappingResults.set(key,{sequence,thread});
+          }
+          const threads = savedMemberships([...rows.values()]);
+          if (!primaryWindows) return threads;
+          threads.forEach(track);
+          return threads.filter(t=>!wslRoot(t.cwd));
+        } finally {
+          if (--activeReads === 0) overlappingResults.clear();
         }
-        const visibleIds = new Set(visible.map(t => t.id));
-        for (const thread of cached) {
-          if (!visibleIds.has(thread.id)) this.store.forgetCreatedThread(id,thread.id);
-        }
-        threads.push(...visible);
-        if (!primaryWindows) return threads;
-        threads.forEach(track);
-        return threads.filter(t=>!wslRoot(t.cwd));
       },
       isVisibleThread: async threadId => {
         if (typeof threadId !== 'string' || !threadId) return false;
@@ -361,12 +479,18 @@ export class CodexConnections {
         if (!selected?.roots.length) throw new Error('所选项目已不可用，请重新选择连接和项目。');
         if (params.cwd != null && !selected.roots.includes(params.cwd)) throw new Error('工作目录不属于所选项目。');
         params.cwd ??= selected.roots[0];
-        const thread = track(await client.createThread(params));
+        const created = await client.createThread(params);
+        const thread = track({...created,projectId:created.projectId || selected.id,cwd:created.cwd || params.cwd});
         this.store?.rememberCreatedThread(id,thread);
         return thread;
       },
       listModels: (...args) => client.listModels(...args),
-      getThread: async (...args) => { const thread=track(await client.getThread(...args)); guard(thread.cwd); return thread; },
+      listSkills: (cwd,options) => { guard(cwd); return client.listSkills(cwd,options); },
+      setModel: async (threadId,model) => {
+        if (!await view.isVisibleThread(threadId)) throw new Error('这条对话已归档或不可用，请重新选择。');
+        return client.setModel(threadId,model);
+      },
+      getThread: async (...args) => { const [thread]=savedMemberships([track(await client.getThread(...args))]); guard(thread.cwd); return thread; },
       hasActiveTurn: threadId => starting.has(threadId) || Boolean(client.hasActiveTurn?.(threadId)),
       sendTurn: async (threadId,...args) => {
         if (primaryWindows && !cwdByThread.has(threadId)) {

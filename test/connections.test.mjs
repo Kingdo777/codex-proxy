@@ -108,6 +108,140 @@ test('retired proxy records and files cannot add a host or route its old chats t
   } finally {await router.close();}
 });
 
+test('named SSH connections persist by opaque ID, use the saved OpenSSH config and never reactivate retired rows', async t => {
+  const files=fixture(t), calls=[], rpc=[], nativeProjects=[], local=stub('local');
+  const automatic='remote-ssh-discovered:other';
+  const desktopStateFile=files.write('desktop.json',{'remote-connection-auto-connect-by-host-id':{[automatic]:true}});
+  const linux=linuxProcess(rpc,nativeProjects,req=>{
+    if (req.method==='project/create') {
+      const project={id:'remote-native',name:req.params.name,roots:req.params.roots}; nativeProjects.push(project);
+      return {project};
+    }
+  });
+  const spawnProcess=(exe,args)=>{
+    calls.push({exe,args});
+    return linux('wsl.exe',['--distribution','Ubuntu','--cd','~',args.at(-1).includes('test -S')?'sh':'codex']);
+  };
+  let store=new Store(files.dir);
+  store.db.exec(`CREATE TABLE ssh_connections(id TEXT,name TEXT,target TEXT,port INTEGER);
+    INSERT INTO ssh_connections VALUES('ssh:retired','旧配置','old-alias',22)`);
+  const open=()=>new CodexConnections({store,localClient:local,desktopStateFile,spawnProcess,platform:'win32'});
+  let router=open();
+  try {
+    const host=router.addConnection({name:' 计算主机 ',target:'builder@LAB',port:2345});
+    assert.match(host.id,/^workbench-ssh:[\da-f-]{36}$/);
+    assert.deepEqual(host,{id:host.id,name:'计算主机',locationName:'计算主机',kind:'ssh',revision:host.revision});
+    assert.deepEqual(router.addConnection({name:'计算主机',target:'builder@lab',port:2345}),host);
+    assert.throws(()=>router.addConnection({name:'别的名字',target:'builder@lab',port:2345}),{status:409});
+    assert.throws(()=>router.addConnection({name:'计算主机',target:'other-alias'}),{status:409});
+    assert.throws(()=>router.addConnection({name:'重复桌面连接',target:'other'}),{status:409});
+    assert.throws(()=>router.forConnection('ssh:retired'),/找不到/);
+    assert.deepEqual(calls,[]);
+    await router.close(); store.close(); store=new Store(files.dir); router=open();
+    assert.deepEqual(new Set(router.listConnections().map(h=>h.id)), new Set(['local',automatic,host.id]));
+    assert.equal(router.listConnections().find(h=>h.id===host.id).name,host.name);
+    const remote=router.forConnection(host.id);
+    const project=await remote.createProject({name:'远程项目',path:'/srv/shared/work area'});
+    assert.equal((await remote.listProjects())[0].id,project.id);
+    await remote.createThread({projectId:project.id});
+    assert.ok(calls.every(({exe,args})=>exe==='ssh.exe' && args.includes('BatchMode=yes') && args.includes('StrictHostKeyChecking=yes') &&
+      args[args.indexOf('-p')+1]==='2345' && args[args.indexOf('--')+1]==='builder@LAB'));
+    assert.deepEqual(rpc.find(r=>r.method==='fs/createDirectory').params,{path:'/srv/shared/work area',recursive:true});
+    assert.equal(rpc.find(r=>r.method==='thread/start').params.projectId,project.id);
+    assert.deepEqual(local.calls.filter(([operation])=>operation!=='close'),[]);
+  } finally {await router.close();store.close();}
+});
+
+test('invalid named connection input cannot start SSH, write a row or override a desktop-managed destination', async t => {
+  const files=fixture(t), store=new Store(files.dir);
+  const router=new CodexConnections({store,localClient:stub('local'),desktopStateFile:null,
+    spawnProcess:()=>assert.fail('admission must not start SSH')});
+  try {
+    const base={name:'Lab',target:'lab'};
+    for (const bad of [null,{}, {...base,name:' '},{...base,name:'a'.repeat(81)},{...base,name:'换\n行'},
+      {...base,target:'-ProxyCommand=bad'},{...base,target:'lab;echo'},{...base,target:'me@host:22'},{...base,target:'lab\n'},
+      {...base,port:0},{...base,port:65536},{...base,port:2.5},{...base,port:'22'}]) {
+      assert.throws(()=>router.addConnection(bad),{status:400});
+    }
+    assert.deepEqual(store.workbenchSshConnections(),[]);
+    const first=router.addConnection(base);
+    const second=router.addConnection({name:'指定端口',target:'lab',port:2222});
+    assert.notEqual(first.id,second.id);
+    assert.equal(store.workbenchSshConnections()[0].port,null);
+    assert.equal(router.listConnections().length,3);
+  } finally {await router.close();store.close();}
+});
+
+test('later Desktop registration shares one enumerated SSH host, while old routes, project scopes and subscriptions stay valid', async t => {
+  const files=fixture(t), store=new Store(files.dir), rpc=[], calls=[];
+  const desktopStateFile=files.write('desktop.json',{}), auto='remote-control:auto', separate='remote-control:identity';
+  const projects=[{id:'native',name:'手工主机原项目',roots:[{path:'/work/native'}]}];
+  const linux=linuxProcess(rpc,projects);
+  const router=new CodexConnections({store,desktopStateFile,platform:'win32',localClient:stub('local'),
+    spawnProcess:(exe,args)=>{
+      assert.equal(exe,'ssh.exe'); calls.push(args);
+      return linux('wsl.exe',['--distribution','Ubuntu','--cd','~',args.at(-1).includes('test -S')?'sh':'codex']);
+    }});
+  try {
+    const manual=router.addConnection({name:'我的 SSH',target:'engineer@lab',port:2222});
+    const original=router.forConnection(manual.id);
+    const defs=[{hostId:auto,hostname:'engineer@lab',sshPort:2222,displayName:'桌面别名'},
+      {hostId:separate,hostname:'engineer@lab',sshPort:2222,identity:'/separate/key',displayName:'另一账户'}];
+    const desktopProjects=[{hostId:auto,remotePath:'/work/desktop',label:'桌面项目'},
+      {hostId:separate,remotePath:'/work/private',label:'独立身份项目'}];
+    const write=()=>files.write('desktop.json',{'codex-managed-remote-connections':defs,'remote-projects':desktopProjects});
+    write();
+    const publicHosts=router.listConnections();
+    assert.deepEqual(new Set(publicHosts.map(h=>h.id)),new Set(['local',manual.id,separate]));
+    assert.equal(publicHosts.find(h=>h.id===manual.id).revision,manual.revision);
+    assert.equal(router.listConnections({includeAliases:true}).find(h=>h.id===auto).canonicalId,manual.id);
+    assert.equal(router.forConnection(manual.id),original);
+    assert.deepEqual(router.registeredProjects(manual.id).map(p=>p.name),['桌面项目']);
+    assert.deepEqual(router.registeredProjects(auto),router.registeredProjects(manual.id));
+    assert.deepEqual(calls,[]);
+    for (const route of [manual.id,auto]) {
+      const view=router.forConnection(route);
+      const catalog=await view.listProjects();
+      assert.deepEqual(catalog.map(p=>p.name),['手工主机原项目','桌面项目']);
+      await view.createThread({projectId:catalog[1].id});
+      assert.equal(rpc.findLast(r=>r.method==='thread/start').params.cwd,'/work/desktop');
+    }
+    assert.ok(calls.every(args=>args[args.indexOf('-p')+1]==='2222' && !args.includes('-i')));
+    assert.deepEqual(store.workbenchSshConnections().map(h=>h.id),[manual.id]);
+    defs[0].sshPort=2223; write();
+    assert.equal(router.listConnections().length,4);
+    assert.deepEqual(router.registeredProjects(manual.id),[]);
+    assert.deepEqual(router.registeredProjects(auto).map(p=>p.name),['桌面项目']);
+    files.write('desktop.json',{});
+    assert.deepEqual(router.listConnections().map(h=>h.id),['local',manual.id]);
+    assert.deepEqual((await original.listProjects()).map(p=>p.name),['手工主机原项目']);
+    assert.throws(()=>router.forConnection(auto),/找不到/);
+  } finally {await router.close();store.close();}
+});
+
+test('skills, persisted model selection, send and steer use the selected view and preserve structured skill inputs', async () => {
+  const local=stub('local');
+  local.threads=[{id:'t',cwd:'C:/repo'}];
+  const skill={name:'build',path:'C:/repo/.agents/skills/build/SKILL.md'};
+  local.listSkills=async (cwd,options)=>{local.calls.push(['skills',cwd,options]);return [skill];};
+  local.setModel=async (id,model)=>{local.calls.push(['model',id,model]);return {currentModel:model};};
+  const router=new CodexConnections({localClient:local,desktopStateFile:null,platform:'win32'});
+  try {
+    const view=router.forConnection();
+    assert.deepEqual(await view.listSkills('C:/repo'),[skill]);
+    assert.deepEqual(await view.listSkills('C:/repo',{forceReload:true}),[skill]);
+    assert.deepEqual(await view.setModel('t','new-model'),{currentModel:'new-model'});
+    const options={skills:[skill]};
+    await view.sendTurn('t','start',options); await view.steerTurn('t','more','turn-1',options);
+    assert.deepEqual(local.calls,[['skills','C:/repo',undefined],['skills','C:/repo',{forceReload:true}],
+      ['model','t','new-model'],['send','t','start',options],['steer','t','more','turn-1',options]]);
+    assert.throws(()=>view.listSkills('//wsl.localhost/Ubuntu/home/me/project'),/切换/);
+    local.threads=[];
+    await assert.rejects(view.setModel('t','other'),/归档/);
+    assert.equal(local.calls.filter(([op])=>op==='model').length,1);
+  } finally {await router.close();}
+});
+
 test('empty chat caches remain isolated by host when local records are recovered or archived', async t=>{
   const files=fixture(t), local=stub('local'), store=new Store(files.dir);
   const options={localClient:local,desktopStateFile:null,store};
@@ -122,6 +256,98 @@ test('empty chat caches remain isolated by host when local records are recovered
     assert.deepEqual(store.listCreatedThreads('local'),[]);
     assert.equal(store.listCreatedThreads('remote-ssh-discovered:lab')[0].cwd,'/remote');
   } finally {await reopened.close();await router.close();store.close();}
+});
+
+test('a listing begun before creation cannot verify the new chat against its stale snapshot or forget it', async t => {
+  t.after(async()=>{await router.close();store.close();});
+  const files=fixture(t), local=stub('local'), store=new Store(files.dir);
+  const router=new CodexConnections({localClient:local,desktopStateFile:null,store});
+  const view=router.forConnection(), project=await view.createProject({name:'Testing',path:'/fixture'});
+  const listing=Promise.withResolvers();
+  local.listThreads=()=>listing.promise;
+  local.visibleCreatedThreads=async()=>assert.fail('An earlier listing verified a later creation');
+  // Some hosts omit project metadata even from the successful creation response.
+  local.createThread=async()=>({id:'new-id',title:'新对话'});
+  const earlier=view.listThreads({includeTurnStatus:false});
+  const thread=await view.createThread({projectId:project.id});
+  listing.resolve([]);
+  assert.deepEqual(await earlier,[{...thread,projectId:project.id,cwd:'/fixture'}]);
+  assert.deepEqual(store.listCreatedThreads('local'),[thread]);
+});
+
+test('once indexed, proxy membership only annotates independently visible rows; overlapping older reads cannot erase it', async t => {
+  t.after(async()=>{await router.close();store.close();});
+  const files=fixture(t), local=stub('local'), store=new Store(files.dir);
+  const config={localClient:local,desktopStateFile:null,store};
+  const router=new CodexConnections(config);
+  const view=router.forConnection(), project=await view.createProject({name:'Parent',path:'/root/project'});
+  const created=await view.createThread({projectId:project.id});
+  const raw={id:created.id,projectId:null,cwd:created.cwd,title:'原生标题',status:'active'};
+  const stale=Promise.withResolvers(), verifying=Promise.withResolvers();
+  let verified=0;
+  local.visibleCreatedThreads=async (rows,options)=>{
+    verified++;
+    assert.deepEqual(rows,[created]);
+    assert.equal(options.includeTurnStatus,false);
+    verifying.resolve();
+    return stale.promise;
+  };
+  const first=view.listThreads({includeTurnStatus:false});
+  await verifying.promise;
+  local.threads=[raw];
+  assert.deepEqual(await view.listThreads({includedThreadIds:[raw.id]}),[{...raw,projectId:project.id}]);
+  assert.deepEqual(store.listCreatedThreads('local'),[]);
+  stale.resolve([]);
+  assert.deepEqual(await first,[{...raw,projectId:project.id}]);
+  const reopened=new CodexConnections(config);
+  try {
+    const cold=reopened.forConnection();
+    local.threads=[];
+    assert.deepEqual(await cold.listThreads(),[]);
+    assert.equal(verified,1,'absent current-account/archived IDs must not use read-by-ID recovery after first indexing');
+    local.threads=[raw];
+    assert.deepEqual(await cold.listThreads(),[{...raw,projectId:project.id}]);
+    // A deeper directory can belong to a different nested project; native visibility always wins.
+    const moved={...raw,cwd:'/root/project/nested'};
+    local.threads=[moved]; assert.deepEqual(await cold.listThreads(),[moved]);
+    local.threads=[raw]; assert.deepEqual(await cold.listThreads(),[raw]);
+  } finally { await reopened.close(); }
+});
+
+test('legacy pending rows migrate and preserve standalone or explicit project membership only on the same host and cwd', async t=>{
+  const files=fixture(t), local=stub('local');
+  const old=new DatabaseSync(join(files.dir,'proxy.sqlite'));
+  old.exec('CREATE TABLE created_threads(connectionId TEXT,threadId TEXT,metadata TEXT NOT NULL,PRIMARY KEY(connectionId,threadId))');
+  const seed=old.prepare('INSERT INTO created_threads VALUES(?,?,?)');
+  const standalone={id:'solo',cwd:'/solo',standalone:true,title:'legacy'};
+  seed.run('local','solo',JSON.stringify(standalone));
+  seed.run('remote','solo',JSON.stringify({...standalone,projectId:'elsewhere'}));
+  old.close();
+  const store=new Store(files.dir), router=new CodexConnections({localClient:local,desktopStateFile:null,store});
+  try {
+    const view=router.forConnection(), raw={id:'solo',cwd:'/solo',projectId:null};
+    local.threads=[raw]; local.getThread=async()=>({...raw,turns:[]});
+    assert.deepEqual(await view.listThreads(),[{...raw,standalone:true}]);
+    assert.deepEqual(await view.getThread('solo'),{...raw,turns:[],standalone:true});
+    local.threads=[{...raw,projectId:'new-native-project'}];
+    assert.deepEqual(await view.listThreads(),local.threads);
+    local.threads=[raw]; assert.deepEqual(await view.listThreads(),[raw]);
+    assert.equal(store.listCreatedThreads('remote')[0].projectId,'elsewhere');
+  } finally {await router.close();store.close();}
+});
+
+test('recent accounts for the first native sighting even before the project list can index the chat', async t=>{
+  const files=fixture(t), local=stub('local'), store=new Store(files.dir);
+  const router=new CodexConnections({localClient:local,desktopStateFile:null,store});
+  try {
+    const view=router.forConnection(), project=await view.createProject({name:'P',path:'/p'});
+    const created=await view.createThread({projectId:project.id});
+    const raw={id:created.id,projectId:null,cwd:created.cwd};
+    local.listRecentThreads=async()=>({threads:[raw],nextCursor:null});
+    assert.equal((await view.listRecentThreads()).threads[0].projectId,project.id);
+    local.visibleCreatedThreads=async()=>assert.fail('An indexed thread cannot bypass the native account list');
+    assert.deepEqual(await view.listThreads({includedThreadIds:[created.id]}),[]);
+  } finally {await router.close();store.close();}
 });
 
 test('default endpoints show the destination hostname or loopback label without their private URL components', async () => {

@@ -88,7 +88,11 @@ function fixture(getDefaultScene = () => 'pc', callbacks = {}) {
     await handler({ text, sessionId, completionAction });
     const result = messages.at(-1);
     assert.equal(result.id, sessionId);
-    if (completionAction?.text === result.text) return result.text;
+    if (completionAction && result.text.startsWith('**当前未读对话**')) {
+      if(result.scene==='pc') assert.match(menu(result.text),/\| 输入 \| 对话 \| 项目 \| 所在主机 \|/);
+      else assert.doesNotMatch(menu(result.text),/\| 输入 \|/);
+      return result.text;
+    }
     if (result.scene === 'mobile') assert.doesNotMatch(menu(result.text), /\| 输入 \| 操作 \|/);
     else assert.match(result.text, /\n\n---\n\n\*\*可输入 · [^\r\n]+\*\*\n\n\| 输入 \| 操作 \|\n\| --- \| --- \|\n/);
     return result.text;
@@ -122,10 +126,13 @@ test('numbered digests use the posted order across hosts; out-of-range numbers r
     host:connectionId === 'remote' ? '开发机' : '本地', projectKey:'project:p', projectName:'同名项目'}));
   const action = {id:52, items, scene:'mobile', text:formatCompletionDigest(items,'mobile')};
   for (const text of ['?', '4', '03', '999999999999999999999']) {
-    assert.equal(await f.send(text, 'test', action), action.text);
+    const reply=await f.send(text,'test',action);
+    assert.match(reply,/^\*\*当前未读对话\*\*/);
+    assert.doesNotMatch(reply,/有新对话已完成/);
+    assert.equal(menu(reply),menu(action.text));
     assert.equal(f.messages.at(-1).scene, 'mobile');
   }
-  assert.equal(await f.send('4', 'test', {...action,text:undefined}), action.text);
+  assert.equal(menu(await f.send('4','test',{...action,text:undefined})),menu(action.text));
   assert.deepEqual(f.sessions.get('test'), origin);
   assert.deepEqual(decisions, []);
   assert.match(await f.send('2', 'test', action), /本地答复/);
@@ -146,7 +153,7 @@ test('a single target from a pre-digest delivery still uses its original two cho
   const f = fixture();
   const {items, ...snapshot} = reminder();
   const legacy = {...snapshot, ...items[0], text:'旧版提醒\n\n1 查看具体进展\n2 忽略'};
-  assert.equal(await f.send('?', 'test', legacy), legacy.text);
+  assert.match(await f.send('?', 'test', legacy),/^\*\*当前未读对话\*\*[\s\S]*远程任务[\s\S]*忽略并继续/);
   assert.match(await f.send('1', 'test', legacy), /远程任务/);
   await f.send('0');
   assert.match(await f.send('2', 'test', legacy), /已忽略本次提醒清单/);
@@ -162,7 +169,7 @@ test('reminder choices open the exact remote progress and keep the original inte
   const action = reminder('mobile');
   await f.sequence(['2','1','1','3']);
   const original = structuredClone(f.sessions.get('test'));
-  assert.equal(await f.send('?', 'test', action), action.text);
+  assert.equal(menu(await f.send('?', 'test', action)),menu(action.text));
   assert.deepEqual(handled, []);
   Object.assign(f.remote.turns.at(-1), {id:'remote-finished',status:'completed',assistantText:'远程运行成功'});
   const progress = await f.send('1', 'test', action);
@@ -268,7 +275,7 @@ test('a chat can query, enable and disable its own completion reminders without 
   const selected = structuredClone(f.sessions.get('test'));
   const list = f.local.api.listThreads;
   f.local.api.listThreads = () => { throw new Error('主机离线'); };
-  assert.match(await f.send('开启提醒'), /本会话的完成提醒已开启。每 5 分钟检查一次，发现新完成且未查看/);
+  assert.match(await f.send('开启提醒'), /本会话的完成提醒已开启。每 5 分钟检查一次，只有出现未读且尚未报告的新完成答复时才发送清单/);
   assert.match(await f.send('/notify status'), /已开启/);
   assert.match(await f.send('/notify', 'other'), /已关闭/);
   assert.match(await f.send('/notify off'), /已关闭/);

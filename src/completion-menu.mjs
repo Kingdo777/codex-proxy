@@ -2,6 +2,7 @@ import { markdownLabel } from './chat-data.mjs';
 
 const divider = '\n\n---\n\n';
 const digestHeading = '**有新对话已完成**';
+const currentHeading = '**当前未读对话**';
 
 function choices(items, scene) {
   const heading = '完成提醒 · 未读对话';
@@ -30,15 +31,20 @@ export function completionNotice(body, action, scene) {
 }
 
 export function formatCompletionDigest(items, scene) {
-  return digestHeading + '\n\n当前有 ' + items.length + ' 条已完成的对话仍未读。回复编号查看具体进展。' +
-    divider + choices(items, scene);
+  return completionNotice(digestHeading + '\n\n当前有 ' + items.length + ' 条已完成的对话仍未读。回复编号查看具体进展。', {items}, scene);
 }
 
-// A background result can arrive while the user is choosing what to do with
-// another chat. Keep its body, but show the numbers that are actually active.
+export function formatCurrentCompletions(items, scene) {
+  return completionNotice(currentHeading + '\n\n共 ' + items.length + ' 条，回复编号查看具体进展。', {items}, scene);
+}
+
+// The delivered notice already owns the numbers. Preserve unrelated results
+// without repeating the reminder or offering the underlying menu's numbers.
 export function withCompletionChoices(text, action, scene) {
   const at = text.lastIndexOf(divider);
   if (at < 0 || !/^(?:\*\*(?:可输入|快捷指令) · |`\?` 查看快捷指令)/.test(text.slice(at + divider.length))) return text;
-  if (action.items && text.startsWith(digestHeading + '\n\n当前有 ')) return formatCompletionDigest(action.items, scene);
-  return completionNotice(text.slice(0, at), action, scene);
+  if (text.startsWith(currentHeading + '\n\n共 ') || text.startsWith(digestHeading + '\n\n当前有 ')) {
+    return formatCurrentCompletions(action.items ?? [action], scene);
+  }
+  return text.slice(0, at);
 }

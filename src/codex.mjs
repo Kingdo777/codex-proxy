@@ -5,6 +5,7 @@ import { posix, win32 } from 'node:path';
 import { createInterface } from 'node:readline';
 import { codexErrorText } from './codex-error.mjs';
 import { scanCompletions } from './completion-scan.mjs';
+import { CompletionContent } from './completion-content.mjs';
 import { contextUsage, readRolloutContext, rolloutPath } from './rollout-context.mjs';
 import app from '../package.json' with { type: 'json' };
 
@@ -42,8 +43,11 @@ function projectMetadata(project) {
   return { id: project.id, name: project.name, roots: project.roots.map(root => root.path) };
 }
 
-function textInput(text) {
-  return [{ type: 'text', text, text_elements: [] }];
+function textInput(text, skills = []) {
+  return [
+    { type: 'text', text, text_elements: [] },
+    ...skills.map(({ name, path }) => ({ type: 'skill', name, path })),
+  ];
 }
 
 function visibleDraft(turn, stream) {
@@ -217,6 +221,7 @@ export class CodexClient {
     this.observers = new Map();
     this.liveOutput = new Map();
     this.recentTurns = new Map();
+    this.completionContent = new CompletionContent();
     this.historyCursors = new Map();
     this.statusRequests = new Map();
     this.turnErrors = new Map();
@@ -224,6 +229,7 @@ export class CodexClient {
     this.explicitDefaultNames = new Set();
     this.usage = new Map();
     this.usageReads = new Map();
+    this.modelChanges = new Map();
     this.compactions = new Map();
     this.compactionHistory = new Map();
   }
@@ -349,6 +355,7 @@ export class CodexClient {
     this.systemErrors.clear();
     for (const pending of this.statusRequests.values()) pending.outdated = true;
     this.recentTurns.clear();
+    this.completionContent = new CompletionContent();
     this.turnListUnavailable = false;
     transport.close();
   }
@@ -807,6 +814,15 @@ export class CodexClient {
       visibleThread(raw) && accept(raw) ? this.metadata(raw) : null, window);
   }
 
+  confirmCompletionOutput(events,{signal} = {}) {
+    const read = async (method,params) => {
+      await this.connect();
+      signal?.throwIfAborted();
+      return this.rpc(method,params,30_000);
+    };
+    return this.completionContent.confirm(events,read,signal,methodUnavailable);
+  }
+
   async renameThread(threadId, name) {
     const title = typeof name === 'string' && name.trim();
     if (!title) throw new Error('对话名称不能为空。');
@@ -828,35 +844,87 @@ export class CodexClient {
     return matches;
   }
 
-  async visibleCreatedThreads(candidates) {
+  async visibleCreatedThreads(candidates, {includeTurnStatus = true} = {}) {
     if (!candidates.length) return [];
     const archived = await this.archivedThreadIds(candidates.map(t => t.id));
     const visible = [];
     for (const cached of candidates) {
       if (archived.has(cached.id)) continue;
+      let thread;
       try {
-        // A named empty chat survives a restart but is absent from the active
-        // list until its first turn. Only preserve a verifiable empty proxy chat.
-        const { thread } = await this.request('thread/read', { threadId: cached.id });
-        if (!visibleThread(thread) || thread.id !== cached.id ||
-            !['codex-proxy', 'codex-proxy-standalone'].includes(thread.threadSource)) continue;
-        const turns = thread.historyMode === 'paginated'
-          ? (await this.request('thread/turns/list', { threadId: cached.id, limit: 1, itemsView: 'notLoaded' })).data
-          : (await this.request('thread/read', { threadId: cached.id, includeTurns: true })).thread.turns;
-        if (!turns.length) {
-          const item = this.metadata(thread);
-          visible.push({ ...item, ...this.rememberLastTurn(item, lastTurnFields(null, true)), projectId: item.projectId || cached.projectId || null });
-        }
+        ({thread} = await this.request('thread/read', {threadId: cached.id}));
       } catch (error) {
         if (error.code !== -32600 || !/^(?:thread not (?:loaded|found)|no rollout found for thread)\b/i.test(error.message)) throw error;
+        continue;
       }
+      if (!visibleThread(thread) || thread.id !== cached.id ||
+          !['codex-proxy', 'codex-proxy-standalone'].includes(thread.threadSource)) continue;
+
+      // The state index can still omit the thread after turn/start accepts its
+      // first message. Its own verified metadata establishes that it is visible.
+      visible.push(this.metadata(thread));
     }
-    return visible;
+    if (includeTurnStatus) await this.lastTurnStatuses(visible.slice(0, 12));
+    return visible.map(item => ({...item, ...this.cachedLastTurn(item)}));
   }
 
   async listModels() {
     const models = await this.pages('model/list', { limit: 100 });
     return models.map(m => ({ id: m.model || m.id, name: m.displayName || m.id, isDefault: m.isDefault }));
+  }
+
+  async setModel(threadId, model) {
+    if (typeof model !== 'string' || !model.trim()) throw new Error('请选择模型。');
+    if (this.modelChanges.has(threadId)) throw Object.assign(new Error('正在保存此对话的模型。'), {status:409});
+    const saving = this.saveThreadModel(threadId, model);
+    this.modelChanges.set(threadId, saving);
+    try {
+      await saving;
+    } catch (error) {
+      if (methodUnavailable(error, 'thread/settings/update')) {
+        throw Object.assign(new Error('此连接的 Codex 版本不支持保存对话模型。'), {status:501});
+      }
+      throw error;
+    } finally {
+      this.modelChanges.delete(threadId);
+    }
+    return { currentModel: model };
+  }
+
+  async saveThreadModel(threadId, model) {
+    await this.connect();
+    const transport = this.transport;
+    const settings = { threadId, model };
+    try {
+      await this.rpc('thread/settings/update', settings);
+      return;
+    } catch (error) {
+      // Dormant threads remain readable, but this settings RPC needs a loaded thread.
+      if (error.code !== -32600 || !/^thread not (?:loaded|found)\b/i.test(error.message)) throw error;
+    }
+    const { thread } = await this.rpc('thread/resume', { threadId, excludeTurns: true });
+    try {
+      if (thread.id !== threadId || !visibleThread(thread)) throw Object.assign(new Error('对话已归档或不可用。'), {status:409});
+      await this.rpc('thread/settings/update', settings);
+    } finally {
+      if (transport === this.transport && !this.turns.has(threadId) && !this.compactions.has(threadId) && !this.observers.has(threadId)) {
+        await this.rpc('thread/unsubscribe', { threadId }, 5000).catch(() => {});
+      }
+    }
+  }
+
+  async listSkills(cwd, {forceReload = false} = {}) {
+    if (typeof cwd !== 'string' || !cwd) throw new Error('无法确定此对话的工作目录。');
+    const { data } = await this.request('skills/list', { cwds: [cwd], ...(forceReload && {forceReload:true}) });
+    const windowsPath = this.serverInfo?.platformFamily === 'windows' || /^[a-z]:[\\/]/i.test(cwd);
+    const directory = value => windowsPath ? win32.toNamespacedPath(win32.normalize(value)).toLowerCase() : posix.normalize(value);
+    const entry = data.find(row => typeof row.cwd === 'string' && directory(row.cwd) === directory(cwd));
+    if (!entry) throw new Error('Codex 未返回当前工作目录的技能列表。');
+    return entry.skills.filter(skill => skill.enabled && skill.name && skill.path).map(skill => ({
+      name: skill.name,
+      path: skill.path,
+      description: skill.interface?.shortDescription || skill.shortDescription || skill.description || '',
+    }));
   }
 
   async pagedHistory(threadId, limit, beforeTurnId) {
@@ -998,6 +1066,7 @@ export class CodexClient {
   }
 
   async compactThread(threadId, onReleased) {
+    if (this.modelChanges.has(threadId)) await this.modelChanges.get(threadId);
     if (this.compactions.has(threadId)) throw new Error('这条对话正在压缩上下文。');
     if (this.turns.has(threadId)) throw new Error('这条对话正在运行，请等本轮结束后再压缩。');
     const work = {onReleased, failedChecks:0};
@@ -1041,7 +1110,7 @@ export class CodexClient {
     return this.turns.has(threadId);
   }
 
-  async steerTurn(threadId, text, expectedTurnId) {
+  async steerTurn(threadId, text, expectedTurnId, { skills } = {}) {
     if (this.compactions.has(threadId)) throw new Error('这条对话正在压缩上下文，请稍后继续。');
     const tracker = this.turns.get(threadId);
     let currentId;
@@ -1054,10 +1123,11 @@ export class CodexClient {
     }
     if (!currentId) throw new Error('这个连接上没有可追加消息的运行中轮次。');
     if (expectedTurnId && expectedTurnId !== currentId) throw new Error('原来的轮次已经结束，请刷新进展。');
-    return this.request('turn/steer', { threadId, expectedTurnId: currentId, input: textInput(text) });
+    return this.request('turn/steer', { threadId, expectedTurnId: currentId, input: textInput(text, skills) });
   }
 
-  async sendTurn(threadId, text, { model, onProgress, onStarted, onCompleted } = {}) {
+  async sendTurn(threadId, text, { model, skills, onProgress, onStarted, onCompleted } = {}) {
+    if (this.modelChanges.has(threadId)) await this.modelChanges.get(threadId);
     if (this.compactions.has(threadId)) throw new Error('这条对话正在压缩上下文，请稍后继续。');
     if (this.turns.has(threadId)) throw new Error('这个对话正在处理上一条消息。');
     const tracker = new TurnTracker(onProgress);
@@ -1073,7 +1143,7 @@ export class CodexClient {
       tracker.startRequested = true;
       const result = await this.rpc('turn/start', {
         threadId,
-        input: textInput(text),
+        input: textInput(text, skills),
         ...(model ? { model } : {}),
       });
       tracker.started(result.turn);

@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { chmodSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -16,7 +16,7 @@ export function accountKey({ url, appId }) {
 const createOutbox = `CREATE TABLE IF NOT EXISTS outbox (
   id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL, sessionId TEXT NOT NULL,
   text TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, nextTry INTEGER NOT NULL DEFAULT 0,
-  remainder TEXT NOT NULL DEFAULT '[]', completionId INTEGER, readTurn TEXT
+  remainder TEXT NOT NULL DEFAULT '[]', completionId INTEGER, readTurn TEXT, reportedTurn TEXT
 )`;
 
 function validCompletion(event) {
@@ -80,12 +80,17 @@ export class Store {
       CREATE TABLE IF NOT EXISTS chat_preferences (
         id INTEGER PRIMARY KEY CHECK (id=1), defaultScene TEXT NOT NULL CHECK (defaultScene IN ('pc','mobile'))
       );
+      CREATE TABLE IF NOT EXISTS workbench_ssh_connections (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, nameKey TEXT NOT NULL UNIQUE, target TEXT NOT NULL,
+        port INTEGER CHECK(port IS NULL OR port BETWEEN 1 AND 65535), destination TEXT NOT NULL UNIQUE
+      );
       CREATE TABLE IF NOT EXISTS sessions (
         account TEXT NOT NULL, sessionId TEXT NOT NULL, state TEXT NOT NULL,
         PRIMARY KEY (account, sessionId)
       );
       CREATE TABLE IF NOT EXISTS created_threads (
         connectionId TEXT NOT NULL, threadId TEXT NOT NULL, metadata TEXT NOT NULL,
+        indexed INTEGER NOT NULL DEFAULT 0 CHECK(indexed IN (0,1)),
         PRIMARY KEY (connectionId,threadId)
       );
       CREATE TABLE IF NOT EXISTS explicit_default_titles (
@@ -152,6 +157,20 @@ export class Store {
       this.db.exec('ALTER TABLE outbox ADD COLUMN readTurn TEXT');
     }
     this.db.exec('CREATE INDEX IF NOT EXISTS outbox_completion ON outbox(completionId) WHERE completionId IS NOT NULL');
+    if (!this.db.prepare('PRAGMA table_info(outbox)').all().some(column => column.name === 'noticeSending')) {
+      this.transaction(() => this.db.exec(`
+        ALTER TABLE outbox ADD COLUMN noticeSending INTEGER NOT NULL DEFAULT 0;
+        UPDATE outbox SET noticeSending=1 WHERE completionId IS NOT NULL AND nextTry>=0 AND
+          (attempts>0 OR NOT EXISTS (SELECT 1 FROM completion_actions WHERE id=outbox.completionId)
+            OR completionId IN (SELECT id FROM completion_actions WHERE issued=1 AND phase='sending'));
+      `));
+    }
+    if (!this.db.prepare('PRAGMA table_info(outbox)').all().some(column => column.name === 'reportedTurn')) {
+      this.db.exec('ALTER TABLE outbox ADD COLUMN reportedTurn TEXT');
+    }
+    if (!this.db.prepare('PRAGMA table_info(created_threads)').all().some(column => column.name === 'indexed')) {
+      this.db.exec('ALTER TABLE created_threads ADD COLUMN indexed INTEGER NOT NULL DEFAULT 0 CHECK(indexed IN (0,1))');
+    }
     if (!this.db.prepare('PRAGMA table_info(simulator_messages)').all().some(column => column.name === 'scene')) {
       this.db.exec("ALTER TABLE simulator_messages ADD COLUMN scene TEXT NOT NULL DEFAULT 'pc' CHECK (scene IN ('pc','mobile'))");
     }
@@ -174,6 +193,18 @@ export class Store {
 
   defaultScene() {
     return this.db.prepare('SELECT defaultScene FROM chat_preferences WHERE id=1').get()?.defaultScene ?? 'pc';
+  }
+
+  workbenchSshConnections() {
+    return this.db.prepare('SELECT id,name,target,port FROM workbench_ssh_connections ORDER BY rowid').all();
+  }
+
+  addWorkbenchSshConnection({name,target,port},destination) {
+    const id = 'workbench-ssh:' + randomUUID();
+    const inserted = this.db.prepare(`INSERT INTO workbench_ssh_connections(id,name,nameKey,target,port,destination)
+      VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING`).run(id,name,name.toLowerCase(),target,port,destination);
+    if (!inserted.changes) throw Object.assign(new Error('已有同名连接或相同 SSH 目标，请检查主机列表。'), {status:409});
+    return id;
   }
 
   saveDefaultScene(scene) {
@@ -281,6 +312,25 @@ export class Store {
       .get(id,account,sessionId)) return;
     this.db.prepare("DELETE FROM completion_actions WHERE account=? AND sessionId=? AND phase='active'").run(account,sessionId);
     this.db.prepare("UPDATE completion_actions SET phase='active' WHERE id=?").run(id);
+    this.db.prepare(`DELETE FROM completion_actions WHERE account=? AND sessionId=? AND phase='sending' AND
+      id IN (SELECT completionId FROM outbox WHERE nextTry=-2)`).run(account,sessionId);
+  }
+
+  unconfirmedCompletion(account, sessionId) {
+    return this.db.prepare(`SELECT a.id FROM outbox o JOIN completion_actions a ON a.id=o.completionId
+      WHERE o.account=? AND o.sessionId=? AND a.phase='sending' AND (o.noticeSending=1 OR o.nextTry=-2)
+      ORDER BY o.id DESC LIMIT 1`).get(account,sessionId)?.id ?? null;
+  }
+
+  resolveUnconfirmedCompletion(job, showChoices) {
+    this.transaction(() => {
+      const {account,sessionId,completionActionId} = job;
+      if (!completionActionId || this.unconfirmedCompletion(account,sessionId) !== completionActionId) return;
+      const row = this.db.prepare('SELECT id,choice,members,scene FROM completion_actions WHERE id=?').get(completionActionId);
+      if (showChoices && row && (!row.members || this.refreshCompletionChoices(row))) this.activateCompletion(account,sessionId,completionActionId);
+      else this.db.prepare(`DELETE FROM completion_actions WHERE account=? AND sessionId=? AND (phase='active' OR
+        id IN (SELECT completionId FROM outbox WHERE nextTry=-2 OR noticeSending=1))`).run(account,sessionId);
+    });
   }
 
   consumeCompletion(job, id) {
@@ -292,27 +342,33 @@ export class Store {
 
   cancelReadDeliveries(account, sessionId) {
     this.db.prepare(`DELETE FROM outbox WHERE account=? AND sessionId=? AND completionId IS NOT NULL
+      AND noticeSending=0 AND nextTry<>-2
       AND NOT EXISTS (SELECT 1 FROM completion_receipts WHERE deliveryId=outbox.completionId AND seen=0)`)
       .run(account, sessionId);
     this.db.prepare(`DELETE FROM completion_actions WHERE account=? AND sessionId=? AND phase='sending'
+      AND NOT EXISTS (SELECT 1 FROM outbox WHERE completionId=completion_actions.id AND (noticeSending=1 OR nextTry=-2))
       AND NOT EXISTS (SELECT 1 FROM completion_receipts WHERE deliveryId=completion_actions.id AND seen=0)`).run(account,sessionId);
     // Once a network attempt starts, keep the numbering that may already
     // be on screen, including across retries and 413 splits.
     const pending = this.db.prepare(`SELECT id,choice,members,scene FROM completion_actions WHERE account=? AND sessionId=?
       AND phase='sending' AND issued=0 AND members IS NOT NULL`).all(account,sessionId);
-    const selectUnread = this.db.prepare('SELECT id FROM completion_receipts WHERE seen=0 AND id IN (SELECT value FROM json_each(?))');
-    for (const row of pending) {
-      const {items} = JSON.parse(row.choice);
-      const members = JSON.parse(row.members);
-      const unread = new Set(selectUnread.all(JSON.stringify(members.flat())).map(r=>r.id));
-      const keep = members.map(ids=>ids.some(id=>unread.has(id)));
-      if (keep.every(Boolean)) continue;
-      const remaining = items.filter((_,i)=>keep[i]);
-      const text = formatCompletionDigest(remaining,row.scene);
-      this.db.prepare('UPDATE completion_actions SET choice=?,members=?,text=? WHERE id=?').run(
-        JSON.stringify({items:remaining}),JSON.stringify(members.filter((_,i)=>keep[i])),text,row.id);
-      this.db.prepare('UPDATE outbox SET text=? WHERE completionId=?').run(text,row.id);
-    }
+    for (const row of pending) this.refreshCompletionChoices(row);
+  }
+
+  refreshCompletionChoices(row) {
+    const {items} = JSON.parse(row.choice);
+    const members = JSON.parse(row.members);
+    const unread = new Set(this.db.prepare('SELECT id FROM completion_receipts WHERE seen=0 AND id IN (SELECT value FROM json_each(?))')
+      .all(JSON.stringify(members.flat())).map(r=>r.id));
+    const keep = members.map(ids=>ids.some(id=>unread.has(id)));
+    if (!keep.some(Boolean)) return false;
+    if (keep.every(Boolean)) return true;
+    const remaining = items.filter((_,i)=>keep[i]);
+    const text = formatCompletionDigest(remaining,row.scene);
+    this.db.prepare('UPDATE completion_actions SET choice=?,members=?,text=? WHERE id=?').run(
+      JSON.stringify({items:remaining}),JSON.stringify(members.filter((_,i)=>keep[i])),text,row.id);
+    this.db.prepare('UPDATE outbox SET text=? WHERE completionId=? AND noticeSending=0 AND nextTry>=0').run(text,row.id);
+    return true;
   }
 
   readPosition(...scope) {
@@ -350,21 +406,57 @@ export class Store {
       .get(account,sessionId,subscriptionId);
   }
 
-  hasFreshCompletion(target, events) {
+  inheritCompletionReceipts(target, connectionId, aliasIds, events) {
+    if (!aliasIds.length || !events.length || !this.currentCompletionTarget(target)) return;
+    const {account,sessionId} = target;
+    const positions = events.map(e=>[e.threadId,e.turnId,e.completedAt,completionOrder(e)]);
+    this.transaction(() => {
+      // Match actual native turns seen on the current endpoint. A host rename,
+      // similar title or shared project path alone must never merge receipts.
+      const previous = this.db.prepare(`WITH turns AS (
+          SELECT value->>0 AS threadId,value->>1 AS turnId,value->>2 AS completedAt,value->>3 AS orderAtTime FROM json_each(?)
+        ) SELECT turns.*,max(r.seen) AS seen,max(r.readThrough) AS readThrough
+        FROM turns JOIN completion_receipts r USING(threadId,turnId)
+        WHERE r.account=? AND r.sessionId=? AND r.connectionId IN (SELECT value FROM json_each(?))
+          AND (r.completedAt IS NULL OR r.completedAt=turns.completedAt)
+        GROUP BY turns.threadId,turns.turnId`).all(JSON.stringify(positions),account,sessionId,JSON.stringify(aliasIds));
+      const copy = this.db.prepare(`INSERT INTO completion_receipts(account,sessionId,connectionId,threadId,turnId,completedAt,orderAtTime,seen,readThrough)
+        VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(account,sessionId,connectionId,threadId,turnId) DO UPDATE SET
+          seen=max(seen,excluded.seen),readThrough=max(readThrough,excluded.readThrough),
+          completedAt=coalesce(completedAt,excluded.completedAt),orderAtTime=coalesce(orderAtTime,excluded.orderAtTime)
+        WHERE seen<excluded.seen OR readThrough<excluded.readThrough OR completedAt IS NULL OR
+          (orderAtTime IS NULL AND excluded.orderAtTime IS NOT NULL)`);
+      const cutoffs = new Set();
+      let read = false;
+      for (const row of previous) {
+        const {changes} = copy.run(account,sessionId,connectionId,row.threadId,row.turnId,row.completedAt,row.orderAtTime,row.seen,row.readThrough);
+        if (changes && row.seen) read = true;
+        if (changes && row.readThrough) cutoffs.add(row.threadId);
+      }
+      for (const id of cutoffs) this.applyReadThrough(account,sessionId,connectionId,id);
+      if (read) this.cancelReadDeliveries(account,sessionId);
+    });
+  }
+
+  *completionCandidates(target, events, onlyNew) {
     const current = this.currentCompletionTarget(target);
-    if (!current) return false;
-    const find = this.db.prepare('SELECT 1 FROM completion_receipts WHERE account=? AND sessionId=? AND connectionId=? AND threadId=? AND turnId=?');
+    if (!current) return;
+    const find = this.db.prepare('SELECT seen FROM completion_receipts WHERE account=? AND sessionId=? AND connectionId=? AND threadId=? AND turnId=?');
     const positions = new Map();
     for (const event of events) {
       if (!validCompletion(event) || event.nativeUnread === false || !Number.isSafeInteger(event.completedAt) ||
-          event.completedAt < current.enabledAt) continue;
+          (event.completedAt < current.enabledAt && (onlyNew || event.nativeUnread !== true))) continue;
       const scope = [target.account,target.sessionId,event.connectionId,event.threadId];
-      if (find.get(...scope,event.turnId)) continue;
+      const receipt = find.get(...scope,event.turnId);
+      if (receipt?.seen || (onlyNew && receipt)) continue;
       const key = JSON.stringify([event.connectionId,event.threadId]);
       if (!positions.has(key)) positions.set(key,this.readPosition(...scope));
-      if (!coveredByRead(positions.get(key),event)) return true;
+      if (!coveredByRead(positions.get(key),event)) yield event;
     }
-    return false;
+  }
+
+  hasFreshCompletion(target, events) {
+    return !this.completionCandidates(target,events,true).next().done;
   }
 
   enqueueCompletionDigest(target, items, freshKeys, format, scene = this.defaultScene(), actionable = true) {
@@ -445,6 +537,23 @@ export class Store {
     return Boolean(id);
   }
 
+  recordReportedCompletion(account, sessionId, event) {
+    if (!validCompletion(event)) return;
+    // The office accepted the final answer. It may still be unread, so retain
+    // it in future digests without letting it trigger another notification.
+    const cancel = this.db.prepare(`UPDATE completion_receipts SET deliveryId=NULL
+      WHERE account=? AND sessionId=? AND connectionId=? AND threadId=? AND turnId=?
+      AND (connectionId=? OR completedAt IS NULL OR ? IS NULL OR completedAt=?)
+      AND deliveryId IN (SELECT id FROM completion_actions WHERE phase='sending' AND issued=0)`);
+    let canceled = 0;
+    for (const connectionId of [event.connectionId,...(event.equivalentConnectionIds || [])]) {
+      this.claimCompletion(account,sessionId,{...event,connectionId});
+      canceled += cancel.run(account,sessionId,connectionId,event.threadId,event.turnId,
+        event.connectionId,event.completedAt ?? null,event.completedAt ?? null).changes;
+    }
+    if (canceled) this.cancelReadDeliveries(account,sessionId);
+  }
+
   markCompletionSeen(account, sessionId, event) {
     return this.transaction(() => this.recordSeenCompletion(account, sessionId, event));
   }
@@ -493,7 +602,8 @@ export class Store {
 
   enqueue(account, sessionId, text, expectedCompletionId) {
     return this.transaction(() => {
-      const activeId = this.db.prepare("SELECT id FROM completion_actions WHERE account=? AND sessionId=? AND phase='active'").get(account,sessionId)?.id ?? null;
+      const activeId = this.unconfirmedCompletion(account,sessionId) ??
+        this.db.prepare("SELECT id FROM completion_actions WHERE account=? AND sessionId=? AND phase='active'").get(account,sessionId)?.id ?? null;
       if (expectedCompletionId !== undefined && expectedCompletionId !== activeId) return false;
       this.db.prepare('INSERT INTO inbox(account,sessionId,text,completionActionId) VALUES(?,?,?,?)').run(account,sessionId,text,activeId);
       if (account === SIMULATOR_ACCOUNT) this.recordSimulatorMessage(sessionId, 'user', text);
@@ -552,16 +662,34 @@ export class Store {
 
   listCreatedThreads(connectionId, threadIds) {
     if (threadIds) {
-      return this.db.prepare('SELECT metadata FROM created_threads WHERE connectionId=? AND threadId IN (SELECT value FROM json_each(?))')
+      return this.db.prepare('SELECT metadata FROM created_threads WHERE connectionId=? AND indexed=0 AND threadId IN (SELECT value FROM json_each(?))')
         .all(connectionId, JSON.stringify(threadIds)).map(row => JSON.parse(row.metadata));
     }
-    return this.db.prepare('SELECT metadata FROM created_threads WHERE connectionId=?')
+    return this.db.prepare('SELECT metadata FROM created_threads WHERE connectionId=? AND indexed=0')
       .all(connectionId).map(row => JSON.parse(row.metadata));
   }
 
   rememberCreatedThread(connectionId, thread) {
     this.db.prepare('INSERT OR REPLACE INTO created_threads(connectionId,threadId,metadata) VALUES(?,?,?)')
       .run(connectionId, thread.id, JSON.stringify(thread));
+  }
+
+  indexCreatedThreads(connectionId, threadIds) {
+    if (threadIds.length) this.db.prepare(`UPDATE created_threads SET indexed=1 WHERE connectionId=? AND indexed=0
+      AND threadId IN (SELECT value FROM json_each(?))`).run(connectionId, JSON.stringify(threadIds));
+  }
+
+  createdMemberships(connectionId, visibleIds) {
+    if (!visibleIds.length) return [];
+    return this.db.prepare(`SELECT threadId AS id, json_extract(metadata,'$.projectId') AS projectId,
+      json_extract(metadata,'$.standalone') AS standalone, json_extract(metadata,'$.cwd') AS cwd
+      FROM created_threads WHERE connectionId=? AND threadId IN (SELECT value FROM json_each(?))`)
+      .all(connectionId, JSON.stringify(visibleIds));
+  }
+
+  forgetIndexedMemberships(connectionId, threadIds) {
+    if (threadIds.length) this.db.prepare(`DELETE FROM created_threads WHERE connectionId=? AND indexed=1
+      AND threadId IN (SELECT value FROM json_each(?))`).run(connectionId, JSON.stringify(threadIds));
   }
 
   explicitDefaultTitleIds(connectionId) {
@@ -582,7 +710,7 @@ export class Store {
   }
 
   forgetCreatedThread(connectionId, threadId) {
-    this.db.prepare('DELETE FROM created_threads WHERE connectionId=? AND threadId=?').run(connectionId, threadId);
+    this.db.prepare('DELETE FROM created_threads WHERE connectionId=? AND threadId=? AND indexed=0').run(connectionId, threadId);
   }
 
   startJob(id) {
@@ -607,15 +735,15 @@ export class Store {
     });
   }
 
-  addReply(job, text, scene, completionId = null, readTurn = null) {
+  addReply(job, text, scene, completionId = null, readTurn = null, reportedTurn = null) {
     const position = validCompletion(readTurn) ? JSON.stringify(readTurn) : null;
     if (job.account === SIMULATOR_ACCOUNT) {
       const displayScene = scene ?? this.defaultScene();
       const active = !completionId && this.activeCompletion(job.account,job.sessionId);
       this.recordSimulatorMessage(job.sessionId, 'assistant', active ? withCompletionChoices(text,active,displayScene) : text, displayScene, position);
     } else {
-      this.db.prepare('INSERT INTO outbox(account,sessionId,text,completionId,readTurn) VALUES(?,?,?,?,?)')
-        .run(job.account, job.sessionId, text, completionId, position);
+      this.db.prepare('INSERT INTO outbox(account,sessionId,text,completionId,readTurn,reportedTurn) VALUES(?,?,?,?,?,?)')
+        .run(job.account, job.sessionId, text, completionId, position, validCompletion(reportedTurn) ? JSON.stringify(reportedTurn) : null);
     }
   }
 
@@ -637,7 +765,7 @@ export class Store {
       this.saveSession(job, state);
       for (const reply of replies) {
         if (typeof reply === 'string') this.addReply(job, reply);
-        else this.addReply(job, reply.text, reply.scene, null, reply.readTurn);
+        else this.addReply(job, reply.text, reply.scene, null, reply.readTurn, reply.reportedTurn);
       }
       this.db.prepare('DELETE FROM inbox WHERE id=?').run(job.id);
       return true;
@@ -645,6 +773,8 @@ export class Store {
   }
 
   recover(formatReply = (body) => body) {
+    // A crash between POST and the local receipt leaves the current part ambiguous.
+    for (const row of this.db.prepare('SELECT id FROM outbox WHERE noticeSending=1').all()) this.holdNotice(row);
     // A turn might already have reached Codex before the process stopped.
     for (const job of this.db.prepare('SELECT * FROM inbox WHERE running<>0 ORDER BY id').all()) {
       const state = this.session(job.account, job.sessionId);
@@ -653,28 +783,45 @@ export class Store {
   }
 
   dueReplies(account, limit) {
-    const rows = this.db.prepare(`SELECT o.* FROM outbox o WHERE account=? AND nextTry BETWEEN 0 AND ? AND
+    return this.db.prepare(`SELECT o.* FROM outbox o WHERE account=? AND noticeSending=0 AND nextTry BETWEEN 0 AND ? AND
       NOT EXISTS(SELECT 1 FROM outbox p WHERE p.account=o.account AND p.sessionId=o.sessionId AND p.id<o.id AND p.nextTry>=0)
       ORDER BY id LIMIT ?`).all(account, Date.now(), limit);
-    const ids = rows.filter(row=>row.completionId).map(row=>row.completionId);
-    if (ids.length) this.db.prepare('UPDATE completion_actions SET issued=1 WHERE issued=0 AND id IN (SELECT value FROM json_each(?))')
-      .run(JSON.stringify(ids));
-    return rows;
+  }
+
+  beginNotice(reply) {
+    return this.transaction(() => {
+      // All triggers might have been read while a previous, refused attempt
+      // was still in flight. Withdraw them before issuing a retry or a split.
+      this.cancelReadDeliveries(reply.account,reply.sessionId);
+      const result = this.db.prepare(`UPDATE outbox SET noticeSending=1 WHERE id=? AND completionId=? AND text=?
+        AND remainder=? AND noticeSending=0 AND nextTry BETWEEN 0 AND ?`)
+        .run(reply.id,reply.completionId,reply.text,reply.remainder,Date.now());
+      if (!result.changes) return false;
+      this.db.prepare('UPDATE completion_actions SET issued=1 WHERE id=? AND issued=0').run(reply.completionId);
+      return true;
+    });
+  }
+
+  holdNotice({id}) {
+    // Keep the content and its original numbered choices for explicit recovery.
+    // This row no longer blocks subsequent office messages or becomes due again.
+    this.db.prepare('UPDATE outbox SET noticeSending=0,nextTry=-2 WHERE id=? AND noticeSending=1').run(id);
   }
 
   replaceParts(id, parts) {
-    this.db.prepare('UPDATE outbox SET text=?, remainder=?, attempts=0,nextTry=0 WHERE id=?')
+    this.db.prepare('UPDATE outbox SET text=?, remainder=?, attempts=0,nextTry=0,noticeSending=0 WHERE id=?')
       .run(parts[0], JSON.stringify(parts.slice(1)), id);
   }
 
   delivered(reply) {
     const rest = JSON.parse(reply.remainder);
     if (rest.length) this.replaceParts(reply.id, rest);
-    else if (!reply.readTurn && !reply.completionId) this.db.prepare('DELETE FROM outbox WHERE id=?').run(reply.id);
+    else if (!reply.readTurn && !reply.reportedTurn && !reply.completionId) this.db.prepare('DELETE FROM outbox WHERE id=?').run(reply.id);
     else this.transaction(() => {
       const removed = this.db.prepare('DELETE FROM outbox WHERE id=?').run(reply.id);
       if (!removed.changes) return;
       if (reply.readTurn) this.recordSeenCompletion(reply.account, reply.sessionId, JSON.parse(reply.readTurn));
+      if (reply.reportedTurn) this.recordReportedCompletion(reply.account, reply.sessionId, JSON.parse(reply.reportedTurn));
       if (reply.completionId) this.activateCompletion(reply.account,reply.sessionId,reply.completionId);
     });
   }
@@ -682,14 +829,14 @@ export class Store {
   rejectReply(reply) {
     // Retain rejected content locally while allowing later replies to proceed.
     this.transaction(() => {
-      this.db.prepare('UPDATE outbox SET nextTry=-1 WHERE id=?').run(reply.id);
+      this.db.prepare('UPDATE outbox SET nextTry=-1,noticeSending=0 WHERE id=?').run(reply.id);
       if (reply.completionId) this.db.prepare("DELETE FROM completion_actions WHERE id=? AND phase='sending'").run(reply.completionId);
     });
   }
 
   retry({ id, attempts }) {
     const delay = Math.min(300_000, 1000 * 2 ** Math.min(attempts, 9));
-    this.db.prepare('UPDATE outbox SET attempts=attempts+1,nextTry=? WHERE id=?').run(Date.now() + delay, id);
+    this.db.prepare('UPDATE outbox SET attempts=attempts+1,nextTry=?,noticeSending=0 WHERE id=?').run(Date.now() + delay, id);
   }
 
   close() {

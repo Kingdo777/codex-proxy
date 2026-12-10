@@ -4,6 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { OfficeWorker } from '../src/office.mjs';
+import { CodexClient } from '../src/codex.mjs';
 import { Store, SIMULATOR_ACCOUNT } from '../src/store.mjs';
 
 const start = 1_800_000_000_000;
@@ -100,6 +101,73 @@ test('only fresh results trigger a digest, which includes older unread chats and
   assert.equal(inbox('chat').length,2);
 });
 
+function withNativeItems(view, read) {
+  const client = new CodexClient();
+  client.connect = async () => {};
+  client.rpc = async (method, {turnId}) => {
+    assert.equal(method, 'thread/items/list');
+    return {data:(await read(turnId)).map(item=>({turnId,item})),nextCursor:null};
+  };
+  view.confirmCompletionOutput = (events, options)=>client.confirmCompletionOutput(events, options);
+}
+
+test('only a real new answer triggers an inventory, and old silent work is excluded from that digest',async t=>{
+  const local = host('local','Work',[
+    event('Maintenance','compact',3),event('Old tool only','tools',-1),
+  ]);
+  const {worker,store,enable,inbox} = await setup(t,[local]);
+  enable(SIMULATOR_ACCOUNT,'a'); enable(SIMULATOR_ACCOUNT,'b');
+  const calls=[];
+  withNativeItems(local,id=>{
+    calls.push(id);
+    return [({compact:{type:'contextCompaction'},tools:{type:'commandExecution'},answer:{type:'agentMessage',text:'done'}})[id]];
+  });
+  await worker.scanCompletions(start+5*minute);
+  await worker.scanCompletions(start+6*minute);
+  assert.deepEqual(calls,['compact']);
+  assert.equal(store.completionScanTime(local.id),start+6*minute);
+  assert.equal(local.windows.some(([since])=>since===0),false);
+  assert.deepEqual(inbox('a'),[]);
+  local.events.push(event('Visible answer','answer',7));
+  await worker.scanCompletions(start+8*minute);
+  assert.deepEqual(calls,['compact','answer','tools']);
+  for(const room of ['a','b']) {
+    assert.equal(inbox(room).length,1);
+    assert.match(inbox(room)[0].text,/Visible answer/);
+    assert.doesNotMatch(inbox(room)[0].text,/Maintenance|Old tool only/);
+  }
+  // Replacing the native client clears its body-check cache, as after a restart.
+  // The compact turn is checked again, while the reported answer needs no RPC.
+  withNativeItems(local,id=>{calls.push(id);return [];});
+  await worker.scanCompletions(start+9*minute);
+  await worker.scanCompletions(start+10*minute);
+  assert.deepEqual(calls,['compact','answer','tools','compact']);
+  assert.equal(inbox('a').length,1);
+  assert.equal(local.windows.filter(([since])=>since===0).length,1);
+});
+
+test('a failed body check retains the host checkpoint and a temporarily empty saved turn is rechecked on overlap',async t=>{
+  const local=host('local','Work',[event('Recovered answer','t',3)]);
+  const {worker,store,enable,inbox}=await setup(t,[local]);
+  enable(SIMULATOR_ACCOUNT,'room');
+  let reads=0;
+  withNativeItems(local,()=>{
+    reads++;
+    if(reads===1) throw new Error('temporarily unavailable');
+    if(reads===2) return [];
+    return [{type:'agentMessage',text:'saved'}];
+  });
+  await worker.scanCompletions(start+5*minute);
+  assert.equal(store.completionScanTime(local.id),null);
+  await worker.scanCompletions(start+6*minute);
+  assert.equal(store.completionScanTime(local.id),start+6*minute);
+  assert.deepEqual(inbox('room'),[]);
+  await worker.scanCompletions(start+7*minute);
+  assert.equal(inbox('room').length,1);
+  assert.match(inbox('room')[0].text,/Recovered answer/);
+  assert.equal(reads,3);
+});
+
 test('a fallback read belongs to the viewing account and session; real office reminders use the existing outbox', async t => {
   const current = event('Review','same',4,{nativeUnread:null,projectId:null,cwd:'/work/part'});
   const local = host('local','Local project',[current]);
@@ -154,6 +222,56 @@ test('a disconnected host catches up from its own successful checkpoint while th
   assert.equal(inbox('chat').length,2);
   assert.match(inbox('chat')[1].text,/Offline task finished/);
   assert.equal(store.completionScanTime('ssh:remote'),start+25*minute);
+});
+
+test('an explicitly equivalent SSH route reuses previously reported and viewed turns without hiding an independent host', async t => {
+  const rows=[event('Report','shared',4,{nativeUnread:null})];
+  const old=host('desktop-alias','Demo',rows), manual=host('named-ssh','Demo',rows);
+  const separate=host('different-ssh','Independent',[]);
+  const {worker,store,enable,inbox}=await setup(t,[old,manual,separate]);
+  let stage=0;
+  worker.codex.listConnections=({includeAliases=false}={})=>{
+    const owners=stage===0 ? [old] : [manual,separate];
+    const list=owners.map(h=>({id:h.id,name:h.name,revision:1}));
+    if (stage===1 && includeAliases) list.push({id:old.id,name:old.name,canonicalId:manual.id,revision:1});
+    return list;
+  };
+  enable(SIMULATOR_ACCOUNT,'room');
+  await worker.scanCompletions(start+5*minute);
+  assert.equal(inbox('room').length,1);
+  enable(SIMULATOR_ACCOUNT,'other-room');
+  stage=1;
+  await worker.scanCompletions(start+6*minute);
+  assert.equal(inbox('room').length,1,'changing only the enumerated route must not announce the same native turn twice');
+  assert.equal(inbox('other-room').length,1,'a different recipient has its own report history');
+  assert.equal(old.windows.length,2,'only the canonical host should be scanned after the alias is hidden');
+  rows.push(event('Viewed via old route','viewed',6,{nativeUnread:null}));
+  store.markCompletionSeen(SIMULATOR_ACCOUNT,'room',{connectionId:old.id,...rows[1]});
+  separate.events.push({...rows[0],title:'Other host'});
+  await worker.scanCompletions(start+7*minute);
+  assert.equal(inbox('room').length,2);
+  assert.match(inbox('room')[1].text,/Independent/);
+  assert.match(inbox('room')[1].text,/Report/);
+  assert.doesNotMatch(inbox('room')[1].text,/Viewed via old route/);
+  stage=2;
+  await worker.scanCompletions(start+8*minute);
+  assert.equal(inbox('room').length,2,'removing a redundant route leaves confirmed canonical receipts intact');
+});
+
+test('an SSH alias that changes targets while a scan is running cannot contribute the previous host’s receipts', async t => {
+  const item=event('Current result','t',4);
+  const manual=host('manual','Current',[item]);
+  const {worker,store,enable,inbox}=await setup(t,[manual]);
+  enable(SIMULATOR_ACCOUNT,'room');
+  store.markCompletionSeen(SIMULATOR_ACCOUNT,'room',{...item,connectionId:'old-route'});
+  const started=Promise.withResolvers(), proceed=Promise.withResolvers();
+  let changed=false;
+  worker.codex.listConnections=()=>[{id:manual.id,name:'Current',revision:1},
+    {id:'old-route',canonicalId:changed?'elsewhere':manual.id,revision:changed?2:1}];
+  manual.scanCompletedTurns=async()=>{started.resolve(); await proceed.promise;return [item];};
+  const scanning=worker.scanCompletions(start+5*minute);
+  await started.promise; changed=true; proceed.resolve();await scanning;
+  assert.equal(inbox('room').length,1);
 });
 
 test('disabling and re-enabling mid-scan cannot deliver results to the replacement subscription', async t => {

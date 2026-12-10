@@ -184,7 +184,8 @@ test('simulator shortcut state follows the actionable reminder in either scene a
   const pc=await controls(), first=pc.completionAction.id;
   assert.equal(pc.scene,'pc');
   assert.ok(Number.isSafeInteger(first) && first>0);
-  env.app.store.addReply(selection,'后台对话已结束','pc');
+  env.app.store.addReply(selection,'后台对话已结束\n\n---\n\n**可输入 · 对话交互**\n\n| 输入 | 操作 |','pc');
+  assert.equal((await controls()).messages.at(-1).text,'后台对话已结束');
   const dto=item=>({title:item.title,projectName:item.projectName,host:item.host,connectionId:item.connectionId});
   assert.deepEqual(pc.completionAction,{id:first,items:[dto(items[0])]});
   assert.deepEqual((await controls()).completionAction,pc.completionAction);
@@ -207,11 +208,21 @@ test('simulator shortcut state follows the actionable reminder in either scene a
   assert.equal((await sendAction('2',second)).status,409);
   assert.deepEqual(latestAction.items.map(i=>i.title).sort(),items.slice(1).map(i=>i.title).sort());
   assert.deepEqual((await controls()).completionAction,latestAction);
+  assert.equal((await sendAction('?')).status,202);
+  const replay=await waitFor(async()=>{
+    const page=await controls();
+    return !page.pending && page.messages.at(-1)?.text.startsWith('**当前未读对话**') && page;
+  },'neutral mobile unread list');
+  assert.deepEqual(replay.completionAction,latestAction);
+  assert.doesNotMatch(replay.messages.at(-1).text,/有新对话已完成/);
+  for (const [index,item] of latestAction.items.entries()) {
+    assert.ok(replay.messages.at(-1).text.includes('`'+(index+1)+'` '+item.title));
+  }
   assert.equal((await sendAction('3',latest)).status,202);
   const opened=await waitFor(async()=>{const page=await controls(); return !page.pending && !page.completionAction && page;}, 'view action to open detail');
   assert.ok(opened.messages.at(-1).text.includes('测试正文 · '+latestAction.items[2].title));
   assert.ok(opened.menu.actions.some(a=>a.label==='继续对话'));
-  assert.deepEqual(opened.messages.filter(m=>m.role==='user').map(m=>m.text),['2','3']);
+  assert.deepEqual(opened.messages.filter(m=>m.role==='user').map(m=>m.text),['2','?','3']);
 });
 
 async function send(url, sessionId, text) {

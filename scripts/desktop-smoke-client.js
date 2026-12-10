@@ -65,12 +65,17 @@
         report('updated-version'); setPhase('done');
       }
     } else if (location.pathname==='/workbench' && phase==='workbench') {
-      const project='[data-wb-project="project:desktop-smoke"]', thread='[data-wb-thread="smoke-chat"]';
+      const host='[data-wb-host="ssh:smoke"]';
+      const project='[data-connection-id="ssh:smoke"][data-wb-project="project:desktop-smoke"]';
+      const thread='[data-connection-id="ssh:smoke"][data-project-id="project:desktop-smoke"][data-wb-thread="smoke-chat"]';
+      await wait(()=>document.querySelector(host));
+      if (document.querySelector(host).getAttribute('aria-expanded')!=='true') click(host);
       await wait(()=>document.querySelector(project));
-      click(project);
+      if (document.querySelector(project).getAttribute('aria-expanded')!=='true') click(project);
       await wait(()=>document.querySelector(thread));
       click(thread);
-      await wait(()=>document.querySelector('#wb-input') && !document.querySelector('#wb-input').disabled);
+      await wait(()=>document.querySelector(thread)?.getAttribute('aria-current')==='page' &&
+        document.querySelector('#wb-input') && !document.querySelector('#wb-input').disabled);
       const input=document.querySelector('#wb-input');
       input.value='验证客户端发送';
       input.dispatchEvent(new Event('input',{bubbles:true}));

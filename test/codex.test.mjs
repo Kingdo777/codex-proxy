@@ -33,6 +33,44 @@ function fixture(handle, serverInfo = {}) {
   return { client: new CodexClient({ endpoint: null, spawnProcess: () => child }), child, requests };
 }
 
+test('model changes resume a dormant thread and release only the subscription used for the change', async t => {
+  let loaded = false;
+  const {client,requests} = fixture((msg,send) => {
+    if (msg.method === 'thread/settings/update' && !loaded) {
+      return send({id:msg.id,error:{code:-32600,message:'thread not found: chat'}});
+    }
+    if (msg.method === 'thread/resume') {
+      loaded = true;
+      return send({id:msg.id,result:{thread:{id:'chat',status:{type:'idle'}}}});
+    }
+    assert.equal(msg.method,'thread/settings/update');
+    assert.deepEqual(msg.params,{threadId:'chat',model:'chosen'});
+    send({id:msg.id,result:{}});
+  });
+  t.after(() => client.close());
+  assert.deepEqual(await client.setModel('chat','chosen'),{currentModel:'chosen'});
+  await client.setModel('chat','chosen');
+  assert.deepEqual(requests.slice(2).map(r=>r.method),[
+    'thread/settings/update','thread/resume','thread/settings/update','thread/unsubscribe','thread/settings/update',
+  ]);
+});
+
+test('skills are discovered on the selected host for the conversation directory with exact native paths', async t => {
+  const {client} = fixture((msg,send) => {
+    assert.equal(msg.method,'skills/list');
+    assert.deepEqual(msg.params,{cwds:['C:/project']});
+    const skill = {enabled:true,name:'check',path:'local-one',description:'long',interface:{shortDescription:'short'}};
+    send({id:msg.id,result:{data:[
+      {cwd:'C:/other',skills:[{...skill,path:'foreign'}]},
+      {cwd:'c:\\project',skills:[skill,{...skill,path:'disabled',enabled:false},{...skill,path:'local-two'}]},
+    ]}});
+  });
+  t.after(() => client.close());
+  assert.deepEqual(await client.listSkills('C:/project'),[
+    {name:'check',path:'local-one',description:'short'}, {name:'check',path:'local-two',description:'short'},
+  ]);
+});
+
 test('turn continuation isolates results, forwards progress, declines approvals, and releases the thread', async () => {
   const progress = [];
   const completions = [];
@@ -338,15 +376,21 @@ test('steering during startup targets the accepted turn, and the live draft is s
     if (msg.method === 'turn/steer') send({ id: msg.id, result: { turnId } });
   });
   try {
-    const result = client.sendTurn('selected', 'first prompt');
+    const skills = [{name:'review',path:'/project/.agents/skills/review/SKILL.md'}];
+    const result = client.sendTurn('selected', 'first prompt', {skills});
     assert.equal(client.hasActiveTurn('selected'), true);
-    const steer = client.steerTurn('selected', 'more information');
+    const steer = client.steerTurn('selected', 'more information', undefined, {skills});
     await staged.promise;
+    assert.deepEqual(requests.find(r => r.method === 'turn/start').params.input, [
+      {type:'text',text:'first prompt',text_elements:[]}, {type:'skill',...skills[0]},
+    ]);
     assert.equal(requests.some(r => r.method === 'turn/steer'), false);
     respondStart();
     assert.deepEqual(await steer, { turnId: 'accepted-turn' });
     assert.deepEqual(requests.find(r => r.method === 'turn/steer').params, {
-      threadId: 'selected', expectedTurnId: 'accepted-turn', input: [{ type: 'text', text: 'more information', text_elements: [] }],
+      threadId: 'selected', expectedTurnId: 'accepted-turn', input: [
+        { type: 'text', text: 'more information', text_elements: [] }, {type:'skill',...skills[0]},
+      ],
     });
     await assert.rejects(client.steerTurn('selected', 'stale', 'old-turn'), /原来的轮次/);
     const [turn] = (await client.getThread('selected')).turns;
@@ -719,30 +763,37 @@ test('history can establish compact completion without notifications and cannot 
   } finally {client.close();}
 });
 
-test('only verified empty proxy chats survive cache recovery; an unavailable host can be retried', async () => {
-  const candidates = ['empty','legacy','archived','deleted','background','started','other','wrong-id'].map(id => ({id,projectId:'desktop-root'}));
+test('proxy-created chats remain visible across first-turn indexing, using native identity and current membership', async () => {
+  const candidates = ['empty','legacy','archived','deleted','background','started','moved','other','wrong-id'].map(id =>
+    ({id,projectId:'desktop-root',cwd:'/actual'}));
   let offline = false;
   const {client,requests} = fixture((msg,send) => {
     const reply = result => send({id:msg.id,result});
     const error = message => send({id:msg.id,error:{code:-32600,message}});
     const id = msg.params.threadId;
-    if (msg.method === 'thread/list') return reply({data:[{id:'archived'}]});
+    if (msg.method === 'thread/list') return reply({data:msg.params.archived ? [{id:'archived'}] : []});
     if (msg.method === 'thread/turns/list') {
       assert.equal(msg.params.itemsView,'notLoaded');
-      return reply({data:id === 'started' ? [{id:'a'}] : []});
+      return reply({data:id === 'started' ? [{id:'first-turn',status:'inProgress'}] : []});
     }
     assert.equal(msg.method,'thread/read');
     if (offline) return error('temporary storage failure');
     if (id === 'deleted') return error('thread not loaded: deleted');
     return reply({ thread:{
-      id:id === 'wrong-id' ? 'different' : id, name:'现有空对话', cwd:'/actual',
+      id:id === 'wrong-id' ? 'different' : id, name:'已核实的对话', cwd:id === 'moved' ? '/different/project' : '/actual',
       threadSource:id === 'other' ? null : 'codex-proxy', source:id === 'background' ? {subAgent:'review'} : 'vscode',
       historyMode:id === 'legacy' ? 'rollout' : 'paginated', turns:[], projectId:id === 'legacy' ? 'native' : null,
     }});
   });
   try {
+    assert.deepEqual(await client.listThreads({includeTurnStatus:false,includedThreadIds:['started']}),[]);
+    const fast = await client.visibleCreatedThreads(candidates,{includeTurnStatus:false});
+    assert.ok(fast.some(t=>t.id === 'started'));
+    assert.ok(!requests.some(m=>m.method === 'thread/turns/list' || m.params?.includeTurns));
     const recovered = await client.visibleCreatedThreads(candidates);
-    assert.deepEqual(recovered.map(t=>[t.id,t.projectId,t.cwd]),[['empty','desktop-root','/actual'],['legacy','native','/actual']]);
+    assert.deepEqual(recovered.map(t=>[t.id,t.projectId,t.lastTurnStatus]),[
+      ['empty',null,'empty'],['legacy','native','empty'],['started',null,'inProgress'],['moved',null,'empty'],
+    ]);
     assert.ok(!requests.some(m=>m.method === 'thread/read' && m.params.threadId === 'archived'));
     offline = true;
     await assert.rejects(client.visibleCreatedThreads(candidates),/temporary storage failure/);

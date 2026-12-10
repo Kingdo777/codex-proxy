@@ -23,6 +23,7 @@ const files = new Map([
   ['/simulator.css', ['simulator.css', 'text/css']],
   ['/workbench.js', ['workbench.js', 'text/javascript']],
   ['/workbench-render.js', ['workbench-render.js', 'text/javascript']],
+  ['/workbench-tools.js', ['workbench-tools.js', 'text/javascript']],
   ['/workbench.css', ['workbench.css', 'text/css']],
   ['/styles.css', ['styles.css', 'text/css']]
 ]);
@@ -154,8 +155,8 @@ export async function overview(codex) {
   return { connected: true, projects, projectCount, ...(codex.isShared && { sharedRuntime: codex.isShared() }) };
 }
 
-function hosts(codex) {
-  return codex.listConnections?.() ?? [{ id: 'local', name: '本机 Codex' }];
+function hosts(codex,options) {
+  return codex.listConnections?.(options) ?? [{ id: 'local', name: '本机 Codex' }];
 }
 
 async function hostOverview(codex, host) {
@@ -280,7 +281,7 @@ export function adminServer({ store, codex, callbackOrigin, worker, updater, wor
     if (path === '/api/overview') {
       only(req, res, 'GET');
       const id = new URL(req.url, 'http://localhost').searchParams.get('connection');
-      const connections = hosts(codex);
+      const connections = hosts(codex,{includeAliases:id !== null});
       if (id !== null) {
         const selected = connections.find(h => h.id === id);
         if (!selected) throw new HttpError(404, '连接已移除，请刷新主机列表。');
@@ -299,7 +300,7 @@ export function adminServer({ store, codex, callbackOrigin, worker, updater, wor
           threadIds.some(id => typeof id !== 'string' || !id.trim() || id.length > 256)) {
         throw new HttpError(400, '请选择 1 至 32 条对话。');
       }
-      const host = hosts(codex).find(h => h.id === connectionId);
+      const host = hosts(codex,{includeAliases:true}).find(h => h.id === connectionId);
       if (!host) throw new HttpError(404, '连接已移除，请刷新工作台。');
       if (host.unavailableReason) throw new HttpError(503, host.unavailableReason);
       const ids = new Set(threadIds);

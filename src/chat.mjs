@@ -1,5 +1,5 @@
 import { closeCodeFence, completedReadPosition, contextDetails, loadRecentChats, loadWorkspace, markdownLabel, projectStatus, readHistory, statusOf, threadHeading, threadStatus, titleOf } from './chat-data.mjs';
-import { formatCompletionDigest } from './completion-menu.mjs';
+import { formatCurrentCompletions } from './completion-menu.mjs';
 export { loadWorkspace } from './chat-data.mjs';
 
 const PAGE_SIZE = 8;
@@ -179,13 +179,14 @@ export function withMenu(body, state, defaultScene = 'pc', { showShortcuts = fal
 // invalidate it; a subsequent incoming message starts with a fresh catalogue.
 function menuRequest(connections, state, defaultScene) {
   const catalogs = new Map();
-  const hosts = connections.listConnections?.() || [{ id: 'local', name: '本机' }];
+  const routes = connections.listConnections?.({includeAliases:true}) || [{ id: 'local', name: '本机' }];
+  const hosts = routes.filter(host=>!host.canonicalId);
   const forConnection = id => connections.forConnection ? connections.forConnection(id) : connections;
   return {
     defaultScene,
     get scene() { return effectiveScene(state, defaultScene); },
     forConnection,
-    listConnections: () => hosts,
+    listConnections: options => options?.includeAliases ? routes : hosts,
     workspace(frame, refresh = false) {
       const id = frame.connectionId;
       if (refresh || !catalogs.has(id)) catalogs.set(id, loadWorkspace(forConnection(id)));
@@ -345,7 +346,7 @@ async function describe(codex, state, f) {
         return '**' + (mobile ? '' : location(f) + ' · ') + '无法读取项目**\n\n' + markdownLabel(error.message);
       }
       if (creating) projects = projects.filter(p => p.canCreateThread && p.roots.some(Boolean));
-      const hostKind = codex.listConnections().find(host => host.id === f.connectionId)?.kind;
+      const hostKind = codex.listConnections({includeAliases:true}).find(host => host.id === f.connectionId)?.kind;
       const pages = paginate(f, projects.map(project => projectChoice(project, f, hostKind)));
       if (creating) f.options.push(option('path', '创建项目'));
       if (f.connectionId === 'local') f.options.push(option('remote', '选择远程项目'));
@@ -356,7 +357,7 @@ async function describe(codex, state, f) {
       f.heading = '项目对话';
       const project = (await codex.workspace(f)).find(p => p.key === f.project.key);
       if (!project) throw new Error('这个项目已移除，请返回项目列表。');
-      const hostKind = codex.listConnections().find(host => host.id === f.connectionId)?.kind;
+      const hostKind = codex.listConnections({includeAliases:true}).find(host => host.id === f.connectionId)?.kind;
       const pages = paginate(f, project.threads.map(t => threadChoice('thread', t, f.connectionId, f.host, hostKind)));
       const choices = f.options.filter(o => o.action === 'thread');
       const start = (f.page - 1) * PAGE_SIZE;
@@ -380,7 +381,7 @@ async function describe(codex, state, f) {
       const project = (await codex.workspace(f)).find(p => p.key === f.project.key);
       if (!project) throw new Error('这个项目已移除，请返回项目列表。');
       const { body, entries } = await projectStatus(client(), project);
-      const kind = codex.listConnections().find(host => host.id === f.connectionId)?.kind;
+      const kind = codex.listConnections({includeAliases:true}).find(host => host.id === f.connectionId)?.kind;
       for (const {thread, status, progress} of entries) {
         const choice = threadChoice('thread', thread, f.connectionId, f.host, kind, status);
         choice.cells.push(progress);
@@ -464,7 +465,7 @@ function originalMenuNotice(state, message) {
 
 async function openCompletion(connections, state, action, defaultScene) {
   const codex = menuRequest(connections, state, defaultScene);
-  const host = codex.listConnections().find(h => h.id === action.connectionId);
+  const host = codex.listConnections({includeAliases:true}).find(h => h.id === action.connectionId);
   if (!host || host.unavailableReason || !action.threadId) return null;
   const revision = host.revision;
   const client = codex.forConnection(host.id);
@@ -480,7 +481,7 @@ async function openCompletion(connections, state, action, defaultScene) {
   const reply = await open({...codex, forConnection:() => client}, state, 'detail', {completionDetail:true, mode:'view', connectionId:host.id,
     host:host.name, project, thread:{id:action.threadId, title:action.title}});
   // Revisions identify a live connection only for this process and lookup.
-  const hosts = await (connections.listConnections?.() ?? codex.listConnections());
+  const hosts = await (connections.listConnections?.({includeAliases:true}) ?? codex.listConnections({includeAliases:true}));
   if (!hosts.some(h => h.id === action.connectionId && h.revision === revision && !h.unavailableReason)) return null;
   return reply;
 }
@@ -496,7 +497,7 @@ async function refreshAfterCreate(codex, state, frame, createdThread) {
     fresh.body = '**' + markdownLabel(frame.project.name) + ' · 对话**\n\n暂时无法刷新列表，可以再次刷新。';
   }
   if (createdThread && !fresh.options.some(o => o.action === 'thread' && o.value.id === createdThread.id)) {
-    const hostKind = codex.listConnections().find(host => host.id === fresh.connectionId)?.kind;
+    const hostKind = codex.listConnections({includeAliases:true}).find(host => host.id === fresh.connectionId)?.kind;
     fresh.options.unshift(threadChoice('thread', createdThread, fresh.connectionId, fresh.host, hostKind));
     fresh.body = '**' + markdownLabel(frame.project.name) + ' · 对话**\n\n请选择对话。';
   }
@@ -574,7 +575,7 @@ async function reconcileMenu(codex, state) {
     codex.restoredCompletionOrigin = true;
     return originalMenuNotice(state, '提醒中的连接、项目或对话已不可用。');
   };
-  const hosts = codex.listConnections();
+  const hosts = codex.listConnections({includeAliases:true});
   if (f.connectionId !== 'local' && !hosts.some(host => host.id === f.connectionId)) {
     if (completionRoot > 0) return restoreCompletionOrigin();
     while (state.stack.length > 1 && top(state).connectionId !== 'local') state.stack.pop();
@@ -586,7 +587,7 @@ async function reconcileMenu(codex, state) {
     return '原连接已不在 Codex 的远程连接列表中，请重新选择。\n\n' + body;
   }
   if (f.screen === 'remote') {
-    const count = hosts.filter(host => host.id !== 'local').length;
+    const count = codex.listConnections().filter(host => host.id !== 'local').length;
     const page = Math.min(f.page, Math.max(1, Math.ceil(count / PAGE_SIZE)));
     const next = { ...f, page, options: [] };
     next.body = await describe(codex, state, next);
@@ -679,7 +680,7 @@ async function act(codex, state, choice) {
     case 'projects': return open(codex, state, 'projects', { project: null, thread: null });
     case 'project': return f.mode === 'create' ? startProjectChat(codex, state, value) : open(codex, state, 'threads', { project:value, thread:null });
     case 'recentThread': {
-      if (!codex.listConnections().some(h => h.id === value.connectionId) ||
+      if (!codex.listConnections({includeAliases:true}).some(h => h.id === value.connectionId) ||
           !await visibleThread(codex.forConnection(value.connectionId), value.id)) {
         return '这条对话已不在可见列表中，请重新选择。\n\n' + await open(codex, state, 'recent', { page:f.page }, true);
       }
@@ -819,7 +820,7 @@ async function notificationReply(configure, sessionId, arg) {
   if (!['', 'status', 'on', 'off'].includes(mode)) return '发送「开启提醒」「关闭提醒」或「查看提醒」。';
   if (!configure) return '此服务尚未提供完成提醒。';
   const enabled = ['on', 'off'].includes(mode) ? await configure(sessionId, mode === 'on') : await configure(sessionId);
-  return enabled ? '本会话的完成提醒已开启。每 5 分钟检查一次，发现新完成且未查看的 Codex 对话时，会在这里提醒你。' : '本会话的完成提醒已关闭。';
+  return enabled ? '本会话的完成提醒已开启。每 5 分钟检查一次，只有出现未读且尚未报告的新完成答复时才发送清单。' : '本会话的完成提醒已关闭。';
 }
 
 export function createChatHandler({ codex: connections, getSession, saveSession, send, sendProgress, runPrompt,
@@ -846,8 +847,7 @@ export function createChatHandler({ codex: connections, getSession, saveSession,
       const number = numbered && /^[1-9]\d*$/.test(input) ? Number(input) : 0;
       if ((parsed.command === 'shortcuts' && !parsed.arg) || (numbered && (number < 1 || number > items.length + 1))) {
         const scene = completionAction.scene ?? effectiveScene(state, defaultScene);
-        const message = completionAction.text || formatCompletionDigest(items, scene);
-        await send(sessionId, message, scene);
+        await send(sessionId, formatCurrentCompletions(items, scene), scene);
         return;
       }
       if (number === items.length + 1) {
@@ -975,7 +975,8 @@ export function createChatHandler({ codex: connections, getSession, saveSession,
               };
             } finally { await pending; }
           };
-          reply = await (runPrompt ? runPrompt(operation) : operation());
+          reply = await (runPrompt ? runPrompt(operation, {connectionId:f.connectionId, client,
+            routes:codex.listConnections({includeAliases:true})}) : operation());
         }
       } else reply = invalid;
     } catch (error) {

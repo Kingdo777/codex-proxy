@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -72,6 +73,18 @@ test('strict commands enumerate healthy hosts and visible projects independently
   await assert.rejects(f.run('content',target),{status:404});
   assert.equal(f.remote.requests.length,0);
   assert.equal((await f.run('content',{...target,connectionId:'linux'})).thread.title,'WSL');
+});
+
+test('the project tree lists a host once while a still-valid route alias can read its own thread',async t => {
+  const f=fixture(t);
+  let registered=true;
+  f.codex.listConnections = options => f.hosts.filter(h=>h.id !== 'remote' || (options?.includeAliases && registered));
+  assert.ok(!(await f.run('projects',{})).hosts.some(h=>h.id === 'remote'));
+  assert.equal((await f.run('content',target)).thread.title,'SSH');
+  const read=f.remote.api.getThread.bind(f.remote.api);
+  f.remote.api.getThread=async (...args) => {const value=await read(...args);registered=false;return value;};
+  await assert.rejects(f.run('content',target),{status:409});
+  await assert.rejects(f.run('content',target),{status:404});
 });
 
 for (const legacy of [false,true]) {
@@ -208,6 +221,20 @@ test('project creation of a chat shares the send request namespace; abandoned re
   wait.resolve({id:'late',title:'Late',status:'idle'});
 });
 
+test('a send receipt recorded before skills and model arguments were introduced is replayed without a second write', async t => {
+  const f=fixture(t), args={...target,text:'original',requestId:'pre-upgrade'};
+  const fingerprint=createHash('sha256').update(JSON.stringify(['send',target.connectionId,target.projectId,
+    target.threadId,'original',null])).digest('hex');
+  const result={accepted:true,mode:'start',turnId:'previous'};
+  f.store.claimAgentRequest(args.requestId,fingerprint);
+  f.store.finishAgentRequest(args.requestId,200,result);
+  f.reopen();
+  f.remote.api.sendTurn=()=>assert.fail('replayed a previously accepted turn');
+  assert.deepEqual(await f.run('send',{...args,skills:[]}),result);
+  await assert.rejects(f.run('send',{...args,model:'different'}),{status:409});
+  assert.deepEqual(f.remote.requests,[]);
+});
+
 test('a read-only preflight outage can retry with the same payload, while a lost native write response never causes replay', async t => {
   const f = fixture(t);
   const args = {...target,text:'run exactly once',requestId:'request-1'};
@@ -234,4 +261,112 @@ test('removing a chat during the live status read prevents both a new turn and a
     f.remote.thread.archived = false;
     await assert.rejects(f.run('send',{...target,...mode,text:'invisible',requestId:'archived-'+i}),{status:404});
   }
+});
+
+test('createProject and addConnection select the right host and replay the original receipt after restarting', async t => {
+  const f = fixture(t), writes = [];
+  f.wsl.api.createProject = async input => {
+    writes.push(input);
+    return {id:'created',name:input.name,roots:[input.path]};
+  };
+  f.wsl.api.listThreads = () => assert.fail('creating a project does not need to enumerate conversations');
+  f.codex.addConnection = input => {
+    writes.push(input);
+    return {id:'ssh:added',kind:'ssh',name:input.name,internalField:'hidden'};
+  };
+  const project = {connectionId:'linux',name:'新项目',path:'/work/new',requestId:'project-1'};
+  const ssh = {name:'编译主机',target:'build@lab.invalid',port:2202,requestId:'ssh-1'};
+  const created = {project:{id:'project:created',name:'新项目',path:'/work/new',canCreateThread:true}};
+  const connected = {host:{id:'ssh:added',name:'编译主机',kind:'ssh'}};
+  assert.deepEqual(await f.run('createProject',project),created);
+  assert.deepEqual(await f.run('addConnection',ssh),connected);
+  f.reopen();
+  assert.deepEqual(await f.run('createProject',project),created);
+  assert.deepEqual(await f.run('addConnection',ssh),connected);
+  await assert.rejects(f.run('addConnection',{...ssh,port:22}),{status:409});
+  await assert.rejects(f.run('createProject',{...project,path:'/other'}),{status:409});
+  assert.deepEqual(writes,[{name:'新项目',path:'/work/new'},{name:'编译主机',target:'build@lab.invalid',port:2202}]);
+});
+
+test('conversation tools take their model, usage and title from the selected host and recheck model availability before saving', async t => {
+  const f = fixture(t), client = f.remote.api, writes = [];
+  const choices = [{id:'b',name:'Model B',isDefault:true}];
+  let model = 'a', compression = null;
+  client.getThread = async (id,opts) => ({...f.remote.thread,model,
+    ...(opts.includeContextUsage && {contextUsage:{used:900,limit:1200}}),compactionStatus:compression,turns:[]});
+  client.listModels = async () => choices;
+  client.setModel = async (id,value) => {writes.push(['model',id,value]);model=value;};
+  client.renameThread = async (id,name) => {writes.push(['rename',id,name]);f.remote.thread.title=name;return {id,title:name};};
+  client.compactThread = async id => {writes.push(['compact',id]);compression='started';return {status:compression};};
+  assert.deepEqual(await f.run('models',target),{currentModel:'a',models:choices});
+  assert.deepEqual(await f.run('context',target),{usage:{used:900,limit:1200},compactionStatus:null,model:'a'});
+  assert.deepEqual(writes,[]);
+  const change = {...target,model:'b',requestId:'model'};
+  assert.deepEqual(await f.run('setModel',change),{currentModel:'b'});
+  assert.equal((await f.run('models',target)).currentModel,'b');
+  choices.length=0;
+  assert.deepEqual(await f.run('setModel',change),{currentModel:'b'});
+  await assert.rejects(f.run('setModel',{...change,requestId:'gone'}),{status:409});
+  const compact = {...target,requestId:'compact'};
+  assert.deepEqual(await f.run('compact',compact),{status:'started'});
+  assert.equal((await f.run('context',target)).compactionStatus,'started');
+  assert.deepEqual(await f.run('compact',compact),{status:'started'});
+  assert.equal((await f.run('renameThread',{...target,name:'Revised',requestId:'rename'})).thread.title,'Revised');
+  f.remote.thread.archived=true;
+  for (const command of ['compact','renameThread','setModel']) {
+    const extra = command === 'renameThread' ? {name:'wrong'} : command === 'setModel' ? {model:'b'} : {};
+    await assert.rejects(f.run(command,{...target,...extra,requestId:command+'-archived'}),{status:404});
+  }
+  assert.equal(f.local.thread.title,'Local');
+  assert.deepEqual(writes,[['model','shared','b'],['compact','shared'],['rename','shared','Revised']]);
+});
+
+test('content polling only exposes known thread settings on its latest page and never requests rollout context',async t => {
+  const f=fixture(t), detail={...f.remote.thread,model:'native',contextUsage:{used:0,limit:null},turns:[]};
+  f.remote.api.getThread=async (id,options) => {
+    assert.equal(options.includeContextUsage,false);
+    return detail;
+  };
+  const latest=(await f.run('content',target)).thread;
+  assert.equal(latest.model,'native');
+  assert.deepEqual(latest.contextUsage,{used:0,limit:null});
+  const older=(await f.run('content',{...target,beforeTurnId:'anchor'})).thread;
+  assert.equal(Object.hasOwn(older,'model'),false);
+  assert.equal(Object.hasOwn(older,'contextUsage'),false);
+  delete detail.model; detail.contextUsage={used:null,limit:2000};
+  const unknown=(await f.run('content',target)).thread;
+  assert.equal(Object.hasOwn(unknown,'model'),false);
+  assert.equal(Object.hasOwn(unknown,'contextUsage'),false);
+});
+
+test('skill names and paths are matched together against the live working directory on every new turn or steer', async t => {
+  const f = fixture(t), client = f.remote.api, calls=[];
+  const one={name:'docs',path:'/work/.agents/skills/docs/SKILL.md'};
+  const two={name:'docs',path:'/tools/docs/SKILL.md'};
+  const disabled={name:'docs',path:'/disabled/docs/SKILL.md'};
+  let skills=[{...one,description:'project'},{...two,description:'global'},{...disabled,enabled:false}];
+  const lookups=[];
+  client.listSkills = async (cwd,options) => {assert.equal(cwd,'/work');lookups.push(options);return skills;};
+  client.listModels = async () => [{id:'b'}];
+  client.sendTurn = async (id,text,{model,skills,onStarted}) => {calls.push(['start',id,text,model,skills]);onStarted({id:'native'});};
+  client.steerTurn = async (id,text,turnId,{skills}) => {calls.push(['steer',id,text,turnId,skills]);};
+  assert.deepEqual((await f.run('skills',target)).skills,[{...one,description:'project'},{...two,description:'global'}]);
+  assert.deepEqual(lookups,[undefined]);
+  const args={...target,text:'use docs',model:'b',skills:[two],requestId:'send'};
+  assert.equal((await f.run('send',args)).turnId,'native');
+  assert.equal((await f.run('send',{...args,skills:[{path:two.path,name:two.name}]})).turnId,'native');
+  await assert.rejects(f.run('send',{...args,skills:[one]}),{status:409});
+  await assert.rejects(f.run('send',{...args,model:'other'}),{status:409});
+  for (const [i,picks] of [[disabled],[{...two,name:'other'}],[one,one],[{...one,path:'/other-host/SKILL.md'}]].entries()) {
+    await assert.rejects(f.run('send',{...args,skills:picks,requestId:'invalid-'+i}),{status:409});
+  }
+  const steer={...target,text:'more',expectedTurnId:'native',skills:[one],requestId:'steer'};
+  client.hasActiveTurn = () => true;
+  assert.deepEqual(await f.run('send',steer),{accepted:true,mode:'steer',turnId:'native'});
+  skills=[];
+  await assert.rejects(f.run('send',{...steer,requestId:'removed'}),{status:409});
+  assert.ok(lookups.slice(1).every(options => options?.forceReload === true));
+  client.listSkills = async () => {f.remote.thread.cwd='/different';return [one];};
+  await assert.rejects(f.run('send',{...steer,requestId:'moved'}),{status:409,message:/工作目录/});
+  assert.deepEqual(calls,[['start','shared','use docs','b',[two]],['steer','shared','more','native',[one]]]);
 });

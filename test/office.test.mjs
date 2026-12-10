@@ -5,8 +5,9 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
-import { Store, accountKey } from '../src/store.mjs';
-import { OfficeWorker } from '../src/office.mjs';
+import { Store, accountKey, completionEventKey } from '../src/store.mjs';
+import { OfficeWorker, postOfficeMessage } from '../src/office.mjs';
+import { formatCompletionDigest } from '../src/completion-menu.mjs';
 import { createChatHandler, withMenu } from '../src/chat.mjs';
 import { callbackServer, adminServer } from '../src/http.mjs';
 
@@ -32,6 +33,138 @@ async function waitFor(read) {
   }
   assert.fail('timed out waiting for office delivery');
 }
+
+function notice(store, sessionId, title, format = formatCompletionDigest) {
+  const account = store.activeOfficeAccount();
+  store.setCompletionEnabled(account,sessionId,true,1);
+  const target = store.completionTargets().find(t=>t.account===account && t.sessionId===sessionId);
+  const event = {connectionId:'local',threadId:title,turnId:'turn',completedAt:2000,nativeUnread:true};
+  return store.enqueueCompletionDigest(target,[{connectionId:'local',threadId:title,title,events:[event]}],
+    new Set([completionEventKey(event)]),format,'pc');
+}
+
+test('lost office acknowledgments and a crash before committing a receipt never repost a digest or dispatch a stale number',async t => {
+  const dir = await mkdtemp(join(tmpdir(),'office-uncertain-'));
+  const received = [];
+  let drop = true;
+  const platform = createServer(async (req,res) => {
+    const chunks=[];
+    for await (const chunk of req) chunks.push(chunk);
+    const body=JSON.parse(Buffer.concat(chunks));
+    received.push(body);
+    if (drop) req.socket.destroy();
+    else if (['408','409','502'].includes(body.sessionId) && body.text.includes('转发结果不明')) res.writeHead(Number(body.sessionId)).end();
+    else res.writeHead(204).end();
+  });
+  const settings={url:await listen(platform),appId:'fixture',token:'test'}, account=accountKey(settings);
+  let store=new Store(dir), worker=new OfficeWorker(store,{});
+  t.after(async()=>{await worker.stop();await close(platform);store.close();await rm(dir,{recursive:true,force:true});});
+  store.saveSettings(settings);
+  notice(store,'lost','丢失回执的任务');
+  await worker.sendReply(settings,store.dueReplies(account,1)[0]);
+  assert.equal(store.dueReplies(account,1).length,0);
+  drop=false;
+  for (const code of ['408','409','502']) {
+    notice(store,code,'转发结果不明');
+    await worker.sendReply(settings,store.dueReplies(account,1)[0]);
+  }
+  notice(store,'crash','已收到的任务');
+  const row=store.dueReplies(account,1)[0];
+  assert.equal(store.beginNotice(row),true);
+  // The office accepts the exact bytes. Simulate the process dying before delivered().
+  await postOfficeMessage(settings,row.sessionId,row.text);
+  await worker.stop();store.close();store=new Store(dir);store.recover();worker=new OfficeWorker(store,{});
+  assert.deepEqual(store.dueReplies(account,10),[]);
+  assert.equal(notice(store,'lost','丢失回执的任务'),false);
+  assert.equal(notice(store,'crash','已收到的任务'),false);
+  async function reply(sessionId,text) {
+    store.enqueue(account,sessionId,text);
+    const job=store.pending(account,1)[0];
+    store.startJob(job.id);
+    await worker.runJob(job,new Set());
+    await worker.sendReply(settings,store.dueReplies(account,1)[0]);
+    return received.at(-1).text;
+  }
+  for (const sessionId of ['lost','crash']) {
+    const safe=await reply(sessionId,'1');
+    assert.match(safe,/投递尚未确认/);
+    assert.doesNotMatch(safe,/丢失回执的任务|已收到的任务/);
+    assert.equal(store.session(account,sessionId),null);
+  }
+  assert.match(await reply('crash','0'),/已返回原菜单/);
+  assert.equal(store.unconfirmedCompletion(account,'crash'),null);
+  assert.match(await reply('lost','?'),/丢失回执的任务/);
+  assert.equal(store.activeCompletion(account,'lost').items[0].threadId,'丢失回执的任务');
+  assert.equal(received.filter(r=>r.text===row.text).length,1);
+  assert.deepEqual(store.dueReplies(account,10),[]);
+  for (const code of ['408','409','502']) assert.equal(received.filter(r=>r.sessionId===code).length,1);
+  store.markCompletionSeen(account,'408',{connectionId:'local',threadId:'转发结果不明',turnId:'turn'});
+  assert.match(await reply('408','1'),/投递尚未确认/);
+  assert.doesNotMatch(await reply('408','?'),/转发结果不明/);
+  assert.equal(store.unconfirmedCompletion(account,'408'),null);
+  assert.equal(store.activeCompletion(account,'408'),null);
+  notice(store,'502','更新的清单');
+  await worker.sendReply(settings,store.dueReplies(account,1)[0]);
+  assert.equal(store.unconfirmedCompletion(account,'502'),null);
+  assert.equal(store.activeCompletion(account,'502').items[0].threadId,'更新的清单');
+});
+
+test('upgrading a previous outbox holds only potentially issued reminders and preserves unattempted notices and ordinary retries',async t => {
+  const dir=await mkdtemp(join(tmpdir(),'office-old-delivery-'));
+  let store=new Store(dir);
+  t.after(async()=>{store.close();await rm(dir,{recursive:true,force:true});});
+  const settings={url:'http://127.0.0.1',appId:'test',token:'test-token'},account=accountKey(settings);
+  store.saveSettings(settings);
+  for (const session of ['issued','retry','fresh']) notice(store,session,session);
+  store.setCompletionEnabled(account,'pre-action',true,1);
+  const legacy=store.completionTargets().find(t=>t.sessionId==='pre-action');
+  store.enqueueCompletion(legacy,{connectionId:'local',threadId:'legacy',turnId:'turn',completedAt:2000},'v17 notice');
+  store.addReply({account,sessionId:'ordinary'},'normal');
+  store.db.exec(`ALTER TABLE outbox DROP COLUMN noticeSending;
+    UPDATE completion_actions SET issued=1 WHERE sessionId='issued';
+    UPDATE outbox SET attempts=1 WHERE sessionId IN ('retry','ordinary');`);
+  store.close();store=new Store(dir);store.recover();
+  assert.deepEqual(store.dueReplies(account,10).map(r=>r.sessionId),['fresh','ordinary']);
+  assert.ok(store.unconfirmedCompletion(account,'issued'));
+  assert.ok(store.unconfirmedCompletion(account,'retry'));
+  assert.equal(store.unconfirmedCompletion(account,'pre-action'),null);
+  store.enqueue(account,'pre-action','1');
+  assert.equal(store.pending(account,1)[0].completionActionId,null);
+});
+
+test('a definite refusal or failure to connect can retry a notice, and a lost response to a split part never replays an accepted part',async t => {
+  const dir=await mkdtemp(join(tmpdir(),'office-split-notice-')), store=new Store(dir);
+  const attempts=[];
+  const platform=createServer(async (req,res)=>{
+    const chunks=[];
+    for await (const chunk of req) chunks.push(chunk);
+    const {text}=JSON.parse(Buffer.concat(chunks));
+    attempts.push(text);
+    if (attempts.length===1) res.writeHead(429).end();
+    else if (text==='甲乙丙丁') res.writeHead(413).end();
+    else if (text==='丙丁') req.socket.destroy();
+    else res.writeHead(204).end();
+  });
+  const settings={url:await listen(platform),appId:'fixture',token:'test'},account=accountKey(settings);
+  const worker=new OfficeWorker(store,{});
+  t.after(async()=>{await worker.stop();await close(platform);store.close();await rm(dir,{recursive:true,force:true});});
+  store.saveSettings(settings);
+  notice(store,'room','split',()=>'甲乙丙丁');
+  store.addReply({account,sessionId:'room'},'普通回复');
+  const due=()=>store.dueReplies(account,1)[0];
+  const allowRetry=()=>store.db.prepare('UPDATE outbox SET nextTry=0 WHERE nextTry>0').run();
+  const disconnected=new OfficeWorker(store,{},async()=>{throw Object.assign(new Error('connect'),{cause:{code:'ECONNREFUSED'}});});
+  await disconnected.sendReply(settings,due());
+  assert.equal(due(),undefined);
+  allowRetry();
+  await worker.sendReply(settings,due());
+  assert.equal(due(),undefined);
+  allowRetry();
+  for (let i=0;i<4;i++) await worker.sendReply(settings,due());
+  assert.deepEqual(attempts,['甲乙丙丁','甲乙丙丁','甲乙','丙丁','普通回复']);
+  assert.equal(due(),undefined);
+  assert.equal(store.activeCompletion(account,'room'),null);
+});
 
 test('HTTP callback accepts durably, posts markdown with original session ID, and routes progress during an active turn', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'office-proxy-'));
