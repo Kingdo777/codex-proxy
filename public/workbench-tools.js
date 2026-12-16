@@ -114,7 +114,7 @@ export function skillPicker({input,popup,current,post,signal,commit}) {
   }};
 }
 const compactLabels={started:'已开始',inProgress:'正在压缩',completed:'已完成',failed:'失败',interrupted:'已中断',unknown:'状态未确认'};
-export function workbenchActions({root,post,signal,current,hosts,hostLabel,storageKey,getSaved,save,onProject,onHost,onRename}) {
+export function workbenchActions({root,post,signal,manualQueries,current,hosts,hostLabel,storageKey,getSaved,save,onProject,onHost,onRename}) {
   const dialog=element('dialog','wb-dialog');
   dialog.setAttribute('aria-labelledby','wb-dialog-title');
   dialog.innerHTML='<form class="wb-dialog-form"><header><h2 id="wb-dialog-title"></h2><button type="button" class="wb-close" aria-label="关闭">×</button></header><div class="wb-dialog-body"></div><p class="wb-dialog-note" role="status"></p><footer><button type="button" class="wb-resolve" hidden>已核对，结束本次请求</button><button type="button" class="button wb-again" hidden>重新读取</button><button class="button primary wb-apply" type="submit"></button></footer></form>';
@@ -191,8 +191,8 @@ export function workbenchActions({root,post,signal,current,hosts,hostLabel,stora
         apply.disabled=!data.models?.length;result(select.options.length?'':'当前连接没有可选模型。');
       } else {
         showContext(data);const working=['started','inProgress'].includes(data.compactionStatus);
-        apply.disabled=working;result('');
-        if (working) timer=setTimeout(()=>load(session),2500);
+        apply.disabled=working;result(working && manualQueries()?'压缩中，点「重新读取」查看进展。':'');
+        if (working && !manualQueries()) timer=setTimeout(()=>load(session),2500);
       }
     } catch(e){ if(selectedView(session) && !controller.signal.aborted) result(e.message,true); }
     finally {if(selectedView(session) && session.reading===controller) {session.reading=null;again.disabled=false;}}
@@ -251,7 +251,8 @@ export function workbenchActions({root,post,signal,current,hosts,hostLabel,stora
       if (selectedView(session)) {
         if(action==='compact') {
           const status=data.status;result('上下文压缩'+(compactLabels[status] || status || '已提交')+'。');
-          apply.disabled=['started','inProgress'].includes(status);timer=setTimeout(()=>load(session),1200);
+          apply.disabled=['started','inProgress'].includes(status);
+          if (!manualQueries()) timer=setTimeout(()=>load(session),1200);
         } else dialog.close();
       }
     } catch(e) {
@@ -273,7 +274,7 @@ export function workbenchActions({root,post,signal,current,hosts,hostLabel,stora
   resolveRequest.addEventListener('click',()=>{
     if(view?.uncertainKey) {save(view.uncertainKey,null);view.uncertainKey=null;resolveRequest.hidden=true;result('已结束本次请求。');}
   },opts);
-  document.addEventListener('visibilitychange',()=>{if(document.hidden)stopReading();else if(view && !again.hidden)load(view);},opts);
+  document.addEventListener('visibilitychange',()=>{if(document.hidden)stopReading();else if(!manualQueries() && view && !again.hidden)load(view);},opts);
   for(const [id,action] of Object.entries({'wb-new-project':'createProject','wb-add-connection':'addConnection','wb-rename':'renameThread','wb-model':'setModel','wb-context':'compact'})) {
     root.querySelector('#'+id).addEventListener('click',()=>open(action),opts);
   }
@@ -281,7 +282,7 @@ export function workbenchActions({root,post,signal,current,hosts,hostLabel,stora
     const version=thread.modelVersion || 0, stamp=JSON.stringify([lastTurn?.id,lastTurn?.status]);
     if (summary.model) modelLabel(summary.model);
     if (summary.contextUsage) usageLabel(summary.contextUsage);
-    if ((summary.model && summary.contextUsage) || thread.toolStamp===stamp) return;
+    if (manualQueries() || (summary.model && summary.contextUsage) || thread.toolStamp===stamp) return;
     thread.toolStamp=stamp;
     const abort=thread.readsController.signal;
     const stillCurrent=()=>current()===thread && thread.toolStamp===stamp && !abort.aborted;

@@ -38,5 +38,8 @@ export function parseManifest(value) {
   if (typeof release !== 'string' || release.length > 80 || !version.test(release)) {
     throw backendError(400,'插件版本应使用三段式版本号，例如 1.2.0。');
   }
-  return {apiVersion,id,name:name.trim(),version:release};
+  if (Object.hasOwn(value,'slowQuery') && typeof value.slowQuery !== 'boolean') {
+    throw backendError(400,'插件的 codexProxy.slowQuery 必须是布尔值。');
+  }
+  return {apiVersion,id,name:name.trim(),version:release,...(value.slowQuery && {slowQuery:true})};
 }

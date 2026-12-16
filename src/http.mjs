@@ -213,7 +213,7 @@ export function adminServer({ store, codex, callbackOrigin, worker, updater, wor
     if (req.headers.origin && req.headers.origin !== 'http://' + host) throw new HttpError(403, '请求来源不匹配。');
     res.setHeader('content-security-policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'");
     const path = req.url.split('?')[0];
-    if (['/api/workbench/backends', '/api/workbench/backends/install', '/api/workbench/backends/select'].includes(path)) {
+    if (['/api/workbench/backends', '/api/workbench/backends/install', '/api/workbench/backends/select', '/api/workbench/backends/query-mode'].includes(path)) {
       requireWorkbenchOrigin(req, host);
       if (path === '/api/workbench/backends') {
         only(req, res, 'GET');
@@ -227,6 +227,13 @@ export function adminServer({ store, codex, callbackOrigin, worker, updater, wor
         return json(res, 200, await workbench.installBackend(bytes));
       }
       const body = await readBody(req);
+      if (path === '/api/workbench/backends/query-mode') {
+        if (!workbench.setQueryMode) throw new HttpError(503,'工作台查询模式设置暂不可用。');
+        if (typeof body.id !== 'string' || !body.id || typeof body.slowQuery !== 'boolean' || Object.keys(body).length !== 2) {
+          throw new HttpError(400,'请提供插件 ID 和布尔值 slowQuery。');
+        }
+        return json(res,200,await workbench.setQueryMode(body.id,body.slowQuery,req.headers['x-workbench-backend']));
+      }
       if (typeof body.id !== 'string' || !body.id || Object.keys(body).length !== 1) throw new HttpError(400, '请选择一个后端。');
       return json(res, 200, await workbench.selectBackend(body.id,req.headers['x-workbench-backend']));
     }
@@ -251,9 +258,19 @@ export function adminServer({ store, codex, callbackOrigin, worker, updater, wor
       validateWorkbenchArgs(operation, args);
       const dispatch = machine ? sendSimulatorCommand : workbench;
       if (!dispatch) throw new HttpError(503, '工作台服务暂不可用。');
-      const result = machine ? await dispatch(body.text, args) : await dispatch(operation, args,
-        req.headers['x-workbench-backend'], id => res.setHeader('x-workbench-backend', id));
-      return json(res, 200, result);
+      if (machine) return json(res,200,await dispatch(body.text,args));
+      const mode = req.headers['x-workbench-slow-query'];
+      if (mode !== undefined && mode !== '0' && mode !== '1') throw new HttpError(400,'工作台查询模式请求头无效。');
+      const lifetime = new AbortController();
+      const cancel = () => lifetime.abort(new HttpError(499,'工作台请求已取消。'));
+      res.once('close',cancel);
+      if (res.destroyed) cancel();
+      try {
+        const result = await dispatch(operation,args,req.headers['x-workbench-backend'],
+          id=>res.setHeader('x-workbench-backend',id),{signal:lifetime.signal,slowQuery:mode===undefined ? undefined : mode==='1'});
+        if (!res.destroyed) json(res,200,result);
+      } finally { res.off('close',cancel); }
+      return;
     }
     if (path === '/api/desktop/status') {
       only(req, res, 'GET');

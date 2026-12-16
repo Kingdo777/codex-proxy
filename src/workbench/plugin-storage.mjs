@@ -27,6 +27,26 @@ function storageError(error) {
   return backendError(503,'无法读写工作台插件数据，请检查数据目录及其权限。');
 }
 
+// Older installations only copied the core manifest fields into manifest.json.
+// A deployment directory can also declare its default without loading code.
+export async function declaredSlowQuery(folder) {
+  try {
+    const path = join(folder,'package.json');
+    const stat = await lstat(path);
+    if (!stat.isFile() || stat.size > 1024*1024) return false;
+    const hint = JSON.parse((await readFile(path,'utf8')).replace(/^\uFEFF/,'')).codexProxy;
+    return hint?.apiVersion === BACKEND_API_VERSION && hint.slowQuery === true;
+  } catch { return false; }
+}
+
+async function writeRecord(folder, file, value) {
+  const stage = join(folder,'.setting-'+randomUUID());
+  try {
+    await writeFile(stage,JSON.stringify(value)+'\n',{flag:'wx',mode:0o600,flush:true});
+    await rename(stage,join(folder,file));
+  } finally { await rm(stage,{force:true}); }
+}
+
 export function pluginStorage(dataDir) {
   const root = dataDir && resolve(dataDir,'workbench');
   const plugins = root && join(root,'transport-plugins');
@@ -57,6 +77,7 @@ export function pluginStorage(dataDir) {
     const entryPath = join(files,entry);
     if (!(await lstat(entryPath)).isFile()) throw backendError(503,'已安装插件的入口不可用。');
     return {id,label:manifest.name,version:manifest.version,source:'installed',entry:entryPath,digest:saved.digest,
+      slowQuery:manifest.slowQuery ?? await declaredSlowQuery(files),
       identity:id+'@'+saved.digest};
   }
   async function installed(id) {
@@ -66,6 +87,25 @@ export function pluginStorage(dataDir) {
     return handle(current);
   }
   const operations = {
+    async queryMode({source,id}) {
+      if (!await ready(false)) return;
+      const folder = join(root,'query-modes');
+      if (!await directory(folder)) return;
+      let value;
+      try { value = await readRecord(join(folder,source+'-'+id+'.json')); }
+      catch (error) {
+        // The management page can repair one damaged override by saving it again.
+        if (error.code === 'ENOENT' || error instanceof SyntaxError || error.status) return;
+        throw error;
+      }
+      return typeof value === 'boolean' ? value : undefined;
+    },
+    async saveQueryMode({source,id}, slow) {
+      await ready(true);
+      const folder = join(root,'query-modes');
+      await directory(folder,true);
+      await writeRecord(folder,source+'-'+id+'.json',slow);
+    },
     async list() {
       if (!await ready(false) || !await directory(plugins)) return [];
       const result=[];
@@ -134,12 +174,8 @@ export function pluginStorage(dataDir) {
     },
     async select({id,source,digest}) {
       await ready(true);
-      const stage = join(root,'.selection-'+randomUUID());
-      try {
-        const selection=source==='installed'?{id,source,apiVersion:BACKEND_API_VERSION,format:'npm',digest}:{id,source};
-        await writeFile(stage,JSON.stringify(selection)+'\n',{flag:'wx',mode:0o600,flush:true});
-        await rename(stage,join(root,'selection.json'));
-      } finally { await rm(stage,{force:true}); }
+      const selection=source==='installed'?{id,source,apiVersion:BACKEND_API_VERSION,format:'npm',digest}:{id,source};
+      await writeRecord(root,'selection.json',selection);
     },
   };
   return Object.fromEntries(Object.entries(operations).map(([name,fn])=>[name,async (...args)=>{

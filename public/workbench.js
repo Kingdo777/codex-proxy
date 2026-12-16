@@ -7,6 +7,7 @@ const states = {
   inProgress:'进行中', completed:'已完成', failed:'失败', interrupted:'已中断',
 };
 const refreshMs = {projects:30000, recent:15000, connecting:2000, threads:12000, content:6000, generating:1400};
+const slowListInterval=5*60*1000, slowRequestGap=1500;
 const newThreadSyncMs=10000;
 const keyOf = scope => JSON.stringify([scope.connectionId,scope.projectId,scope.threadId]);
 const recentKey = row => keyOf({...row,threadId:row.id});
@@ -39,6 +40,9 @@ export function mountWorkbench(root) {
   const life = new AbortController();
   let disposed = false, savedRoute = null, backend = null, reloading = false, hasTreeState=false;
   let transportFault=null, readLifetime=new AbortController();
+  let modeReady=false, slowQuery=false, nextListAt=0, slowListTask=null, branchTimer, openingBranch;
+  let slowTail=Promise.resolve(), nextRequestAt=0;
+  const snapshots=new Map();
   const storageKey = name => 'codex-proxy.workbench.v2/'+encodeURIComponent(backend)+'/'+name;
   const draftKey = selected => storageKey('draft/'+keyOf(selected));
   function reloadBackend() {
@@ -47,7 +51,7 @@ export function mountWorkbench(root) {
   }
   function pauseTransport(error) {
     transportFault=error;
-    const message='后端插件未收到有效回复，自动刷新已暂停。请确认接收端版本支持工作台消息，并检查机器人回调是否正常转发，然后点击「刷新」。';
+    const message='后端插件未收到有效回复，自动刷新已暂停。请确认接收端版本支持工作台消息，并检查机器人回调是否正常转发，然后点击「'+(slowQuery?'刷新列表':'刷新')+'」。';
     note('transport',message,true);
     if (!projectsVersion) note('tree','');
     if (recentPending) note('recent','');
@@ -56,13 +60,31 @@ export function mountWorkbench(root) {
     readLifetime.abort();
     readLifetime=new AbortController();
     if (current) clearTimeout(current.readTimer);
+    updateThreadButton();
   }
-  async function post(action,payload,signal,reconnect=false) {
+  function post(action,payload,signal,reconnect=false) {
+    if (!modeReady) return Promise.reject(new Error('请先读取后端设置。'));
+    if (!slowQuery) return request(action,payload,signal,reconnect);
+    // Don't build up HTTP requests (or start their timeout) behind a slow
+    // plugin. A change of selection cancels a queued read before it is sent.
+    const task=slowTail.then(async()=>{
+      signal.throwIfAborted();
+      const wait=nextRequestAt-Date.now();
+      if (wait>0) await new Promise(resolve=>setTimeout(resolve,wait));
+      signal.throwIfAborted();
+      life.signal.throwIfAborted();
+      nextRequestAt=Date.now()+slowRequestGap;
+      return request(action,payload,signal,reconnect);
+    });
+    slowTail=task.catch(()=>{});
+    return task;
+  }
+  async function request(action,payload,signal,reconnect) {
     const reading=!Object.hasOwn(payload,'requestId');
     if (reading && transportFault && !reconnect) throw transportFault;
     const lifetime=readLifetime;
-    const requestSignal=AbortSignal.any([signal,AbortSignal.timeout(30000),...(reading?[lifetime.signal]:[])]);
-    const headers={'Content-Type':'application/json'};
+    const requestSignal=AbortSignal.any([signal,AbortSignal.timeout(slowQuery?100000:30000),...(reading?[lifetime.signal]:[])]);
+    const headers={'Content-Type':'application/json','X-Workbench-Slow-Query':slowQuery?'1':'0'};
     if (backend) headers['X-Workbench-Backend']=backend;
     const response=await fetch('/api/workbench/'+action,{method:'POST',cache:'no-store',headers,
       body:JSON.stringify(payload),signal:requestSignal});
@@ -103,15 +125,16 @@ export function mountWorkbench(root) {
     '<div class="wb-layout" data-step="tree"><nav class="wb-pane wb-tree" aria-label="对话导航"><div class="wb-pane-head"><h2 id="wb-tree-heading">主机与项目</h2></div>'+
     '<div class="wb-tree-tools"><button type="button" id="wb-new-project">创建项目</button><button type="button" id="wb-add-connection">添加远程连接</button></div><input class="wb-search" id="wb-tree-filter" type="search" aria-label="搜索主机、项目或已加载的对话" placeholder="搜索主机、项目或对话"><div class="wb-note" id="wb-tree-note" role="status"></div>'+
     '<div class="wb-list" id="wb-tree-list"><details id="wb-recent" class="wb-host" open><summary class="wb-host-row"><span class="wb-chevron" aria-hidden="true"></span><strong class="wb-host-name">最近对话</strong></summary><div class="wb-host-children"><div id="wb-recent-list" aria-label="跨主机最近对话"></div><p class="wb-note" id="wb-recent-note" role="status"></p></div></details></div></nav>'+
-    '<section class="wb-pane wb-chat" aria-label="对话正文"><p id="wb-chat-empty" class="wb-chat-empty">选择一条对话，查看进展与聊天记录。</p><div class="wb-chat-head" hidden><button type="button" class="wb-back" id="wb-back-tree">‹ 主机与项目</button><div class="wb-chat-subject"><h2 id="wb-chat-title">对话</h2><span id="wb-chat-status"></span></div><p id="wb-chat-location" class="wb-location"></p><div class="wb-chat-tools"><button id="wb-rename" type="button">重命名</button><button id="wb-model" type="button">切换模型</button><button id="wb-context" type="button">上下文</button></div></div>'+
+    '<section class="wb-pane wb-chat" aria-label="对话正文"><p id="wb-chat-empty" class="wb-chat-empty">选择一条对话，查看进展与聊天记录。</p><div class="wb-chat-head" hidden><button type="button" class="wb-back" id="wb-back-tree">‹ 主机与项目</button><div class="wb-chat-subject"><h2 id="wb-chat-title">对话</h2><span id="wb-chat-status"></span></div><p id="wb-chat-location" class="wb-location"></p><div class="wb-chat-tools"><button id="wb-update-thread" type="button" hidden>更新对话</button><button id="wb-rename" type="button">重命名</button><button id="wb-model" type="button">切换模型</button><button id="wb-context" type="button">上下文</button><span id="wb-updated-at" class="wb-location"></span></div></div>'+
     '<div class="wb-note" id="wb-content-note" role="status"></div><div class="wb-transcript" id="wb-transcript" role="region" aria-label="聊天记录" tabindex="0" hidden></div>'+
     '<form class="wb-compose" id="wb-compose" hidden><div class="wb-send-note" role="status" id="wb-send-note"></div><button class="wb-resolve" id="wb-resolve-send" type="button" hidden>已核对，结束本次请求</button><label class="wb-label" for="wb-input">消息</label><div class="wb-input-wrap"><textarea id="wb-input" rows="2" placeholder="继续这条对话…" aria-label="消息" aria-autocomplete="list" aria-controls="wb-skills" aria-expanded="false"></textarea><div class="wb-skills" id="wb-skills" role="listbox" aria-label="可用技能" hidden></div></div><div class="wb-compose-actions"><small>输入 $ 选技能 · Enter 发送</small><button class="button primary" type="submit" id="wb-send">发送</button></div></form></section></div>';
   const find=selector=>root.querySelector(selector);
   const layout=find('.wb-layout'), tree=find('.wb-tree'), list=find('#wb-tree-list'), filter=find('#wb-tree-filter');
   const recentPanel=find('#wb-recent'), recentList=find('#wb-recent-list');
   const log=find('#wb-transcript'), input=find('#wb-input'), sendButton=find('#wb-send'), refreshButton=find('#wb-refresh');
+  const updateButton=find('#wb-update-thread'), updatedAt=find('#wb-updated-at');
   const picker=skillPicker({input,popup:find('#wb-skills'),current:()=>current,post,signal:life.signal,commit:acceptInput});
-  const actions=workbenchActions({root,post,signal:life.signal,current:()=>current,hosts:()=>hosts,hostLabel,storageKey,getSaved,save,
+  const actions=workbenchActions({root,post,signal:life.signal,manualQueries:()=>slowQuery,current:()=>current,hosts:()=>hosts,hostLabel,storageKey,getSaved,save,
     onProject(id,item){
       if (!item?.id) return;
       hostOpen.set(id,true); projectOpen.add(keyFor(id,item.id)); saveTree();filter.value='';filteredHosts.clear();filteredProjects.clear();
@@ -126,6 +149,12 @@ export function mountWorkbench(root) {
     },
     onRename(v,thread){
       if(thread?.id!==v.id) return;
+      if (slowQuery) {
+        const cached=snapshots.get(keyOf(v.scope));
+        if (cached) cached.data.thread.title=thread.title;
+        const row=recentRows.find(row=>recentKey(row)===keyOf(v.scope));
+        if (row) {row.title=thread.title;drawRecent();}
+      }
       const branch=branchFor(v.scope);
       if (branch) {
         branch.threads=branch.threads.map(t=>t.id===v.id?{...t,...thread}:t);branch.version='';
@@ -133,15 +162,15 @@ export function mountWorkbench(root) {
       }
       if (current && keyOf(current.scope)===keyOf(v.scope)) {
         current.summary={...current.summary,...thread};setText(find('#wb-chat-title'),thread.title);
-        stopLayer('content');refresh('content');
+        if (!slowQuery) { stopLayer('content');refresh('content'); }
       }
       displayTree();
       forceRecent();
     }
   });
   backendManager({root,button:find('#wb-backends'),signal:life.signal,reload:reloadBackend});
-  function forceCatalog() {stopLayer('projects');refresh('projects',null,false,true);}
-  function forceRecent() {stopLayer('recent');refresh('recent',null,false,true);}
+  function forceCatalog() {if (!slowQuery) {stopLayer('projects');refresh('projects',null,{forceCatalog:true});}}
+  function forceRecent() {if (!slowQuery) {stopLayer('recent');refresh('recent',null,{forceCatalog:true});}}
 
   function note(id,text,bad=false) {
     const target=find('#wb-'+id+'-note');
@@ -174,6 +203,7 @@ export function mountWorkbench(root) {
   function saveTree() { hasTreeState=true; save(storageKey('tree'),{hosts:[...hostOpen],projects:[...projectOpen]}); }
   function saveSelection() {
     save(storageKey('selection'),current && {...current.scope,pane:layout.dataset.step,
+      ...(slowQuery && {title:current.summary.title}),
       ...(current.syncUntil>Date.now() && {syncUntil:current.syncUntil,title:current.summary.title})});
   }
   function showPane(step) {
@@ -260,11 +290,18 @@ export function mountWorkbench(root) {
       add.setAttribute('aria-label','在'+name+'中新建对话'); line.append(add);
     }
     const children=element('div','wb-project-children');
+    if (slowQuery) {
+      const busy=requests.has(branch.key);
+      const update=bind(element('button','wb-update-list',busy?'读取中…':'更新列表'),'wbUpdateList',item.id,branch);
+      update.disabled=Boolean(busy || branch.host.pending || branch.host.error || transportFault);
+      update.setAttribute('aria-label','更新'+name+'的对话列表');
+      children.append(update);
+    }
     if (creation?.error) children.append(element('p','wb-create-note wb-note wb-error',creation.error));
     if (creation?.unknown && !creation.pending) children.append(bind(element('button','wb-resolve','已核对，结束本次请求'),'wbResolveCreate',item.id,branch));
     if (branch.error) children.append(element('p','wb-note wb-error',branch.error));
     for (const thread of rows) children.append(threadRow(branch,thread));
-    if (!rows.length && !branch.error) children.append(element('p','wb-hint',branch.loaded?'暂无对话。':transportFault?'尚未读取对话。':'正在读取对话…'));
+    if (!rows.length && !branch.error && (branch.loaded || !slowQuery)) children.append(element('p','wb-hint',branch.loaded?'暂无对话。':transportFault?'尚未读取对话。':'正在读取对话…'));
     branch.rendered=true;
     group.append(children); return group;
   }
@@ -290,7 +327,7 @@ export function mountWorkbench(root) {
       section.append(b);
       if (open) {
         const children=element('div','wb-host-children');
-        if (host.error || host.pending) children.append(element('p','wb-host-note',host.error || '正在连接…'));
+        if (host.error || host.pending) children.append(element('p','wb-host-note',host.error || (slowQuery?'正在连接，稍后可刷新列表。':'正在连接…')));
         if (!rows.length && !host.error && !host.pending) children.append(element('p','wb-hint','暂无项目。'));
         for (const row of rows) children.append(projectRow(row.branch,row.threads,row.open));
         section.append(children);
@@ -308,7 +345,7 @@ export function mountWorkbench(root) {
     const visible=!document.hidden && !disposed && tree.getClientRects().length>0;
     for (const branch of branches.values()) {
       if (!visible || !branch.rendered || branch.host.error || branch.host.pending) stopLayer(branch.key);
-      else if (!requests.has(branch.key) && !timers.has(branch.key)) refresh('threads',branch);
+      else if (!slowQuery && !requests.has(branch.key) && !timers.has(branch.key)) refresh('threads',branch);
     }
   }
   function updateComposer(v) {
@@ -321,20 +358,28 @@ export function mountWorkbench(root) {
     sendButton.disabled = !v.loaded || !input.value.trim() || pending || (running && !v.steerId && !retry);
     setText(sendButton,pending?'发送中…':retry?'重试发送':running?'追加提示':'发送');
     input.placeholder=running?'向正在进行的这一轮追加提示…':'继续这条对话…';
-    note('send',draft.error || (running && !v.steerId?'正在读取当前轮次…':draft.notice) || '',Boolean(draft.error));
+    note('send',draft.error || (running && !v.steerId && !slowQuery?'正在读取当前轮次…':draft.notice) || '',Boolean(draft.error));
     find('#wb-resolve-send').hidden=!draft.unknown || !draft.retry || pending;
   }
   function stopLayer(layer) {
     clearTimeout(timers.get(layer)); timers.delete(layer);
     const running=requests.get(layer);
     requests.delete(layer); running?.controller.abort();
+    if (layer==='content') updateThreadButton();
+  }
+  function updateThreadButton() {
+    if (!slowQuery) return;
+    const busy=requests.has('content');
+    updateButton.disabled=Boolean(busy || transportFault || current?.olderController || current?.draft.sending);
+    setText(updateButton,busy?'更新中…':'更新对话');
+    setText(updatedAt,current?.fetchedAt?'上次更新 '+displayTime(current.fetchedAt):'');
   }
   function closeThread() {
     picker.clear();actions.threadChanged();
     stopLayer('content');
     current?.olderController?.abort();
     if (current) { current.observer.disconnect(); clearTimeout(current.readTimer); current.readsController.abort(); }
-    current=null; log.replaceChildren(); input.value=''; note('content',''); note('send','');
+    current=null; log.replaceChildren(); input.value=''; note('content',''); note('send','');updateThreadButton();
     for (const b of recentList.querySelectorAll('[aria-current]')) b.removeAttribute('aria-current');
   }
   function removedThread(message) {
@@ -361,7 +406,21 @@ export function mountWorkbench(root) {
     setText(find('#wb-chat-title'),thread.title || '未命名对话');
     setText(find('#wb-chat-location'),hostLabel(branch.host)+' / '+(branch.item.name || branch.item.id));
     find('#wb-chat-status').replaceChildren(statusNode(thread.status));
-    input.value=current.draft.text; updateComposer(current); note('content',transportFault?'':'正在读取对话正文…'); refresh('content');
+    input.value=current.draft.text;
+    if (slowQuery) {
+      const cached=snapshots.get(key);
+      if (cached) {
+        current.fetchedAt=cached.at;
+        current.acknowledged=cached.acknowledged;
+        applyContent(current,cached.data,true);
+      } else if (current.draft.createdHere) {
+        current.loaded=true;
+        note('content','新对话可直接发送，点「更新对话」查看回复。');
+      } else note('content','点「更新对话」读取正文，切换对话不会自动查询。');
+      updateComposer(current);updateThreadButton();
+    } else {
+      updateComposer(current);note('content',transportFault?'':'正在读取对话正文…');refresh('content');
+    }
   }
 
   function observeResults(v) {
@@ -373,15 +432,21 @@ export function mountWorkbench(root) {
       queueRead(v);
     },{root:log});
   }
-  function readable(v) { return !disposed && !transportFault && v===current && !document.hidden && document.hasFocus(); }
+  function readable(v) { return !disposed && !transportFault && !v.showingSnapshot && v===current && !document.hidden && document.hasFocus(); }
   function queueRead(v,delay=400) {
     clearTimeout(v.readTimer);
-    if (readable(v) && !v.reading && v.visible.size) v.readTimer=setTimeout(()=>acknowledge(v),delay);
+    if (!readable(v) || v.reading || !v.visible.size) return;
+    // Give the visible newest reply priority. A screen full of short older
+    // answers must not produce a burst of receipts on a rate-limited relay.
+    if (slowQuery) delay=Math.max(delay,1500,(v.nextReceiptAt || 0)-Date.now());
+    v.readTimer=setTimeout(()=>acknowledge(v),delay);
   }
   async function acknowledge(v) {
     if (!readable(v) || v.reading) return;
     const area=log.getBoundingClientRect();
-    const target=[...v.visible].find(el=>{
+    const visible=[...v.visible];
+    if (slowQuery) visible.sort((a,b)=>v.order.indexOf(b.dataset.turnId)-v.order.indexOf(a.dataset.turnId));
+    const target=visible.find(el=>{
       if (!el.isConnected || v.acknowledged.has(el.dataset.turnId)) return false;
       const box=el.getBoundingClientRect();
       return box.height>0 && Math.min(area.bottom,box.bottom,innerHeight)-Math.max(area.top,box.top,0)>=Math.min(12,box.height)
@@ -393,8 +458,11 @@ export function mountWorkbench(root) {
     try {
       await post('read',{...v.scope,turnId:id},v.readsController.signal);
       v.acknowledged.add(id); v.visible.delete(target); v.observer.unobserve(target);
-    } catch { delay=4000; }
-    finally { v.reading=false; queueRead(v,delay); }
+    } catch { delay=slowQuery?slowListInterval:4000; }
+    finally {
+      if (slowQuery) v.nextReceiptAt=Date.now()+Math.max(15000,delay);
+      v.reading=false; queueRead(v,delay);
+    }
   }
   function roundNode(v,turn) {
     const node=element('article','wb-turn'); node.dataset.round=turn.id;
@@ -474,16 +542,19 @@ export function mountWorkbench(root) {
     }
   }
   async function older(v,id) {
-    if (v!==current || v.olderController || !v.gaps.has(id) || document.hidden) return;
+    if (v!==current || v.olderController || !v.gaps.has(id) || document.hidden || (slowQuery && requests.has('content'))) return;
     const controller=new AbortController(); v.olderController=controller;
+    updateThreadButton();
     for (const b of log.querySelectorAll('[data-before]')) b.disabled=true;
     try {
       const data=await post('content',{...v.scope,beforeTurnId:id},controller.signal);
       if (v!==current || controller.signal.aborted) return;
-      renderRounds(v,data.turns,data.hasMore,id); note('content','');
+      v.showingSnapshot=false;
+      renderRounds(v,data.turns,data.hasMore,id); note('content',''); queueRead(v);
     } catch (e) { if (v===current && !controller.signal.aborted) note('content',messageOf(e),true); }
     finally {
       if (v.olderController===controller) v.olderController=null;
+      updateThreadButton();
       if (v===current) for (const b of log.querySelectorAll('[data-before]')) b.disabled=false;
     }
   }
@@ -508,7 +579,7 @@ export function mountWorkbench(root) {
       if (host?.error || host?.pending) {branch.host=host; continue;}
       if (branch.recentOnly && currentBranch(branch)) {
         if (host) branch.host=host;
-        refresh('content',null,true);
+        refresh('content',null,{verifyMissing:true});
         continue;
       }
       branches.delete(key); projectOpen.delete(key);
@@ -537,7 +608,30 @@ export function mountWorkbench(root) {
   }
   function contentVisible() { return Boolean(current && log.getClientRects().length); }
   function recentVisible() { return recentPanel.open && tree.getClientRects().length>0; }
-  async function refresh(layer,branch=null,verifyMissing=false,forceCatalog=false,reconnect=false) {
+  function applyContent(v,data,cached=false) {
+    v.summary={...v.summary,...data.thread};
+    if (!contentVisible() && !cached) return;
+    v.showingSnapshot=cached;
+    if (slowQuery && !cached) {
+      const key=keyOf(v.scope);
+      v.fetchedAt=Date.now();
+      snapshots.delete(key);
+      snapshots.set(key,{data,at:v.fetchedAt,acknowledged:v.acknowledged});
+      if (snapshots.size>12) snapshots.delete(snapshots.keys().next().value);
+    }
+    v.status=data.thread.status;
+    setText(find('#wb-chat-title'),data.thread.title || '未命名对话');
+    const status=find('#wb-chat-status');
+    if (status.firstElementChild?.dataset.status!==v.status) status.replaceChildren(statusNode(v.status));
+    renderRounds(v,data.turns,data.hasMore); v.loaded=true;
+    const latest=v.rounds.get(v.order.at(-1));
+    actions.content(v,data.thread,latest);
+    if (!cached && (latest && (latest.id===v.draft.acceptedTurnId || latest.userText===v.draft.lastSent) || Date.now()>=v.draft.followUntil)) v.draft.notice='';
+    note('content',data.thread.error || '',Boolean(data.thread.error)); updateComposer(v);
+    if (slowQuery && !cached) queueRead(v);
+  }
+  async function refresh(layer,branch=null,{verifyMissing,forceCatalog,reconnect,explicit}={}) {
+    if (!modeReady || (slowQuery && layer==='content' && !explicit)) return;
     if ((transportFault && !reconnect) || document.hidden || disposed || (layer==='content' && !(contentVisible() || (verifyMissing && current))) ||
         (layer==='recent' && (!recentVisible() || (recentUnsupported && !manual && !forceCatalog))) ||
         (branch && (!branch.rendered || !tree.getClientRects().length || branch.host.error || branch.host.pending))) return;
@@ -546,6 +640,10 @@ export function mountWorkbench(root) {
     clearTimeout(timers.get(key)); timers.delete(key);
     const controller=new AbortController(), v=current;
     const token={controller}; requests.set(key,token);
+    if (slowQuery && layer==='content') {
+      updateThreadButton();note('content',v.loaded?'':'正在读取对话正文…');
+    }
+    if (slowQuery && branch) displayTree();
     let waitingForNewThread=false;
     const payload=['projects','recent'].includes(layer)?(manual || forceCatalog?{refresh:true}:{}):branch?branch.scope:v.scope;
     token.promise=(async()=>{
@@ -555,11 +653,13 @@ export function mountWorkbench(root) {
         if (reconnect) {
           transportFault=null; note('transport','');
           if (current) {current.toolStamp=null;current.checkedModel=false;}
+          updateThreadButton();
+          if (slowQuery) displayTree();
         }
         if (layer==='projects') {
           if (!find('#wb-tree-note').classList.contains('wb-error') || catalogError) note('tree','');
           catalogError=false; updateHosts(data);
-          if(!requests.has('recent') && !timers.has('recent')) refresh('recent');
+          if(!slowQuery && !requests.has('recent') && !timers.has('recent')) refresh('recent');
         } else if (layer==='recent') {
           recentUnsupported=false; recentPending=Boolean(data.pending);
           recentSettled=!recentPending && !data.unavailableHosts?.length;
@@ -570,7 +670,7 @@ export function mountWorkbench(root) {
           if(JSON.stringify(rows)!==JSON.stringify(recentRows)) {recentRows=rows;drawRecent();}
           restoreSelection();
           const unavailable=(data.unavailableHosts || []).map(h=>h.name || h.id);
-          note('recent',[recentPending?'正在读取其他主机…':!rows.length?'暂无最近对话。':'',unavailable.length?'暂时无法连接：'+unavailable.join('、'):''].filter(Boolean).join(' '),Boolean(unavailable.length));
+          note('recent',[recentPending?(slowQuery?'部分主机正在连接，稍后可刷新列表。':'正在读取其他主机…'):!rows.length?'暂无最近对话。':'',unavailable.length?'暂时无法连接：'+unavailable.join('、'):''].filter(Boolean).join(' '),Boolean(unavailable.length));
         } else if (layer==='threads') {
           const selected=currentBranch(branch)?current:null;
           const unlisted=selected && !data.threads.some(t=>t.id===selected.id);
@@ -586,31 +686,22 @@ export function mountWorkbench(root) {
           const version=JSON.stringify(rows);
           const changed=version!==branch.version || branch.error;
           Object.assign(branch,{threads:rows,version,loaded:true,error:''});
-          if (changed) displayTree();
-          if (unlisted) refresh('content',null,true);
+          if (changed && !slowQuery) displayTree();
+          if (unlisted) refresh('content',null,{verifyMissing:true});
         } else if (v===current) {
-          v.summary={...v.summary,...data.thread};
-          if (!contentVisible()) return;
-          v.status=data.thread.status;
-          setText(find('#wb-chat-title'),data.thread.title || '未命名对话');
-          const status=find('#wb-chat-status');
-          if (status.firstElementChild?.dataset.status!==v.status) status.replaceChildren(statusNode(v.status));
-          renderRounds(v,data.turns,data.hasMore); v.loaded=true;
-          const latest=v.rounds.get(v.order.at(-1));
-          actions.content(v,data.thread,latest);
-          if (latest && (latest.id===v.draft.acceptedTurnId || latest.userText===v.draft.lastSent) || Date.now()>=v.draft.followUntil) v.draft.notice='';
-          note('content',data.thread.error || '',Boolean(data.thread.error)); updateComposer(v);
+          applyContent(v,data);
         }
       } catch (e) {
         if (!controller.signal.aborted && !disposed) {
           if (layer==='content' && e.status===404 && v===current) {
             if (v.syncUntil>Date.now() || (v.syncUntil && v.draft.sending)) {
               waitingForNewThread=true; v.loaded=false; updateComposer(v);
-              note('content','正在同步新对话，可先输入消息。');
+              note('content',slowQuery?'新对话仍在同步，请稍后点「更新对话」。':'正在同步新对话，可先输入消息。');
             } else {
               const owner=branchFor(v.scope);
               if (owner) {stopLayer(owner.key);owner.recent.delete(v.id);owner.threads=owner.threads.filter(t=>t.id!==v.id);owner.version='';}
               const key=keyOf(v.scope), index=recentRows.findIndex(row=>recentKey(row)===key);
+              snapshots.delete(key);
               if(index>=0) {unavailableRecent.set(key,Date.now()+60000);recentRows.splice(index,1);drawRecent();}
               removedThread('这条对话已移除或无法访问，请重新选择。');
               if(index>=0) (recentList.children[index] || recentList.lastElementChild || recentPanel.querySelector('summary')).focus({preventScroll:true});
@@ -620,7 +711,7 @@ export function mountWorkbench(root) {
             if (recentUnsupported) {recentSettled=true;recentRows=[];drawRecent();restoreSelection();}
             note('recent',recentUnsupported?'当前后端未提供最近对话，可从项目树打开。':messageOf(e),!recentUnsupported);
           } else if (branch) {
-            branch.error=messageOf(e); displayTree();
+            branch.error=messageOf(e); if (!slowQuery) displayTree();
           } else {
             if (layer==='projects') catalogError=true;
             note(layer==='projects'?'tree':'content',messageOf(e),true);
@@ -629,10 +720,12 @@ export function mountWorkbench(root) {
       } finally {
         if (requests.get(key)===token) {
           requests.delete(key);
+          if (slowQuery && layer==='content') updateThreadButton();
+          if (slowQuery && branch) displayTree();
           const active=v?.status==='active' || (v?.draft.notice && Date.now()<v.draft.followUntil);
           const interval=(layer==='projects' && hosts.some(h=>h.pending)) || (layer==='recent' && recentPending)?refreshMs.connecting:
             layer==='content' && (active || waitingForNewThread)?refreshMs.generating:refreshMs[layer];
-          if (!transportFault && !document.hidden && !disposed && (layer!=='content' || contentVisible()) &&
+          if (!slowQuery && !transportFault && !document.hidden && !disposed && (layer!=='content' || contentVisible()) &&
             (layer!=='recent' || (recentVisible() && !recentUnsupported))) timers.set(key,setTimeout(()=>refresh(layer,branch),interval));
         }
       }
@@ -649,12 +742,12 @@ export function mountWorkbench(root) {
     if (!v || sendButton.disabled) return;
     const draft=v.draft, text=input.value, skills=selectedSkills(draft), same=matchesRetry(draft);
     const operation=same?draft.retry:{requestId:crypto.randomUUID(),text,...(skills.length && {skills}),...(v.steerId && {expectedTurnId:v.steerId})};
-    draft.retry=operation; draft.sending=true; draft.error=''; draft.notice=''; persistDraft(v); updateComposer(v);
+    draft.retry=operation; draft.sending=true; draft.error=''; draft.notice=''; persistDraft(v); updateComposer(v);updateThreadButton();
     try {
       const response=await post('send',{...v.scope,...operation},life.signal);
       if (response.accepted!==true) throw new Error('服务尚未确认发送，请重试。');
       draft.retry=null; draft.unknown=false; draft.lastSent=text; draft.acceptedTurnId=response.turnId; draft.followUntil=Date.now()+10000;
-      draft.notice=response.mode==='steer'?'提示已追加到当前轮。':'已发送，正在等待回复。';
+      draft.notice=slowQuery?'已发送。点「更新对话」查看进展。':response.mode==='steer'?'提示已追加到当前轮。':'已发送，正在等待回复。';
       if (draft.text===text && JSON.stringify(selectedSkills(draft))===JSON.stringify(skills)) {draft.text='';draft.mentions=[];}
       if (current===v) picker.hide();
       if (current===v && input.value!==draft.text) input.value=draft.text;
@@ -667,8 +760,9 @@ export function mountWorkbench(root) {
       draft.sending=false; persistDraft(v);
       if (current?.draft===draft && !disposed) {
         if (input.value!==draft.text) input.value=draft.text;
-        updateComposer(current); stopLayer('content'); refresh('content');
-        const branch=branchFor(v.scope); if (branch) refresh('threads',branch);
+        updateComposer(current);updateThreadButton();
+        if (!slowQuery) {stopLayer('content'); refresh('content');}
+        const branch=branchFor(v.scope); if (!slowQuery && branch) refresh('threads',branch);
       }
     }
   }
@@ -688,6 +782,7 @@ export function mountWorkbench(root) {
       stopLayer(key);
       if (!branch.threads.some(t=>t.id===data.thread.id)) branch.threads.unshift(data.thread);
       branch.recent.set(data.thread.id,{thread:data.thread,until:Date.now()+newThreadSyncMs});
+      if (slowQuery) drafts.set(keyOf({...branch.scope,threadId:data.thread.id}),{text:'',mentions:[],createdHere:true});
       branch.version='';
       if (navigation===intent && branch.rendered) { chooseThread(branch,data.thread); input.focus({preventScroll:true}); }
       displayTree();forceRecent();
@@ -701,20 +796,50 @@ export function mountWorkbench(root) {
     } finally { attempt.pending=false; if (!disposed) displayTree(); }
   }
   function stopAll() {
+    clearTimeout(branchTimer);
     for (const key of new Set([...timers.keys(),...requests.keys()])) stopLayer(key);
   }
+  function scheduleDirectory() {
+    clearTimeout(timers.get('directory'));
+    if (transportFault || document.hidden || disposed) return;
+    timers.set('directory',setTimeout(()=>refreshDirectory(),Math.max(0,nextListAt-Date.now())));
+  }
+  function refreshDirectory() {
+    if (slowListTask || document.hidden || disposed || (transportFault && !manual)) return slowListTask;
+    clearTimeout(timers.get('directory'));
+    refreshButton.disabled=true;
+    slowListTask=(async()=>{
+      await refresh('projects',null,{reconnect:Boolean(transportFault),forceCatalog:manual});
+      if (!disposed && !transportFault && !document.hidden) await refresh('recent');
+    })().finally(()=>{
+      slowListTask=null;
+      refreshButton.disabled=false;
+      nextListAt=document.hidden && !projectsVersion ? 0 : Date.now()+slowListInterval;
+      scheduleDirectory();
+    });
+    return slowListTask;
+  }
   function pollAll() {
+    if (!modeReady) return;
+    if (slowQuery) {
+      if (Date.now()>=nextListAt) return refreshDirectory();
+      scheduleDirectory();
+      return;
+    }
     const jobs=[refresh('projects'),refresh('recent'),refresh('content')];
     for (const branch of branches.values()) if (branch.rendered) jobs.push(refresh('threads',branch));
     return Promise.all(jobs);
   }
   async function manualRefresh() {
     if (manual) return;
-    manual=true; refreshButton.disabled=true; stopAll();
+    if (!modeReady) return startWorkbench();
+    manual=true; refreshButton.disabled=true;
     try {
+      if (slowQuery) return await refreshDirectory();
+      stopAll();
       if (!transportFault) {await pollAll();return;}
       // Probe once before restarting any dependent requests or read receipts.
-      await refresh('projects',null,false,true,true);
+      await refresh('projects',null,{forceCatalog:true,reconnect:true});
       if (!transportFault) {
         syncLists();
         await refresh('content');
@@ -723,8 +848,13 @@ export function mountWorkbench(root) {
     } finally { manual=false; refreshButton.disabled=false; }
   }
   function updateVisibility() {
-    if (disposed) return;
+    if (disposed || !modeReady) return;
     syncLists();
+    if (slowQuery) {
+      if (current && contentVisible()) queueRead(current);
+      else if (current) {stopLayer('content');current.olderController?.abort();clearTimeout(current.readTimer);}
+      return;
+    }
     if (document.hidden || !recentVisible()) stopLayer('recent');
     else if (!requests.has('recent') && !timers.has('recent')) refresh('recent');
     if (document.hidden || !contentVisible()) {
@@ -748,6 +878,10 @@ export function mountWorkbench(root) {
       const open=b.getAttribute('aria-expanded')!=='true';
       if (filter.value.trim()) filteredHosts.set(host.id,open); else {hostOpen.set(host.id,open); saveTree();}
       displayTree();
+    } else if (b.dataset.wbUpdateList) {
+      clearTimeout(branchTimer);
+      const branch=branchKey(b,b.dataset.wbUpdateList);
+      if (branch) refresh('threads',branch);
     } else if (b.dataset.wbProject) {
       const branch=branchKey(b,b.dataset.wbProject);
       if (!branch) return;
@@ -755,6 +889,21 @@ export function mountWorkbench(root) {
       if (filter.value.trim()) filteredProjects.set(branch.key,open);
       else {if (open) projectOpen.add(branch.key); else projectOpen.delete(branch.key); saveTree();}
       displayTree();
+      if (slowQuery) {
+        clearTimeout(branchTimer);
+        if (open && !branch.loaded) {
+          if (openingBranch && openingBranch!==branch && requests.has(openingBranch.key)) {
+            stopLayer(openingBranch.key);
+            displayTree();
+          }
+          branchTimer=setTimeout(async()=>{
+            if (requests.has(branch.key)) return;
+            openingBranch=branch;
+            try {await refresh('threads',branch);}
+            finally {if (openingBranch===branch) openingBranch=null;}
+          },300);
+        }
+      }
     } else if (b.dataset.wbThread) {
       const branch=branchKey(b,b.dataset.projectId), thread=branch?.threads.find(t=>t.id===b.dataset.wbThread);
       if (thread) {note('tree',''); chooseThread(branch,thread);}
@@ -773,6 +922,7 @@ export function mountWorkbench(root) {
     (list.querySelector('[aria-current="page"]') || filter).focus({preventScroll:true});
   },opts);
   refreshButton.addEventListener('click',manualRefresh,opts);
+  updateButton.addEventListener('click',()=>refresh('content',null,{explicit:true}),opts);
   find('#wb-resolve-send').addEventListener('click',()=>{
     if (!current?.draft.unknown || current.draft.sending) return;
     current.draft.retry=null; current.draft.unknown=false; current.draft.error='';
@@ -804,6 +954,7 @@ export function mountWorkbench(root) {
   find('#wb-compose').addEventListener('submit',event=>{event.preventDefault();send();},opts);
   document.addEventListener('visibilitychange',()=>{
     if (document.hidden) {
+      if (slowQuery && current && requests.has('content') && !current.loaded) note('content','点「更新对话」读取正文。');
       stopAll();
       current?.olderController?.abort();
       if (current) clearTimeout(current.readTimer);
@@ -812,9 +963,38 @@ export function mountWorkbench(root) {
   window.addEventListener('focus',()=>{if (current) queueRead(current);},opts);
   window.addEventListener('blur',()=>{if (current) clearTimeout(current.readTimer);},opts);
   window.addEventListener('resize',updateVisibility,opts);
-  note('tree','正在读取主机与项目…'); pollAll();
+  async function startWorkbench() {
+    refreshButton.disabled=true;
+    note('tree','正在读取后端设置…');
+    try {
+      // Read local metadata before the first business request. In particular,
+      // no parallel discovery calls should reach a rate-limited provider.
+      const res=await fetch('/api/workbench/backends',{cache:'no-store',signal:AbortSignal.any([life.signal,AbortSignal.timeout(10000)])});
+      const info=await res.json();
+      if (disposed) return;
+      if (!res.ok || !Array.isArray(info?.backends)) throw new Error(info?.error || '无法读取后端设置。');
+      slowQuery=info.backends.find(b=>b.id===info.active)?.slowQuery===true;
+      modeReady=true;
+      if (slowQuery) {
+        updateButton.hidden=false;
+        root.classList.add('wb-slow');
+        const badge=element('span','wb-mode-badge','慢查询');
+        badge.title='主机与最近对话每 5 分钟刷新一次，对话正文手动更新。';
+        find('.wb-head h1').append(badge);
+        refreshButton.textContent='刷新列表';
+        refreshButton.title='刷新主机、项目和最近对话';
+        setText(find('#wb-chat-empty'),'选中对话后，点「更新对话」查看正文。');
+      }
+      note('tree','正在读取主机与项目…');
+    } catch (error) {
+      if (!disposed) note('tree',messageOf(error)+' 请点击「刷新」重试。',true);
+      return;
+    } finally {refreshButton.disabled=false;}
+    pollAll();
+  }
+  startWorkbench();
   return ()=>{
     disposed=true; stopAll();
-    closeThread(); life.abort(); root.replaceChildren(); root.classList.remove('wb-root'); document.body.classList.remove('wb-page');
+    closeThread(); life.abort(); root.replaceChildren(); root.classList.remove('wb-root','wb-slow'); document.body.classList.remove('wb-page');
   };
 }

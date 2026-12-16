@@ -79,7 +79,7 @@ test('a reported transport fault pauses background queries and read receipts unt
     }
     const op=path.split('/').at(-1); calls.push(op);
     const reply=(status,data)=>res.writeHead(status,{'Content-Type':'application/json','X-Workbench-Backend':'example'}).end(JSON.stringify(data));
-    if (op==='backends') {reply(200,{active:'example',backends:[{id:'example',label:'测试插件',source:'installed'}]});return;}
+    if (op==='backends') {reply(200,{active:'example',backends:[{id:'example',label:'测试插件',source:'installed',slowQuery:false}]});return;}
     if (phase==='starting') {
       if (op==='projects') {await firstProject.promise; reply(200,{hosts});}
       else reply(502,{code:'transport_unavailable',error:'无效的工作台答复'});
@@ -116,16 +116,16 @@ test('a reported transport fault pauses background queries and read receipts unt
   await command('Page.bringToFront');
   await wait(banner+'.includes("接收端版本") && '+banner+'.includes("机器人回调")');
   firstProject.resolve(); await delay(150);
-  assert.deepEqual(calls.slice().sort(),['projects','recent']);
+  assert.deepEqual(calls.slice().sort(),['backends','projects','recent']);
   assert.equal(await evalJs('!!'+el('[data-wb-host]')),false,'late results from before the fault are discarded');
   await click('#wb-backends');await wait('!!'+el('.wb-backend-active'));await click('.wb-backend-dialog .wb-close');
   const other=await command('Target.createTarget',{url:'about:blank',background:false});
   await command('Target.activateTarget',{targetId:other.targetId});await wait('document.hidden');
   await command('Target.activateTarget',{targetId:tabId});await command('Page.bringToFront');await wait('!document.hidden');
   await command('Target.closeTarget',{targetId:other.targetId});
-  await delay(225);assert.equal(calls.length,3,'management remains available and focus changes do not resume polling');
+  await delay(225);assert.equal(calls.length,4,'management remains available and focus changes do not resume polling');
   phase='offline';await click('#wb-refresh');await wait('!'+el('#wb-refresh')+'.disabled');await delay(225);
-  assert.deepEqual(calls.slice(3),['projects'],'one failed manual probe, no follow-up requests');
+  assert.deepEqual(calls.slice(4),['projects'],'one failed manual probe, no follow-up requests');
   phase='healthy';await click('#wb-refresh');await wait(banner+'==="" && !!'+el('[data-wb-project]'));
   await until(()=>recentAttempts>=3,'ordinary business 400 and 403 did not stop subsequent reads');
   await click('[data-wb-project]');await wait('!!'+el('[data-wb-thread]'));phase='read-offline';
@@ -167,9 +167,10 @@ test('workbench in Edge keeps host, pagination, sends, visible read receipts and
       }
       const action=path.split('/').at(-1);
       let raw=''; for await(const chunk of req) raw+=chunk;
-      const args=JSON.parse(raw), selected=req.headers['x-workbench-backend'];
+      const args=raw ? JSON.parse(raw) : {}, selected=req.headers['x-workbench-backend'];
       requests.push({action,args,selected});
       const reply=(status,data)=>{res.writeHead(status,{'Content-Type':'application/json','X-Workbench-Backend':backend});res.end(JSON.stringify(data));};
+      if (action==='backends') {reply(200,{active:backend,backends:[{id:backend,source:'installed',slowQuery:false}]});return;}
       if (selected && selected!==backend) {reply(412,{error:'已切换后端'});return;}
       if (action==='projects') {reply(200,{hosts:hosts()});return;}
       const mainProject = args.connectionId==='ubuntu' && args.projectId==='shared';
@@ -318,7 +319,7 @@ test('workbench in Edge keeps host, pagination, sends, visible read receipts and
   await until(()=>records('send').length===3,'steer request');
   assert.equal(records('send').at(-1).args.expectedTurnId,'live');
   assert.ok(records('send').every(x=>x.args.connectionId==='ubuntu' && x.args.projectId==='shared' && x.args.threadId==='stable'));
-  assert.ok(requests.every(x=>x.selected==='fixture-a' || (!x.selected && ['projects','recent'].includes(x.action))));
+  assert.ok(requests.every(x=>x.selected==='fixture-a' || (!x.selected && ['backends','projects','recent'].includes(x.action))));
   const other=await command('Target.createTarget',{url:'about:blank',background:false});
   await command('Target.activateTarget',{targetId:other.targetId});
   await inPage('document.hidden && !document.hasFocus()');
@@ -410,7 +411,7 @@ test('recent chats open the correct host and installed backends keep drafts and 
   const requests=[], backends=[{id:'base',label:'内置测试',source:'builtin'},{id:'broken',label:'无法启动的后端',source:'configured'}];
   const firstCatalog=Promise.withResolvers(), delayedCatalog=Promise.withResolvers();
   let active='base', recentCalls=0, rejected=true, brokenProjects=false, listingFailure=false, firstProjects=true, obsoleteProjects=false, archived=false;
-  const list=()=>({active,backends});
+  const list=()=>({active,backends:backends.map(b=>({...b,slowQuery:false}))});
   const server=createServer(async(req,res)=>{
     const pathname=new URL(req.url,'http://localhost').pathname;
     if(pathname==='/workbench/plugins/example-backend.tgz'){res.writeHead(200,{'Content-Type':'application/gzip'}).end(archive);return;}
@@ -571,6 +572,168 @@ test('recent chats open the correct host and installed backends keep drafts and 
   assert.equal(requests.filter(r=>r.action==='send').length,1);
 });
 
+test('slow-query plugins only fetch selected chat content on demand and serialize five-minute directory updates in Edge',
+  {skip:!existsSync(edge),timeout:90000},async t=>{
+  const calls=[], selection=Promise.withResolvers(), gates=[];
+  let slow=true, inactiveSlow=false, failToggle=true, generated='';
+  function gate() {
+    const wait=Promise.withResolvers();gates.push(wait);return wait;
+  }
+  let waitProjects=gate(), waitContent;
+  const backends=()=>({active:'bridge',backends:[
+    {id:'bridge',label:'办公中继',source:'installed',slowQuery:slow},
+    {id:'secondary',label:'备用插件',source:'installed',slowQuery:inactiveSlow},
+    {id:'simulator',source:'builtin',slowQuery:false},
+  ]});
+  const hosts=['local','remote'].map(id=>({id,name:id,kind:id==='local'?'local':'ssh',projects:[{id:'p',name:'项目'}]}));
+  const rows=hosts.map(({id})=>({connectionId:id,projectId:'p',projectName:'项目',connectionName:id,
+    id:'same',title:'对话 '+id,status:'idle',recencyAt:100}));
+  const server=createServer(async(req,res)=>{
+    const path=new URL(req.url,'http://localhost').pathname;
+    if (!path.startsWith('/api/workbench/')) {
+      const file=path==='/workbench'?'index.html':path.slice(1);
+      if (!assets.has(file)) {res.writeHead(404).end();return;}
+      const type=file.endsWith('.js')?'text/javascript':file.endsWith('.css')?'text/css':'text/html';
+      res.writeHead(200,{'Content-Type':type+'; charset=utf-8'}).end(await readFile(new URL('../public/'+file,import.meta.url)));return;
+    }
+    const op=path.slice('/api/workbench/'.length), raw=(await Array.fromAsync(req)).join('');
+    const args=raw?JSON.parse(raw):{},selected=req.headers['x-workbench-backend'];
+    calls.push({op,args,method:req.method,selected,slowHeader:req.headers['x-workbench-slow-query'],at:Date.now()});
+    const reply=(data,status=200)=>res.writeHead(status,{'Content-Type':'application/json','X-Workbench-Backend':'bridge'}).end(JSON.stringify(data));
+    if (op==='backends') {await selection.promise;reply(backends());return;}
+    if (op==='backends/query-mode') {
+      if (args.id==='secondary') {
+        if (failToggle) {failToggle=false;reply({error:'暂时无法保存测试配置'},503);return;}
+        inactiveSlow=args.slowQuery;
+      } else if (args.id==='bridge') slow=args.slowQuery;
+      reply(backends());return;
+    }
+    if (op==='projects') {if (waitProjects) await waitProjects.promise;reply({hosts});return;}
+    if (op==='recent') {reply({threads:rows});return;}
+    if (op==='threads') {reply({threads:rows.filter(r=>r.connectionId===args.connectionId)});return;}
+    if (op==='send') {
+      generated='第一段生成内容';reply({accepted:true,mode:'start',turnId:'live'});return;
+    }
+    if (op==='content') {
+      if (waitContent) await waitContent.promise;
+      const thread=rows.find(r=>r.id===args.threadId && r.connectionId===args.connectionId && r.projectId===args.projectId);
+      if (!thread) {reply({error:'错误的会话范围'},404);return;}
+      if (generated && args.connectionId==='local') {
+        reply({thread:{...thread,status:'active'},hasMore:false,turns:[
+          {id:'live',status:'inProgress',userText:'开始生成',assistantText:generated}]});return;
+      }
+      reply({thread,hasMore:false,turns:[{id:'done',status:'completed',userText:'核实',assistantText:'来自 '+thread.connectionId+' 的正文'}]});return;
+    }
+    if (op==='read') {reply({acknowledged:true});return;}
+    if (op==='context') {reply({usage:null,compactionStatus:null});return;}
+    reply({error:'未提供此操作'},501);
+  });
+  await new Promise(r=>server.listen(0,'127.0.0.1',r));
+  t.after(async()=>{selection.resolve();for(const g of gates)g.resolve();server.closeAllConnections();await new Promise(r=>server.close(r));});
+  const {command,evalJs,resize}=await openBrowser(t);
+  // Advance list polls without a five-minute sleep. Short timers still run
+  // normally so selection debounces and visible read receipts can fire.
+  await command('Page.addScriptToEvaluateOnNewDocument',{source:`
+    const scheduled=new Map(), originalSet=setTimeout, originalClear=clearTimeout, realNow=Date.now;
+    let offset=0;
+    Date.now=()=>realNow()+offset;
+    window.setTimeout=(fn,ms,...args)=>{
+      const timer=originalSet(fn,ms,...args);
+      if(ms>=2000) scheduled.set(timer,{due:offset+ms,run:()=>fn(...args)});
+      return timer;
+    };
+    window.clearTimeout=id=>{scheduled.delete(id);originalClear(id);};
+    window.directoryTimers=()=>[...scheduled.values()].filter(task=>task.due-offset>=295000 && task.due-offset<=300000).length;
+    window.advancePolls=ms=>{
+      offset+=ms;
+      for(const [timer,task] of [...scheduled]) {
+        if (task.due<=offset) {clearTimeout(timer);task.run();}
+      }
+    };
+  `});
+  const $=s=>'document.querySelector('+JSON.stringify(s)+')';
+  const wait=s=>until(()=>evalJs(s),s),click=s=>evalJs($(s)+'.click()');
+  const ops=()=>calls.map(c=>c.op);
+  const count=op=>calls.filter(c=>c.op===op).length;
+  const recent=host=>'[data-wb-recent*="'+host+'"]';
+  const project='[data-wb-project="p"][data-connection-id="local"]';
+  const localThread='[data-wb-thread=same][data-connection-id=local]';
+  const pendingReply=async(op,total)=>until(()=>count(op)===total,op+' received '+total+' times');
+  await resize(1280,820);await command('Page.navigate',{url:'http://127.0.0.1:'+server.address().port+'/workbench'});
+  await command('Page.bringToFront');
+  await pendingReply('backends',1);await delay(150);
+  assert.deepEqual(ops(),['backends'],'read the local mode before any plugin request');
+  selection.resolve();await pendingReply('projects',1);await delay(150);
+  assert.deepEqual(ops(),['backends','projects'],'initial recent waits for projects');
+  waitProjects.resolve();waitProjects=null;await wait('!!'+$(recent('remote')));
+  await wait('directoryTimers()===1');
+  assert.deepEqual(ops(),['backends','projects','recent']);
+  assert.ok(calls[2].at-calls[1].at>=1350,'the slow plugin is given a gap between requests');
+  await evalJs('advancePolls(294000)');await delay(150);
+  assert.deepEqual(ops(),['backends','projects','recent'],'ordinary short list polling is disabled');
+  waitProjects=gate();
+  await evalJs('advancePolls(6000)');await pendingReply('projects',2);await delay(150);
+  assert.equal(count('recent'),1,'second catalogue cycle also waits for its first reply');
+  waitProjects.resolve();waitProjects=null;await pendingReply('recent',2);
+  await click(project);await wait('!!'+$(localThread));await click(project);await click(project);await wait('!!'+$(localThread));
+  await click(localThread);await click(recent('remote'));await click(recent('local'));
+  await wait($('#wb-chat-title')+'.textContent.includes("local")');
+  await delay(1750);
+  assert.deepEqual(ops(),['backends','projects','recent','projects','recent','threads'],'open and switch without reading hidden data');
+  await click('[data-wb-update-list="p"][data-connection-id="local"]');
+  await pendingReply('threads',2);
+  await wait('!!'+$('#wb-update-thread')+' && !'+$('#wb-update-thread')+'.hidden');
+  await click('#wb-update-thread');await wait($('#wb-transcript')+'.textContent.includes("来自 local 的正文")');
+  await until(()=>calls.some(c=>c.op==='read' && c.args.connectionId==='local'),'explicitly shown local result acknowledged');
+  assert.equal(count('context')+count('models'),0,'no implicit supplementary metadata reads');
+  await click(recent('remote'));
+  await wait('!'+$('#wb-transcript')+'.textContent.includes("来自 local 的正文")');
+  waitContent=gate();
+  await click('#wb-update-thread');await pendingReply('content',2);await click('#wb-update-thread');
+  await click(recent('local'));await wait($('#wb-transcript')+'.textContent.includes("来自 local 的正文")');
+  waitContent.resolve();waitContent=null;await delay(1750);
+  assert.equal(await evalJs($('#wb-transcript')+'.textContent.includes("来自 remote 的正文")'),false,'late reply cannot replace selected scope');
+  assert.deepEqual(calls.filter(c=>c.op==='content').map(c=>c.args),['local','remote'].map(connectionId=>({connectionId,projectId:'p',threadId:'same'})));
+  assert.equal(count('read'),1,'returning to a cached chat does not send another receipt');
+  await click('#wb-refresh');await pendingReply('recent',3);await wait('!'+$('#wb-refresh')+'.disabled');
+  assert.equal(count('content'),2,'directory refresh never fetches chat content');
+  assert.equal(count('context')+count('models'),0);
+  const beforeSend=calls.length;
+  await evalJs('(()=>{const input='+$('#wb-input')+';input.value="开始生成";input.dispatchEvent(new Event("input",{bubbles:true}));})()');
+  await click('#wb-send');await wait($('#wb-input')+'.value===""');
+  await delay(1750);
+  assert.deepEqual(ops().slice(beforeSend),['send'],'successful send adds no automatic follow-up commands');
+  assert.deepEqual([calls[beforeSend].args.connectionId,calls[beforeSend].args.threadId,calls[beforeSend].args.text],['local','same','开始生成']);
+  await click('#wb-update-thread');await wait($('#wb-transcript')+'.textContent.includes("第一段生成内容")');
+  generated='第二段生成内容';
+  await delay(1750);
+  assert.deepEqual(ops().slice(beforeSend),['send','content'],'a generating turn does not start a poll');
+  assert.equal(await evalJs($('#wb-transcript')+'.textContent.includes("第二段生成内容")'),false);
+  await click('#wb-update-thread');await wait($('#wb-transcript')+'.textContent.includes("第二段生成内容")');
+  assert.deepEqual(ops().slice(beforeSend),['send','content','content']);
+  assert.ok(calls.filter(c=>c.op!=='backends').every(c=>c.slowHeader==='1'),'requests also select the slow peer timeout');
+
+  const checkbox=id=>'[data-wb-query-mode="'+id+'"]', dialog='.wb-backend-dialog';
+  await click('#wb-backends');await wait('!!'+$(checkbox('bridge')));
+  assert.equal(await evalJs($(checkbox('bridge'))+'.checked'),true);
+  assert.equal(await evalJs('!!'+$(checkbox('simulator'))),false);
+  await click(checkbox('secondary'));
+  await wait($(dialog+' [role=status]')+'.textContent.includes("暂时无法保存")');
+  assert.equal(await evalJs($(checkbox('secondary'))+'.checked'),false);
+  await click(checkbox('secondary'));await until(()=>inactiveSlow,'inactive backend changed');
+  await wait($(checkbox('secondary'))+'.checked && !'+$(checkbox('secondary'))+'.disabled');
+  assert.equal(await evalJs($(dialog)+'.open'),true,'changing an inactive backend keeps the current screen');
+  const beforeReload=count('backends');
+  await click(checkbox('bridge'));await until(()=>slow===false,'current backend changed');
+  await until(()=>count('backends')>beforeReload,'the new document reads the active mode');
+  await wait('!'+$(dialog)+'?.open && !!'+$(recent('local')));
+  await click(recent('remote'));
+  await wait($('#wb-transcript')+'.textContent.includes("来自 remote 的正文")');
+  assert.ok(count('content')>2,'switching the active plugin back restores automatic content loading');
+  assert.deepEqual(calls.filter(c=>c.op==='backends/query-mode').map(({method,args,selected})=>({method,args,selected})),
+    ['secondary','secondary','bridge'].map(id=>({method:'POST',args:{id,slowQuery:id==='secondary'},selected:'bridge'})));
+});
+
 test('workbench actions and skill references follow the actual project and conversation in Edge',
   {skip:!existsSync(edge),timeout:60000},async t=>{
   const requests=[],late=Promise.withResolvers();
@@ -587,9 +750,10 @@ test('workbench actions and skill references follow the actual project and conve
       res.end(await readFile(new URL('../public/'+asset,import.meta.url)));return;
     }
     let raw='';for await(const part of req)raw+=part;
-    const action=path.split('/').at(-1), data=JSON.parse(raw); requests.push({action,data});
+    const action=path.split('/').at(-1), data=raw ? JSON.parse(raw) : {}; requests.push({action,data});
     function reply(result,status=200){res.writeHead(status,{'Content-Type':'application/json','X-Workbench-Backend':'action-fixture'});res.end(JSON.stringify(result));}
-    if(action==='projects') reply({hosts});
+    if(action==='backends') reply({active:'action-fixture',backends:[{id:'action-fixture',source:'installed',slowQuery:false}]});
+    else if(action==='projects') reply({hosts});
     else if(action==='threads') reply({threads:data.projectId==='alpha'?['first','second'].map(chat):[]});
     else if(action==='content') {
       const active=live && data.threadId==='first';

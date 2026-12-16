@@ -103,7 +103,7 @@ export async function createTransportBackend(createBackend,{sessionId,timeoutMs=
   }
   session=channel.sessionId ?? sessionId ?? 'workbench-'+randomUUID();
 
-  function request(operation,args={}) {
+  function request(operation,args={},slowQuery=false) {
     if (closed) return Promise.reject(fail(503,'工作台消息传输已关闭。'));
     validateWorkbenchArgs(operation,args);
     const id=randomUUID(), envelope=encode(session,operation,{id,args});
@@ -112,7 +112,7 @@ export async function createTransportBackend(createBackend,{sessionId,timeoutMs=
       const call=take(id);
       if (call) call.reject(writing ? unknownOutcome() : fail(status,text,'transport_unavailable'));
     };
-    const timer=setTimeout(()=>rejectDelivery(504,'等待工作台答复超时，请检查机器人回调、接收端版本和插件的收件通道。'),timeoutMs);
+    const timer=setTimeout(()=>rejectDelivery(504,'等待工作台答复超时，请检查机器人回调、接收端版本和插件的收件通道。'),slowQuery ? 90_000 : timeoutMs);
     pending.set(id,{...deferred,writing,timer});
     // Register before send: the peer can call onMessage synchronously. An
     // acknowledgement of delivery can also arrive after the actual result.
@@ -121,7 +121,7 @@ export async function createTransportBackend(createBackend,{sessionId,timeoutMs=
     } catch { rejectDelivery(503,'工作台消息未能送达。'); }
     return deferred.promise;
   }
-  const backend=Object.fromEntries(workbenchOperations.map(op=>[op,async args=>request(op,args)]));
+  const backend=Object.fromEntries(workbenchOperations.map(op=>[op,async (args,slowQuery)=>request(op,args,slowQuery)]));
   backend.dispose=()=>{
     if (!closed) {
       closed=true;

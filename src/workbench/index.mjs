@@ -5,7 +5,8 @@ import { workbenchOperations } from './contract.mjs';
 import { createTransportBackend, createTransportPeer } from './transport.mjs';
 import { backendError, validBackendId } from './plugin-package.mjs';
 import { parseNpmPackage } from './npm-package.mjs';
-import { pluginStorage } from './plugin-storage.mjs';
+import { declaredSlowQuery, pluginStorage } from './plugin-storage.mjs';
+import { QueryScheduler } from './query-scheduler.mjs';
 
 const defaultConfig = fileURLToPath(new URL('./config.json', import.meta.url));
 const builtInBackends = join(dirname(defaultConfig), 'backends');
@@ -79,12 +80,30 @@ export function createWorkbench({ sendSimulatorCommand, dataDir, configPath = pr
   const simulatorPeer = createTransportPeer(sendSimulatorCommand ?? (() => { throw backendError(503,'模拟器服务暂不可用。'); }));
   let current, activeBackend, closed = false, mutations = Promise.resolve();
   const retiring = new Map();
+  const schedulers = new Map();
+
+  function scheduler(candidate) {
+    const key = candidate.source+'/'+candidate.id;
+    if (!schedulers.has(key)) {
+      const ready = (async()=>{
+        const slow = candidate.source!=='builtin' && (await storage.queryMode(candidate) ?? candidate.slowQuery === true);
+        return new QueryScheduler(slow);
+      })().catch(error=>{schedulers.delete(key);throw error;});
+      schedulers.set(key,ready);
+    }
+    return schedulers.get(key);
+  }
+
+  function instanceOf(ready) {
+    return {ready,calls:new Set(),lifetime:new AbortController()};
+  }
 
   // Swapping the current instance stops new calls immediately. Existing
   // calls keep their original connections until the last response settles.
   function retire(instance) {
     if (!instance) return;
-    const dispose = () => instance.disposal ??= instance.ready.then(handle=>disposeBackend(handle.backend),()=>{});
+    instance.lifetime.abort(backendError(412,'工作台后端已切换，请刷新后重试。'));
+    const dispose = () => instance.disposal ??= (instance.loaded ?? instance.ready).then(handle=>disposeBackend(handle.backend),()=>{});
     const cleanup = Promise.allSettled([...instance.calls]).then(dispose);
     retiring.set(instance,{cleanup,dispose});
     cleanup.finally(()=>retiring.delete(instance));
@@ -95,7 +114,7 @@ export function createWorkbench({ sendSimulatorCommand, dataDir, configPath = pr
       for (const [kind,path] of directories) {
         if (source && kind !== source) continue;
         const entry = await findEntry(path,id);
-        if (entry) return {id,source:kind,entry};
+        if (entry) return {id,source:kind,entry,slowQuery:kind==='configured' && await declaredSlowQuery(join(path,id))};
       }
     }
     if (source === 'installed') {
@@ -107,8 +126,7 @@ export function createWorkbench({ sendSimulatorCommand, dataDir, configPath = pr
 
   async function initial() {
     const saved = await storage.selection();
-    const candidate = await locate(saved?.id ?? await configuredId(config),saved?.source);
-    return instantiate(candidate,simulatorPeer);
+    return locate(saved?.id ?? await configuredId(config),saved?.source);
   }
 
   async function listBackends() {
@@ -127,17 +145,24 @@ export function createWorkbench({ sendSimulatorCommand, dataDir, configPath = pr
         if (!validBackendId(id) || (entries.has(id) && !selected) || (!dir.isDirectory() && !dir.isSymbolicLink())) continue;
         // A broken deployment directory does not prevent choosing a working one.
         try { if (!await findEntry(path,id)) continue; } catch { continue; }
-        entries.set(id,{id,label:source==='builtin' && id==='simulator' ? '聊天模拟器' : id,source});
+        entries.set(id,{id,label:source==='builtin' && id==='simulator' ? '聊天模拟器' : id,source,
+          slowQuery:source==='configured' && await declaredSlowQuery(join(path,id))});
       }
     }
-    for (const {id,label,version,source} of await storage.list()) {
-      if (!entries.has(id) || (saved?.id === id && saved.source === source)) entries.set(id,{id,label,version,source});
+    for (const {id,label,version,source,slowQuery} of await storage.list()) {
+      if (!entries.has(id) || (saved?.id === id && saved.source === source)) entries.set(id,{id,label,version,source,slowQuery});
     }
     // Listing and installing never import provider code.
     const selected = entries.get(saved ? saved.id : configured);
     const usable = selected && (saved ? saved.source === selected.source : selected.source !== 'installed');
     const active = activeBackend?.id ?? (usable ? selected.id : null);
-    return {active,backends:[...entries.values()].sort((a,b)=>a.id.localeCompare(b.id))};
+    const backends = await Promise.all([...entries.values()].map(async item=>{
+      const gate = await scheduler(item);
+      if (gate.slow) item.slowQuery=true;
+      else delete item.slowQuery;
+      return item;
+    }));
+    return {active,backends:backends.sort((a,b)=>a.id.localeCompare(b.id))};
   }
 
   // Browser requests can overlap. Management changes are serialized; ordinary
@@ -149,27 +174,57 @@ export function createWorkbench({ sendSimulatorCommand, dataDir, configPath = pr
     return result;
   }
 
-  async function invoke(instance, operation, args, expectedBackend, onBackend) {
+  async function invoke(instance, operation, args, expectedBackend, onBackend, options) {
     let handle;
     try { handle = await instance.ready; }
     catch (error) { if (current === instance) current = undefined; throw loadError(error); }
-    const {backend} = handle, identity = handle.identity ?? handle.id;
-    if (instance === current) { activeBackend = handle; dispatch.backendId = identity; }
+    const identity = handle.identity ?? handle.id;
     onBackend?.(identity);
     if (expectedBackend !== undefined && expectedBackend !== identity) {
       throw Object.assign(new Error('工作台后端已切换，请重新打开对话。'), {status:412});
     }
-    return backend[operation](args);
+    const signal = options.signal ? AbortSignal.any([instance.lifetime.signal,options.signal]) : instance.lifetime.signal;
+    const gate = await scheduler(handle);
+    const checkMode = () => {
+      if (options.slowQuery !== undefined && options.slowQuery !== gate.slow) {
+        throw backendError(412,'工作台查询模式已更改，请刷新后重试。');
+      }
+    };
+    checkMode();
+    signal.throwIfAborted();
+    try {
+      instance.loaded ??= handle.backend ? Promise.resolve(handle) : instantiate(handle,simulatorPeer);
+      handle = await instance.loaded;
+    } catch (error) { if (current === instance) current=undefined; throw loadError(error); }
+    if (instance === current) { activeBackend = handle; dispatch.backendId = identity; }
+    return gate.run(slow=>{
+      checkMode();
+      return handle.backend[operation](args,slow);
+    },Object.hasOwn(args ?? {},'requestId'),signal);
   }
-  async function dispatch(operation, args, expectedBackend, onBackend) {
+  async function dispatch(operation, args, expectedBackend, onBackend, options = {}) {
     if (closed) throw backendError(503,'工作台正在关闭。');
     if (!workbenchOperations.includes(operation)) throw backendError(404,'工作台操作不存在。');
-    const instance = current ??= {ready:initial(),calls:new Set()};
-    const call = invoke(instance,operation,args,expectedBackend,onBackend);
+    const instance = current ??= instanceOf(initial());
+    const call = invoke(instance,operation,args,expectedBackend,onBackend,options);
     instance.calls.add(call);
     try { return await call; } finally { instance.calls.delete(call); }
   }
   dispatch.listBackends = listBackends;
+  dispatch.setQueryMode = (id,slowQuery,expectedBackend) => change(async()=>{
+    if (!validBackendId(id) || typeof slowQuery !== 'boolean') throw backendError(400,'插件 ID 或查询模式无效。');
+    const list = await listBackends();
+    if (expectedBackend !== undefined && expectedBackend !== list.active) throw backendError(412,'工作台后端已切换，请刷新后重试。');
+    const item = list.backends.find(entry=>entry.id===id);
+    if (!item) throw backendError(404,'找不到可配置的工作台插件。');
+    if (item.source==='builtin') throw backendError(400,'内置模拟器使用普通查询模式。');
+    const gate = await scheduler(item);
+    await storage.saveQueryMode(item,slowQuery);
+    gate.setMode(slowQuery);
+    if (slowQuery) item.slowQuery=true;
+    else delete item.slowQuery;
+    return list;
+  });
   dispatch.installBackend = bytes => change(async()=>{
     const bundle = await parseNpmPackage(bytes);
     const id = bundle.manifest.id;
@@ -200,7 +255,7 @@ export function createWorkbench({ sendSimulatorCommand, dataDir, configPath = pr
     }
     if (selected !== activeBackend) {
       const previous = current;
-      current = {ready:Promise.resolve(selected),calls:new Set()};
+      current = instanceOf(Promise.resolve(selected));
       retire(previous);
     }
     activeBackend = selected;

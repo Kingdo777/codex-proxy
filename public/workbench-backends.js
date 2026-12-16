@@ -5,6 +5,7 @@ export function backendManager({root,button,signal,reload}) {
   dialog.setAttribute('aria-labelledby','wb-backends-title');
   dialog.innerHTML='<div class="wb-dialog-form"><header><h2 id="wb-backends-title">工作台后端</h2><button class="wb-close" type="button" aria-label="关闭">×</button></header>'+
     '<div id="wb-backends-list" aria-label="可用后端"></div><button type="button" id="wb-backends-retry" class="wb-resolve" hidden>重新读取</button>'+
+    '<p id="wb-query-mode-help" hidden>慢查询每 5 分钟刷新项目和最近对话。选中对话后，点击「更新对话」加载正文。</p>'+
     '<section class="wb-plugin-upload" aria-label="插件安装">'+
     '<label class="wb-dialog-field"><span>插件文件</span><input id="wb-plugin-file" type="file" accept=".tgz"></label>'+
     '<button type="button" class="button" id="wb-plugin-install" disabled>安装插件</button>'+
@@ -28,7 +29,7 @@ export function backendManager({root,button,signal,reload}) {
   function controls() {
     file.disabled=pending; install.disabled=pending || Boolean(fileError(file.files[0]));
     close.disabled=pending; retry.disabled=pending;
-    for (const b of list.querySelectorAll('button')) b.disabled=pending;
+    for (const control of list.querySelectorAll('button, input')) control.disabled=pending;
   }
   function render(data) {
     active=data.active;
@@ -37,6 +38,16 @@ export function backendManager({root,button,signal,reload}) {
       const row=element('div','wb-backend-row'), description=element('div');
       description.append(element('strong','',item.label || item.id),
         element('small','',[item.id,item.version,sources[item.source]].filter(Boolean).join(' · ')));
+      if (item.source==='installed' || item.source==='configured') {
+        const label=element('label','wb-query-mode'), toggle=element('input');
+        toggle.type='checkbox';
+        toggle.dataset.wbQueryMode=item.id;
+        toggle.defaultChecked=item.slowQuery===true;
+        toggle.setAttribute('aria-label',(item.label || item.id)+'慢查询');
+        toggle.setAttribute('aria-describedby','wb-query-mode-help');
+        label.append(toggle,'慢查询');
+        description.append(label);
+      }
       row.append(description);
       if (item.id===active) row.append(element('span','wb-backend-active','使用中'));
       else {
@@ -46,6 +57,7 @@ export function backendManager({root,button,signal,reload}) {
       fragment.append(row);
     }
     list.replaceChildren(fragment);
+    get('#wb-query-mode-help').hidden=!list.querySelector('[data-wb-query-mode]');
     retry.hidden=true;
   }
   async function request(path,method='GET',body,contentType) {
@@ -76,7 +88,7 @@ export function backendManager({root,button,signal,reload}) {
     });
   }
   button.addEventListener('click',()=>{
-    file.value='';list.replaceChildren();retry.hidden=true;dialog.showModal();load();
+    file.value='';list.replaceChildren();get('#wb-query-mode-help').hidden=true;retry.hidden=true;dialog.showModal();load();
   },opts);
   close.addEventListener('click',()=>dialog.close(),opts);
   dialog.addEventListener('cancel',event=>{if(pending) event.preventDefault();},opts);
@@ -88,6 +100,26 @@ export function backendManager({root,button,signal,reload}) {
     const data=await request('/install','POST',f,'application/octet-stream');
     render(data); file.value=''; result('已安装 '+(data.backends.find(b=>b.id===data.installed)?.label || data.installed)+'。点击“启用”即可切换。');
   }),opts);
+  list.addEventListener('change',async event=>{
+    const toggle=event.target, id=toggle.dataset.wbQueryMode;
+    if (!id || pending) return;
+    const slowQuery=toggle.checked;
+    await run(async()=>{
+      result('正在保存慢查询设置…');
+      try {
+        const data=await request('/query-mode','POST',JSON.stringify({id,slowQuery}),'application/json');
+        const saved=data.backends.find(item=>item.id===id);
+        if (!saved || (saved.slowQuery===true)!==slowQuery) throw new Error('服务尚未确认慢查询设置，请重新读取后端列表。');
+        if (data.active===id || data.active!==active) {reload();return;}
+        render(data);
+        result('已'+(slowQuery?'开启':'关闭')+'慢查询。');
+      } catch(error) {
+        toggle.checked=toggle.defaultChecked;
+        throw error;
+      }
+    });
+    if (!signal.aborted && dialog.open) list.querySelector('[data-wb-query-mode="'+CSS.escape(id)+'"]')?.focus();
+  },opts);
   list.addEventListener('click',event=>{
     const id=event.target.closest('[data-wb-backend]')?.dataset.wbBackend;
     if (!id || id===active) return;

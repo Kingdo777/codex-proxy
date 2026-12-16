@@ -12,6 +12,10 @@
 
 在保存 Codex 项目的接收端配置办公机器人和回调地址。工作台一侧的插件使用平台提供的 `sessionId`，通过平台 SDK 发信，将同一会话中来自对端机器人的原始回复交给 `onMessage`。代理按消息内容自动区分工作台请求和普通聊天，同一会话仍可使用数字菜单。[完整接入步骤](../public/workbench-plugins/guide.md#通过真实办公会话连接两端)
 
+## 适配限频通道
+
+已安装的插件可以在「管理后端」中勾选「慢查询」。若要让新安装的插件默认启用，在包的 `package.json` 中将 `codexProxy.slowQuery` 设为布尔值 `true`。插件的 `send` 和 `onMessage` 接口保持不变。[慢查询的行为和配置](../public/workbench-plugins/guide.md#慢查询模式)
+
 ## 从源码打包
 
 在仓库根目录用 Node.js 24 或更新版本、npm 9 或更新版本执行以下命令。示例的 HTTP 客户端依赖已随源码提供，可以离线生成 `codex-proxy-example-2.0.0.tgz`。
