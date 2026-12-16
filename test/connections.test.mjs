@@ -430,6 +430,35 @@ test('steer waits for the original turn when a restored Windows conversation nee
   } finally {await router.close();}
 });
 
+test('interrupt stays on the selected WSL or SSH host with colliding IDs and rejects a Windows alias or an unreadable directory',async t=>{
+  const files=fixture(t), local=stub('windows'), calls={wsl:[],ssh:[]};
+  local.interruptTurn=async()=>assert.fail('routed an interrupt to Windows');
+  local.getThread=async id=>{
+    if (id==='unreadable') throw new Error('read failed');
+    return {id,cwd:String.raw`\\wsl.localhost\Ubuntu\work`};
+  };
+  const wslId='remote-wsl:Ubuntu', sshId='remote-ssh-discovered:fixture';
+  const desktopStateFile=files.write('desktop.json',{'remote-connection-auto-connect-by-host-id':{[wslId]:true,[sshId]:true}});
+  const fake=host=>linuxProcess(calls[host],[],request=>{
+    if(request.method==='thread/read') return {thread:{id:'shared-id',status:{type:'active'},historyMode:'paginated'}};
+    if(request.method==='thread/turns/list') return {data:[{id:host+'-turn',status:'inProgress'}]};
+  });
+  const wsl=fake('wsl'), ssh=fake('ssh');
+  const router=new CodexConnections({localClient:local,platform:'win32',desktopStateFile,spawnProcess:(exe,args)=>{
+    if(exe==='wsl.exe')return wsl(exe,args);
+    assert.equal(exe,'ssh.exe');
+    return ssh('wsl.exe',['--distribution','Ubuntu','--cd','~',args.at(-1).includes('test -S')?'sh':'codex']);
+  }});
+  t.after(()=>router.close());
+  await assert.rejects(router.forConnection().interruptTurn('shared-id','wsl-turn'),{status:409});
+  await assert.rejects(router.forConnection().interruptTurn('unreadable','wsl-turn'),{status:503});
+  assert.deepEqual(await router.forConnection(wslId).interruptTurn('shared-id','wsl-turn'),{turnId:'wsl-turn'});
+  await assert.rejects(router.forConnection(sshId).interruptTurn('shared-id','wsl-turn'),{status:409});
+  assert.deepEqual(await router.forConnection(sshId).interruptTurn('shared-id','ssh-turn'),{turnId:'ssh-turn'});
+  for (const host of ['wsl','ssh']) assert.deepEqual(calls[host].filter(r=>r.method==='turn/interrupt').map(r=>r.params),
+    [{threadId:'shared-id',turnId:host+'-turn'}]);
+});
+
 // Stub only the Linux process. This covers wsl.exe's arguments, protocol
 // initialization, and the actual list/create RPCs without requiring Windows.
 function linuxProcess(requests, nativeProjects = [], respond = () => undefined) {

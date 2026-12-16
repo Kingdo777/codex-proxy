@@ -14,6 +14,7 @@ const requests = {
   threads: { connectionId:thread.connectionId, projectId:thread.projectId },
   content: { ...thread, beforeTurnId:'earlier' },
   send: { ...thread, requestId:'submission', expectedTurnId:'running', text:'继续',skills:[{name:'docs',path:'/work/.agents/skills/docs/SKILL.md'}] },
+  interrupt: { ...thread, expectedTurnId:'running', requestId:'stop-turn' },
   read: { ...thread, turnId:'seen' },
   createThread: { connectionId:thread.connectionId, projectId:thread.projectId, requestId:'new-thread' },
   createProject: {connectionId:thread.connectionId,name:'编译器',path:'/work/compiler',requestId:'new-project'},

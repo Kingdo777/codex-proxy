@@ -179,6 +179,7 @@ class TurnTracker {
     } else if (method === 'turn/completed') {
       const turn = params.turn;
       if (turn?.id !== this.turnId) return;
+      this.finished = true;
       if (turn.status === 'completed') {
         const answer = summarizeTurn(turn).assistantText || this.answer;
         const completed = {id:turn.id,status:turn.status,hasAssistantText:Boolean(answer.trim())};
@@ -1110,6 +1111,49 @@ export class CodexClient {
     return this.turns.has(threadId);
   }
 
+  async interruptTurn(threadId, expectedTurnId) {
+    if (![threadId,expectedTurnId].every(id => typeof id === 'string' && id.length && id === id.trim())) {
+      throw Object.assign(new Error('停止生成需要明确的对话 ID 和轮次 ID。'),{status:400});
+    }
+    const stale = () => Object.assign(new Error('原来的轮次已经结束或不在此连接上运行，请刷新对话。'),{status:409});
+    const tracker = this.turns.get(threadId);
+    let transport;
+    try {
+      await this.connect();
+      transport = this.transport;
+      if (tracker) {
+        const startedId = await tracker.identity.promise;
+        if (startedId !== expectedTurnId || tracker.finished || this.turns.get(threadId) !== tracker) throw stale();
+        if (tracker.transport !== transport) throw new Error('Codex 连接已变更。');
+      } else {
+        // Shared servers can expose another client's turn. Read its current
+        // head without resuming the thread or acquiring a writer.
+        const {thread} = await this.rpc('thread/read',{threadId});
+        if (thread.id !== threadId || !visibleThread(thread) || thread.status?.type !== 'active') throw stale();
+        const latest = thread.historyMode === 'paginated'
+          ? (await this.rpc('thread/turns/list',{threadId,sortDirection:'desc',limit:1,itemsView:'notLoaded'})).data[0]
+          : (await this.rpc('thread/read',{threadId,includeTurns:true})).thread.turns.at(-1);
+        if (latest?.status !== 'inProgress' || latest.id !== expectedTurnId) throw stale();
+      }
+      if (!transport || transport !== this.transport) throw new Error('Codex 连接已变更。');
+    } catch (error) {
+      if (error.status === 409) throw error;
+      if (/thread (?:not loaded|not found)/i.test(error.message)) throw stale();
+      throw Object.assign(new Error('暂时无法确认当前运行的轮次，请刷新后重试。'),{status:503});
+    }
+    try {
+      // The server compares turnId with the active turn atomically. Never
+      // reconnect, retry or substitute a later turn after this point.
+      await this.rpc('turn/interrupt',{threadId,turnId:expectedTurnId});
+      return {turnId:expectedTurnId};
+    } catch (error) {
+      if (methodUnavailable(error,'turn/interrupt')) throw Object.assign(new Error('此 Codex 服务不支持停止生成。'),{status:501});
+      if (error.code === -32600 && /no active turn|expected active turn id|thread (?:not found|not loaded)/i.test(error.message)) throw stale();
+      if (error.code === -32602) throw Object.assign(new Error('Codex 服务拒绝了停止生成的轮次参数。'),{status:400});
+      throw Object.assign(new Error('停止请求的受理结果待确认，请刷新对话。'),{status:409,code:'outcome_unknown'});
+    }
+  }
+
   async steerTurn(threadId, text, expectedTurnId, { skills } = {}) {
     if (this.compactions.has(threadId)) throw new Error('这条对话正在压缩上下文，请稍后继续。');
     const tracker = this.turns.get(threadId);
@@ -1137,6 +1181,7 @@ export class CodexClient {
     try {
       await this.connect();
       transport = this.transport;
+      tracker.transport = transport;
       const resumed = await this.rpc('thread/resume', { threadId, excludeTurns: true });
       subscribed = true;
       if (resumed.thread.status?.type === 'active') throw new Error('这个对话正在运行，请在本轮结束后继续。');

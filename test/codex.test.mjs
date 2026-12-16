@@ -139,6 +139,85 @@ test('an immediate successful turn reports only its identity, while failed and i
   } finally {client.close();}
 });
 
+test('stop during startup waits for the accepted ID and only its matching interrupted event finishes the turn',async t=>{
+  const start=Promise.withResolvers(), requested=Promise.withResolvers(), notices=[];
+  const {client,requests}=fixture((m,send)=>{
+    if (m.method==='thread/resume') return send({id:m.id,result:{thread:{status:{type:'idle'}}}});
+    if (m.method==='turn/start') return start.resolve(()=>send({id:m.id,result:{turn:{id:'target',status:'inProgress'}}}));
+    if (m.method==='turn/interrupt') {
+      send({id:m.id,result:{}});
+      requested.resolve((threadId,id)=>send({method:'turn/completed',params:{threadId,turn:{id,status:'interrupted',items:[]}}}));
+    }
+  });
+  t.after(()=>client.close());
+  const answer=client.sendTurn('chat','hello',{onCompleted:turn=>notices.push(turn)});
+  const stale=assert.rejects(client.interruptTurn('chat','previous'),{status:409});
+  const stop=client.interruptTurn('chat','target');
+  const accept=await start.promise;
+  assert.equal(requests.some(r=>r.method==='turn/interrupt'),false);
+  accept(); await stale;
+  assert.deepEqual(await stop,{turnId:'target'});
+  const complete=await requested.promise;
+  complete('other-chat','target');complete('chat','previous');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(requests.some(r=>r.method==='thread/unsubscribe'),false);
+  complete('chat','target');
+  await assert.rejects(answer,/已中断/);
+  assert.deepEqual(requests.filter(r=>r.method==='turn/interrupt').map(r=>r.params),[{threadId:'chat',turnId:'target'}]);
+  assert.deepEqual(notices,[]);
+});
+
+test('stop on a shared connection reads the current head without resuming; stale, archived and finished turns remain untouched',async t=>{
+  const thread={id:'chat',status:{type:'active'},historyMode:'paginated'};
+  const turn={id:'target',status:'inProgress'}, params=[];
+  const {client,requests}=fixture((m,send)=>{
+    if (m.method==='thread/read') return send({id:m.id,result:{thread:{...thread,turns:[turn]}}});
+    if (m.method==='thread/turns/list') {
+      assert.deepEqual(m.params,{threadId:'chat',sortDirection:'desc',limit:1,itemsView:'notLoaded'});
+      return send({id:m.id,result:{data:[turn]}});
+    }
+    assert.equal(m.method,'turn/interrupt');params.push(m.params);
+    send({id:m.id,result:{}});
+  });
+  t.after(()=>client.close());
+  for (const id of [null,undefined,'','   ',' target']) await assert.rejects(client.interruptTurn('chat',id),{status:400});
+  assert.equal(requests.length,0);
+  assert.deepEqual(await client.interruptTurn('chat','target'),{turnId:'target'});
+  await assert.rejects(client.interruptTurn('chat','previous'),{status:409});
+  thread.historyMode='full'; turn.status='completed';
+  await assert.rejects(client.interruptTurn('chat','target'),{status:409});
+  turn.status='inProgress';
+  await client.interruptTurn('chat','target');
+  thread.archived=true; await assert.rejects(client.interruptTurn('chat','target'),{status:409});
+  delete thread.archived;thread.status.type='notLoaded';
+  await assert.rejects(client.interruptTurn('chat','target'),{status:409});
+  assert.deepEqual(params,[{threadId:'chat',turnId:'target'},{threadId:'chat',turnId:'target'}]);
+  assert.ok(!requests.some(r=>['thread/resume','thread/start','turn/start','thread/unsubscribe'].includes(r.method)));
+});
+
+test('stop distinguishes preflight failure, a native stale-ID race, missing support, and an unacknowledged interrupt',async t=>{
+  let mode='offline';const sent=[];
+  const {client,child}=fixture((m,reply)=>{
+    if(m.method==='thread/read') {
+      if(mode==='offline') return reply({id:m.id,error:{code:-32000,message:'read failed'}});
+      return reply({id:m.id,result:{thread:{id:'chat',status:{type:'active'},historyMode:'paginated'}}});
+    }
+    if(m.method==='thread/turns/list')return reply({id:m.id,result:{data:[{id:'first',status:'inProgress'}]}});
+    assert.equal(m.method,'turn/interrupt');
+    sent.push(m.params);
+    if(mode==='unsupported') return reply({id:m.id,error:{code:-32601,message:'method unavailable'}});
+    if(mode==='stale') return reply({id:m.id,error:{code:-32600,message:'expected active turn id first but found next'}});
+    child.emit('close');
+  });
+  t.after(()=>client.close());
+  await assert.rejects(client.interruptTurn('chat','first'),{status:503});
+  assert.deepEqual(sent,[]);
+  mode='stale';await assert.rejects(client.interruptTurn('chat','first'),{status:409,message:/已经结束/});
+  mode='unsupported';await assert.rejects(client.interruptTurn('chat','first'),{status:501});
+  mode='lost';await assert.rejects(client.interruptTurn('chat','first'),{status:409,code:'outcome_unknown'});
+  assert.deepEqual(sent,Array(3).fill({threadId:'chat',turnId:'first'}));
+});
+
 test('a busy thread is released without sending a turn, and failed turns surface the Codex error', async () => {
   let active = true;
   const { client, requests } = fixture((message, send) => {

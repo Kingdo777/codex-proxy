@@ -12,9 +12,12 @@ function fail(status, message) { return Object.assign(new Error(message), {statu
 function statusOf(thread) {
   const live = thread.status?.type ?? thread.status;
   if (live === 'active') return 'active';
-  if (hasListError(thread)) return 'error';
-  if (live === 'idle') return 'idle';
   const latest = thread.turns?.at(-1)?.status ?? thread.lastTurnStatus;
+  if (hasListError(thread)) {
+    if (latest === 'interrupted' && live !== 'systemError' && !listError(thread)) return 'interrupted';
+    return 'error';
+  }
+  if (live === 'idle') return 'idle';
   return ['completed','empty'].includes(latest) ? 'idle' : 'unknown';
 }
 
@@ -36,7 +39,7 @@ const missingThread = () => fail(404, '所选对话已归档、已移除或不�
 const closedError = () => fail(503, '工作台正在关闭。若已发送任务，请重新打开对话确认结果。');
 function unknownOutcome(command) {
   const location = {addConnection:'连接列表',createProject:'项目列表',createThread:'项目中的对话列表',
-    renameThread:'对话标题',setModel:'当前模型',compact:'上下文状态'}[command] || '对话记录';
+    renameThread:'对话标题',setModel:'当前模型',compact:'上下文状态',interrupt:'对话进展'}[command] || '对话记录';
   return Object.assign(fail(409,'操作的受理结果待确认，请查看'+location+'。'), {code:'outcome_unknown'});
 }
 
@@ -161,6 +164,17 @@ export function createSimulatorAgent({codex, store}) {
       requireMethod(client,'compactThread');
       issuing();
       return client.compactThread(thread.id);
+    }
+    if (command === 'interrupt') {
+      requireMethod(client,'interruptTurn');
+      // The native client checks the exact turn, including starts not yet in
+      // history. Its explicit 503 is a preflight failure, safe to retry.
+      try { await client.interruptTurn(thread.id,args.expectedTurnId); }
+      catch (error) {
+        if (error.status !== 503) issuing();
+        throw error;
+      }
+      return {accepted:true,turnId:args.expectedTurnId};
     }
     const snapshot = await client.getThread(thread.id, {limit:command === 'content' ? pageSize : 1,
       ...(args.beforeTurnId && {beforeTurnId:args.beforeTurnId}), observe:command === 'content' && !args.beforeTurnId,

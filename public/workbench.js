@@ -74,7 +74,9 @@ export function mountWorkbench(root) {
       signal.throwIfAborted();
       life.signal.throwIfAborted();
       nextRequestAt=Date.now()+slowRequestGap;
-      return request(action,payload,signal,reconnect);
+      // A queued receipt can still be cancelled on navigation. Once sent,
+      // keep its reply so revisiting the cached turn won't send it again.
+      return request(action,payload,action==='read'?life.signal:signal,reconnect);
     });
     slowTail=task.catch(()=>{});
     return task;
@@ -127,12 +129,14 @@ export function mountWorkbench(root) {
     '<div class="wb-list" id="wb-tree-list"><details id="wb-recent" class="wb-host" open><summary class="wb-host-row"><span class="wb-chevron" aria-hidden="true"></span><strong class="wb-host-name">最近对话</strong></summary><div class="wb-host-children"><div id="wb-recent-list" aria-label="跨主机最近对话"></div><p class="wb-note" id="wb-recent-note" role="status"></p></div></details></div></nav>'+
     '<section class="wb-pane wb-chat" aria-label="对话正文"><p id="wb-chat-empty" class="wb-chat-empty">选择一条对话，查看进展与聊天记录。</p><div class="wb-chat-head" hidden><button type="button" class="wb-back" id="wb-back-tree">‹ 主机与项目</button><div class="wb-chat-subject"><h2 id="wb-chat-title">对话</h2><span id="wb-chat-status"></span></div><p id="wb-chat-location" class="wb-location"></p><div class="wb-chat-tools"><button id="wb-update-thread" type="button" hidden>更新对话</button><button id="wb-rename" type="button">重命名</button><button id="wb-model" type="button">切换模型</button><button id="wb-context" type="button">上下文</button><span id="wb-updated-at" class="wb-location"></span></div></div>'+
     '<div class="wb-note" id="wb-content-note" role="status"></div><div class="wb-transcript" id="wb-transcript" role="region" aria-label="聊天记录" tabindex="0" hidden></div>'+
-    '<form class="wb-compose" id="wb-compose" hidden><div class="wb-send-note" role="status" id="wb-send-note"></div><button class="wb-resolve" id="wb-resolve-send" type="button" hidden>已核对，结束本次请求</button><label class="wb-label" for="wb-input">消息</label><div class="wb-input-wrap"><textarea id="wb-input" rows="2" placeholder="继续这条对话…" aria-label="消息" aria-autocomplete="list" aria-controls="wb-skills" aria-expanded="false"></textarea><div class="wb-skills" id="wb-skills" role="listbox" aria-label="可用技能" hidden></div></div><div class="wb-compose-actions"><small>输入 $ 选技能 · Enter 发送</small><button class="button primary" type="submit" id="wb-send">发送</button></div></form></section></div>';
+    '<form class="wb-compose" id="wb-compose" hidden><div class="wb-send-note" role="status" id="wb-send-note"></div><button class="wb-resolve" id="wb-resolve-send" type="button" hidden>已核对，结束本次请求</button><label class="wb-label" for="wb-input">消息</label><div class="wb-input-wrap"><textarea id="wb-input" rows="2" placeholder="继续这条对话…" aria-label="消息" aria-autocomplete="list" aria-controls="wb-skills" aria-expanded="false"></textarea><div class="wb-skills" id="wb-skills" role="listbox" aria-label="可用技能" hidden></div></div>'+
+    '<div class="wb-compose-actions"><small>输入 $ 选技能 · Enter 发送</small><button class="button wb-stop" type="button" id="wb-stop" hidden>停止生成</button><button class="button primary" type="submit" id="wb-send">发送</button></div></form></section></div>';
   const find=selector=>root.querySelector(selector);
   const layout=find('.wb-layout'), tree=find('.wb-tree'), list=find('#wb-tree-list'), filter=find('#wb-tree-filter');
   const recentPanel=find('#wb-recent'), recentList=find('#wb-recent-list');
   const log=find('#wb-transcript'), input=find('#wb-input'), sendButton=find('#wb-send'), refreshButton=find('#wb-refresh');
   const updateButton=find('#wb-update-thread'), updatedAt=find('#wb-updated-at');
+  const stopButton=find('#wb-stop');
   const picker=skillPicker({input,popup:find('#wb-skills'),current:()=>current,post,signal:life.signal,commit:acceptInput});
   const actions=workbenchActions({root,post,signal:life.signal,manualQueries:()=>slowQuery,current:()=>current,hosts:()=>hosts,hostLabel,storageKey,getSaved,save,
     onProject(id,item){
@@ -350,15 +354,26 @@ export function mountWorkbench(root) {
   }
   function updateComposer(v) {
     if (v!==current) return;
-    const draft=v.draft, last=v.order.at(-1), turn=v.rounds.get(last);
-    const running = v.status==='active';
-    v.steerId=running && turn?.status==='inProgress' ? turn.id : null;
+    const draft=v.draft;
+    // A send acknowledgement can be the only live evidence until the next
+    // manual update. Never infer a turn identity from a list's status alone.
+    v.steerId=draft.startedId || v.activeTurnId;
+    const running=v.status==='active' || Boolean(v.steerId);
+    const status=find('#wb-chat-status'), state=running?'active':v.status;
+    if (status.firstElementChild?.dataset.status!==state) status.replaceChildren(statusNode(state));
+    const stop=draft.interrupt?.turnId===v.steerId ? draft.interrupt : null;
+    const stopping=Boolean(stop?.pending || stop?.accepted);
     const pending=Boolean(draft.sending);
     const retry=matchesRetry(draft);
-    sendButton.disabled = !v.loaded || !input.value.trim() || pending || (running && !v.steerId && !retry);
+    stopButton.hidden=!v.steerId;
+    stopButton.disabled=pending || stopping || !v.steerId;
+    setText(stopButton,stop?.pending?'停止中…':stop?.accepted?'等待确认':'停止生成');
+    sendButton.disabled = !v.loaded || !input.value.trim() || pending || stopping || (running && !v.steerId && !retry);
     setText(sendButton,pending?'发送中…':retry?'重试发送':running?'追加提示':'发送');
     input.placeholder=running?'向正在进行的这一轮追加提示…':'继续这条对话…';
-    note('send',draft.error || (running && !v.steerId && !slowQuery?'正在读取当前轮次…':draft.notice) || '',Boolean(draft.error));
+    const stopNote=stop?.pending?'正在提交停止请求…':stop?.accepted?
+      (slowQuery?'已提交停止请求，点「更新对话」确认结果。':'已提交停止请求，等待 Codex 确认。'):stop?.error;
+    note('send',stopNote || draft.error || (running && !v.steerId && !slowQuery?'正在读取当前轮次…':draft.notice) || '',Boolean(stop?.error || (!stopNote && draft.error)));
     find('#wb-resolve-send').hidden=!draft.unknown || !draft.retry || pending;
   }
   function stopLayer(layer) {
@@ -370,7 +385,7 @@ export function mountWorkbench(root) {
   function updateThreadButton() {
     if (!slowQuery) return;
     const busy=requests.has('content');
-    updateButton.disabled=Boolean(busy || transportFault || current?.olderController || current?.draft.sending);
+    updateButton.disabled=Boolean(busy || transportFault || current?.olderController || current?.draft.sending || current?.draft.interrupt?.pending);
     setText(updateButton,busy?'更新中…':'更新对话');
     setText(updatedAt,current?.fetchedAt?'上次更新 '+displayTime(current.fetchedAt):'');
   }
@@ -405,7 +420,6 @@ export function mountWorkbench(root) {
     observeResults(current); showPane(step); displayTree();drawRecent();
     setText(find('#wb-chat-title'),thread.title || '未命名对话');
     setText(find('#wb-chat-location'),hostLabel(branch.host)+' / '+(branch.item.name || branch.item.id));
-    find('#wb-chat-status').replaceChildren(statusNode(thread.status));
     input.value=current.draft.text;
     if (slowQuery) {
       const cached=snapshots.get(key);
@@ -620,9 +634,15 @@ export function mountWorkbench(root) {
       if (snapshots.size>12) snapshots.delete(snapshots.keys().next().value);
     }
     v.status=data.thread.status;
+    const newest=data.turns.at(-1);
+    v.activeTurnId=v.status==='active' && newest?.status==='inProgress' ? newest.id : null;
+    if (!cached) {
+      // Automatic reads can briefly return the previous turn after turn/start.
+      const draft=v.draft;
+      if (slowQuery || newest?.id===draft.startedId || v.activeTurnId || Date.now()>=draft.followUntil) draft.startedId=null;
+      if (draft.interrupt?.turnId!==(draft.startedId || v.activeTurnId)) draft.interrupt=null;
+    }
     setText(find('#wb-chat-title'),data.thread.title || '未命名对话');
-    const status=find('#wb-chat-status');
-    if (status.firstElementChild?.dataset.status!==v.status) status.replaceChildren(statusNode(v.status));
     renderRounds(v,data.turns,data.hasMore); v.loaded=true;
     const latest=v.rounds.get(v.order.at(-1));
     actions.content(v,data.thread,latest);
@@ -722,7 +742,7 @@ export function mountWorkbench(root) {
           requests.delete(key);
           if (slowQuery && layer==='content') updateThreadButton();
           if (slowQuery && branch) displayTree();
-          const active=v?.status==='active' || (v?.draft.notice && Date.now()<v.draft.followUntil);
+          const active=v?.status==='active' || ((v?.draft.startedId || v?.draft.notice) && Date.now()<v.draft.followUntil);
           const interval=(layer==='projects' && hosts.some(h=>h.pending)) || (layer==='recent' && recentPending)?refreshMs.connecting:
             layer==='content' && (active || waitingForNewThread)?refreshMs.generating:refreshMs[layer];
           if (!slowQuery && !transportFault && !document.hidden && !disposed && (layer!=='content' || contentVisible()) &&
@@ -737,6 +757,30 @@ export function mountWorkbench(root) {
     save(draftKey(v.scope),(text || retry)?{text,retry,unknown,mentions}:null);
   }
   function matchesRetry(draft) {return draft.retry?.text===draft.text && JSON.stringify(draft.retry.skills || [])===JSON.stringify(selectedSkills(draft));}
+  async function interrupt() {
+    const v=current;
+    if (!v?.steerId || stopButton.disabled) return;
+    const draft=v.draft, turnId=v.steerId;
+    const attempt={turnId,pending:true};
+    draft.interrupt=attempt;
+    draft.notice='';
+    updateComposer(v);updateThreadButton();
+    try {
+      const response=await post('interrupt',{...v.scope,expectedTurnId:turnId,requestId:crypto.randomUUID()},life.signal);
+      if (response.accepted!==true || response.turnId!==turnId) throw new Error('停止结果待确认，请查看最新对话。');
+      attempt.accepted=true;
+    } catch (error) {
+      attempt.error=error.status===404 && error.message==='工作台操作不存在。'
+        ? '接收端暂不支持停止生成，请升级接收端 Codex Proxy。' : messageOf(error);
+    } finally {
+      attempt.pending=false;
+      // A late acknowledgement cannot change the composer for another turn.
+      if (!disposed && current?.draft===draft && draft.interrupt===attempt) {
+        updateComposer(current);updateThreadButton();
+        if (!slowQuery) {stopLayer('content');refresh('content');}
+      }
+    }
+  }
   async function send() {
     const v=current;
     if (!v || sendButton.disabled) return;
@@ -747,6 +791,8 @@ export function mountWorkbench(root) {
       const response=await post('send',{...v.scope,...operation},life.signal);
       if (response.accepted!==true) throw new Error('服务尚未确认发送，请重试。');
       draft.retry=null; draft.unknown=false; draft.lastSent=text; draft.acceptedTurnId=response.turnId; draft.followUntil=Date.now()+10000;
+      if (response.mode==='start' && response.turnId) draft.startedId=response.turnId;
+      draft.interrupt=null;
       draft.notice=slowQuery?'已发送。点「更新对话」查看进展。':response.mode==='steer'?'提示已追加到当前轮。':'已发送，正在等待回复。';
       if (draft.text===text && JSON.stringify(selectedSkills(draft))===JSON.stringify(skills)) {draft.text='';draft.mentions=[];}
       if (current===v) picker.hide();
@@ -923,6 +969,7 @@ export function mountWorkbench(root) {
   },opts);
   refreshButton.addEventListener('click',manualRefresh,opts);
   updateButton.addEventListener('click',()=>refresh('content',null,{explicit:true}),opts);
+  stopButton.addEventListener('click',interrupt,opts);
   find('#wb-resolve-send').addEventListener('click',()=>{
     if (!current?.draft.unknown || current.draft.sending) return;
     current.draft.retry=null; current.draft.unknown=false; current.draft.error='';

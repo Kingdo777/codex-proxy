@@ -147,6 +147,8 @@ test('workbench in Edge keeps host, pagination, sends, visible read receipts and
   let created=false, running=false, observed=true, prior=true, hiddenArrival=false, turnText='清单的结论';
   let listIncludesCreated=false, createdContentMissing=true, firstText='', holdList;
   const firstSend=Promise.withResolvers(), slow=Promise.withResolvers(), requests=[];
+  const firstStop=Promise.withResolvers();
+  let latestTurn='live', interrupted=false, rejectExternalStop=true;
   const project={id:'shared', name:'演示项目',path:'/demo/project',canCreateThread:true};
   const handoff={id:'handoff',name:'交付项目',path:'/demo/handoff',canCreateThread:false};
   const hosts=()=>[{id:'local',name:'本机',kind:'local',projects:[{...project,canCreateThread:false}]},
@@ -193,6 +195,13 @@ test('workbench in Edge keeps host, pagination, sends, visible read receipts and
         created=true;reply(200,{thread:newThread});return;
       }
       if (action==='read') {reply(200,{acknowledged:true});return;}
+      if (action==='interrupt') {
+        if (args.expectedTurnId==='live') await firstStop.promise;
+        if (args.expectedTurnId==='external-turn' && rejectExternalStop) {
+          rejectExternalStop=false;reply(503,{error:'测试接收端暂时不可用'});return;
+        }
+        reply(200,{accepted:true,turnId:args.expectedTurnId});return;
+      }
       if (action==='send') {
         if (args.threadId==='created') {
           await firstSend.promise;
@@ -221,7 +230,7 @@ test('workbench in Edge keeps host, pagination, sends, visible read receipts and
             {id:'long',status:'completed',userText:'请核验',assistantText:turnText+'\n\n'+'独立行\n'.repeat(55)+'<img src=x onerror=alert(1)>'},
             {id:'latest',status:'completed',userText:'还有什么？',assistantText:'**已核验**，可以发布。'}];
         }
-        if (running && isStable && !args.beforeTurnId) turns.push({id:'live',status:'inProgress',userText:'进行中',assistantText:'分段响应',progress:'正在读取文件',liveTextPartial:true});
+        if ((running || interrupted) && isStable && !args.beforeTurnId) turns.push({id:latestTurn,status:interrupted?'interrupted':'inProgress',userText:'进行中',assistantText:'分段响应',progress:'正在读取文件',liveTextPartial:true});
         if (hiddenArrival && isStable && !args.beforeTurnId) turns.push({id:'mobile-unseen',status:'completed',userText:'手机导航',assistantText:'仅在正文可见后确认'});
         reply(200,{thread:{...thread,status:running&&isStable?(observed?'active':'unknown'):'idle'},turns,hasMore:Boolean(isStable && !args.beforeTurnId && prior)});return;
       }
@@ -229,7 +238,7 @@ test('workbench in Edge keeps host, pagination, sends, visible read receipts and
     } catch (error) { res.writeHead(500);res.end(String(error)); }
   });
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
-  t.after(async()=>{holdSlow=false;slow.resolve();firstSend.resolve();server.closeAllConnections();await new Promise(resolve=>server.close(resolve));});
+  t.after(async()=>{holdSlow=false;slow.resolve();firstSend.resolve();firstStop.resolve();server.closeAllConnections();await new Promise(resolve=>server.close(resolve));});
   const {command,evalJs,resize,tabId}=await openBrowser(t);
   const inPage=(expression)=>until(()=>evalJs(expression),expression);
   const click=selector=>evalJs('document.querySelector('+JSON.stringify(selector)+').click()');
@@ -311,6 +320,7 @@ test('workbench in Edge keeps host, pagination, sends, visible read receipts and
   turnText='清单的后续结论';await click('#wb-refresh');await inPage('document.querySelector("#wb-transcript").textContent.includes("后续结论")');
   assert.ok(Math.abs((await evalJs('document.querySelector("[data-round=long]").getBoundingClientRect().top'))-beforeTop)<3);
   await click('#wb-send');await inPage('document.querySelector("#wb-send-note").textContent==="临时不可用"');
+  assert.equal(await evalJs('document.querySelector("#wb-stop").offsetWidth'),0,'idle chat has no visible stop button');
   assert.equal(await evalJs('document.querySelector("#wb-input").value'),'发布草稿');
   await click('#wb-send');await inPage('document.querySelector("#wb-transcript").textContent.includes("仅显示接入后")');
   assert.equal(records('send')[0].args.requestId,records('send')[1].args.requestId);
@@ -329,7 +339,42 @@ test('workbench in Edge keeps host, pagination, sends, visible read receipts and
   await command('Target.closeTarget',{targetId:other.targetId});
   await inPage('!document.hidden && document.hasFocus()');
   await until(()=>records('content').length>hiddenCount,'polling resumed on visibility change');
-  observed=false; await click('#wb-refresh');
+  const stop=element('#wb-stop');
+  await inPage(stop+'.offsetWidth>0 && !'+stop+'.disabled');
+  assert.equal(await evalJs(stop+'.type'),'button');
+  await type('停下后继续整理的草稿');
+  await evalJs(stop+'.click();'+stop+'.click()');
+  await until(()=>records('interrupt').length>0,'interrupt submitted');
+  assert.equal(await evalJs(stop+'.disabled'),true);
+  const {requestId,...target}=records('interrupt')[0].args;
+  assert.match(requestId,/^[a-f0-9-]{36}$/);
+  assert.deepEqual(target,{connectionId:'ubuntu',projectId:'shared',threadId:'stable',expectedTurnId:'live'});
+  // The same thread ID exists on both hosts. A late reply must stay on its original host.
+  await click(threadRow('local','stable'));await inPage(element('#wb-transcript')+'.textContent.includes("当前回复来自 local")');
+  firstStop.resolve();await delay(150);
+  assert.equal(records('interrupt').length,1,'double clicking issues a single interrupt');
+  assert.equal(records('send').length,3,'interrupt never submits the composer');
+  assert.equal(await evalJs(element('#wb-input')+'.value'),'本机未发送');
+  assert.equal(await evalJs(stop+'.offsetWidth'),0);
+  assert.doesNotMatch(await evalJs(element('#wb-send-note')+'.textContent'),/中断|停止/);
+  latestTurn='external-turn';
+  await click(threadRow('ubuntu','stable'));await inPage('!!document.querySelector("[data-round=external-turn] [data-status=inProgress]")');
+  assert.equal(await evalJs(element('#wb-input')+'.value'),'停下后继续整理的草稿');
+  await inPage(stop+'.offsetWidth>0 && !'+stop+'.disabled');await click('#wb-stop');
+  await until(()=>records('interrupt').length===2,'fresh active turn can be stopped');
+  assert.equal(records('interrupt')[1].args.expectedTurnId,'external-turn');
+  assert.notEqual(records('interrupt')[1].args.requestId,requestId);
+  await inPage('!'+stop+'.disabled && '+element('#wb-send-note')+'.textContent.includes("测试接收端暂时不可用")');
+  assert.equal(await evalJs(element('#wb-input')+'.value'),'停下后继续整理的草稿');
+  await click('#wb-stop');await until(()=>records('interrupt').length===3,'failed request can be retried');
+  assert.equal(records('interrupt')[2].args.expectedTurnId,'external-turn');
+  await inPage(stop+'.disabled && '+element('#wb-send-note')+'.textContent.includes("已提交停止请求")');
+  assert.equal(await evalJs('!!document.querySelector("[data-round=external-turn] [data-status=inProgress]")'),true,'acceptance is not a terminal state');
+  interrupted=true;running=false;
+  await inPage('!!document.querySelector("[data-round=external-turn] [data-status=interrupted]")');
+  assert.equal(await evalJs(stop+'.offsetWidth'),0);
+  assert.equal(records('send').length,3);
+  interrupted=false;running=true;observed=false; await click('#wb-refresh');
   await inPage('document.querySelector("#wb-transcript").textContent.includes("记录未确认结束") && document.querySelector("#wb-send").textContent==="发送"');
   await inPage('!document.querySelector("#wb-send").textContent.includes("中")');
   await type('保留现有项目草稿');
@@ -575,11 +620,12 @@ test('recent chats open the correct host and installed backends keep drafts and 
 test('slow-query plugins only fetch selected chat content on demand and serialize five-minute directory updates in Edge',
   {skip:!existsSync(edge),timeout:90000},async t=>{
   const calls=[], selection=Promise.withResolvers(), gates=[];
-  let slow=true, inactiveSlow=false, failToggle=true, generated='';
+  let slow=true, inactiveSlow=false, failToggle=true, generated='', interrupted=false;
   function gate() {
     const wait=Promise.withResolvers();gates.push(wait);return wait;
   }
   let waitProjects=gate(), waitContent;
+  const firstReceipt=gate();
   const backends=()=>({active:'bridge',backends:[
     {id:'bridge',label:'办公中继',source:'installed',slowQuery:slow},
     {id:'secondary',label:'备用插件',source:'installed',slowQuery:inactiveSlow},
@@ -614,17 +660,18 @@ test('slow-query plugins only fetch selected chat content on demand and serializ
     if (op==='send') {
       generated='第一段生成内容';reply({accepted:true,mode:'start',turnId:'live'});return;
     }
+    if (op==='interrupt') {reply({accepted:true,turnId:args.expectedTurnId});return;}
     if (op==='content') {
       if (waitContent) await waitContent.promise;
       const thread=rows.find(r=>r.id===args.threadId && r.connectionId===args.connectionId && r.projectId===args.projectId);
       if (!thread) {reply({error:'错误的会话范围'},404);return;}
       if (generated && args.connectionId==='local') {
-        reply({thread:{...thread,status:'active'},hasMore:false,turns:[
-          {id:'live',status:'inProgress',userText:'开始生成',assistantText:generated}]});return;
+        reply({thread:{...thread,status:interrupted?'idle':'active'},hasMore:false,turns:[
+          {id:'live',status:interrupted?'interrupted':'inProgress',userText:'开始生成',assistantText:generated}]});return;
       }
       reply({thread,hasMore:false,turns:[{id:'done',status:'completed',userText:'核实',assistantText:'来自 '+thread.connectionId+' 的正文'}]});return;
     }
-    if (op==='read') {reply({acknowledged:true});return;}
+    if (op==='read') {await firstReceipt.promise;reply({acknowledged:true});return;}
     if (op==='context') {reply({usage:null,compactionStatus:null});return;}
     reply({error:'未提供此操作'},501);
   });
@@ -688,6 +735,8 @@ test('slow-query plugins only fetch selected chat content on demand and serializ
   assert.equal(count('context')+count('models'),0,'no implicit supplementary metadata reads');
   await click(recent('remote'));
   await wait('!'+$('#wb-transcript')+'.textContent.includes("来自 local 的正文")');
+  // Change scope after the peer received the read but before the reply arrives.
+  firstReceipt.resolve();
   waitContent=gate();
   await click('#wb-update-thread');await pendingReply('content',2);await click('#wb-update-thread');
   await click(recent('local'));await wait($('#wb-transcript')+'.textContent.includes("来自 local 的正文")');
@@ -704,13 +753,28 @@ test('slow-query plugins only fetch selected chat content on demand and serializ
   await delay(1750);
   assert.deepEqual(ops().slice(beforeSend),['send'],'successful send adds no automatic follow-up commands');
   assert.deepEqual([calls[beforeSend].args.connectionId,calls[beforeSend].args.threadId,calls[beforeSend].args.text],['local','same','开始生成']);
+  const stop=$('#wb-stop');
+  await wait(stop+'.offsetWidth>0 && !'+stop+'.disabled');
+  assert.equal(await evalJs($('#wb-chat-status')+'.textContent'),'进行中');
+  await evalJs('(()=>{const input='+$('#wb-input')+';input.value="还没发送的文字";input.dispatchEvent(new Event("input",{bubbles:true}));})()');
+  await click('#wb-stop');await pendingReply('interrupt',1);
+  const {requestId,...target}=calls.find(c=>c.op==='interrupt').args;
+  assert.match(requestId,/^[a-f0-9-]{36}$/);
+  assert.deepEqual(target,{connectionId:'local',projectId:'p',threadId:'same',expectedTurnId:'live'});
+  await wait($('#wb-send-note')+'.textContent.includes("更新对话") && '+$('#wb-send-note')+'.textContent.includes("停止请求")');
+  await evalJs('advancePolls(9000)');await delay(1750);
+  assert.deepEqual(ops().slice(beforeSend),['send','interrupt'],'stopping from the send acknowledgement causes no background reads');
+  assert.equal(await evalJs($('#wb-input')+'.value'),'还没发送的文字');
+  assert.doesNotMatch(await evalJs($('#wb-transcript')+'.textContent'),/已中断/);
   await click('#wb-update-thread');await wait($('#wb-transcript')+'.textContent.includes("第一段生成内容")');
   generated='第二段生成内容';
   await delay(1750);
-  assert.deepEqual(ops().slice(beforeSend),['send','content'],'a generating turn does not start a poll');
+  assert.deepEqual(ops().slice(beforeSend),['send','interrupt','content'],'an accepted stop may still have an active turn without starting a poll');
   assert.equal(await evalJs($('#wb-transcript')+'.textContent.includes("第二段生成内容")'),false);
-  await click('#wb-update-thread');await wait($('#wb-transcript')+'.textContent.includes("第二段生成内容")');
-  assert.deepEqual(ops().slice(beforeSend),['send','content','content']);
+  interrupted=true;await click('#wb-update-thread');await wait('!!document.querySelector("[data-round=live] [data-status=interrupted]")');
+  assert.ok(await evalJs($('#wb-transcript')+'.textContent.includes("第二段生成内容")'));
+  assert.equal(await evalJs(stop+'.offsetWidth'),0);
+  assert.deepEqual(ops().slice(beforeSend),['send','interrupt','content','content']);
   assert.ok(calls.filter(c=>c.op!=='backends').every(c=>c.slowHeader==='1'),'requests also select the slow peer timeout');
 
   const checkbox=id=>'[data-wb-query-mode="'+id+'"]', dialog='.wb-backend-dialog';

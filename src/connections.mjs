@@ -379,7 +379,7 @@ export class CodexConnections {
     };
     const guard = path => {
       const remote = primaryWindows && wslRoot(path);
-      if (remote) throw new Error('此工作目录属于 WSL · '+remote.distro+'，请切换到对应连接后操作。');
+      if (remote) throw Object.assign(new Error('此工作目录属于 WSL · '+remote.distro+'，请切换到对应连接后操作。'),{status:409});
     };
     const releaseRetired = () => {
       if (!client.turns?.size && !client.compactions?.size && this.draining.delete(client)) client.close();
@@ -508,6 +508,22 @@ export class CodexConnections {
         if (primaryWindows && !cwdByThread.has(threadId)) track(await client.getThread(threadId,{limit:1,includeContextUsage:false}));
         guard(cwdByThread.get(threadId));
         return client.steerTurn(threadId,...args);
+      },
+      interruptTurn: async (threadId,expectedTurnId) => {
+        if (!client.interruptTurn) throw Object.assign(new Error('此连接不支持停止生成。'),{status:501});
+        if (primaryWindows) {
+          try {
+            if (starting.has(threadId)) await starting.get(threadId);
+            if (!cwdByThread.has(threadId)) track(await client.getThread(threadId,{limit:1,observe:false,includeContextUsage:false}));
+          } catch (error) {
+            if (error.status === 409) throw error;
+            throw Object.assign(new Error('暂时无法核实对话所在主机，请刷新后重试。'),{status:503});
+          }
+          const cwd = cwdByThread.get(threadId);
+          if (!cwd) throw Object.assign(new Error('无法确认这条对话的工作目录，请重新选择对话。'),{status:409});
+          guard(cwd);
+        }
+        return client.interruptTurn(threadId,expectedTurnId);
       },
     };
     this.views.set(id,view);

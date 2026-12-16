@@ -6,6 +6,7 @@ const inputs = {
   threads: [project, []],
   content: [thread, ['beforeTurnId']],
   send: [[...thread, 'text', 'requestId'], ['expectedTurnId', 'model', 'skills']],
+  interrupt: [[...thread, 'expectedTurnId', 'requestId'], []],
   read: [[...thread, 'turnId'], []],
   createThread: [[...project, 'requestId'], []],
   createProject: [['connectionId', 'path', 'name', 'requestId'], []],

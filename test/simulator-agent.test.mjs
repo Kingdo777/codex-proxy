@@ -261,6 +261,88 @@ test('native turn/start acknowledgement returns before completion; duplicate req
   await assert.rejects(f.run('send',{...args,requestId:'stale',expectedTurnId:'mine'}),{status:409});
 });
 
+test('interrupt targets the acknowledged turn even before history catches up and replays its receipt across restarts', async t => {
+  const f = fixture(t), api = f.remote.api, rpc = [];
+  const stopped = Promise.withResolvers();
+  api.transport = {};
+  api.connect = async () => {};
+  api.rpc = async (method,args) => {
+    rpc.push([method,args]);
+    if (method === 'thread/resume') return {thread:{status:{type:'idle'}}};
+    if (method === 'turn/start') return {turn:{id:'fresh',status:'inProgress'}};
+    if (method === 'turn/interrupt') return stopped.promise;
+    return {};
+  };
+  const start = await f.run('send',{...target,text:'start',requestId:'start'});
+  const args = {...target,expectedTurnId:start.turnId,requestId:'stop'};
+  try {
+    // History still shows the latest completed turn. It is not a valid target,
+    // and it must not prevent interruption of the subsequent acknowledged turn.
+    assert.equal(f.remote.thread.status,'idle');
+    await assert.rejects(f.run('interrupt',{...args,expectedTurnId:'turn-144',requestId:'stale'}),{status:409});
+    const both = Promise.all([f.run('interrupt',args),f.run('interrupt',args)]);
+    stopped.resolve({});
+    const result = {accepted:true,turnId:'fresh'};
+    assert.deepEqual(await both,[result,result]);
+    api.turns.get('shared').notify('turn/completed',{turn:{id:'fresh',status:'interrupted',items:[]}});
+    await new Promise(resolve=>setImmediate(resolve));
+    f.reopen();
+    assert.deepEqual(await f.run('interrupt',args),result);
+    await assert.rejects(f.run('interrupt',{...args,expectedTurnId:'different'}),{status:409});
+    assert.deepEqual(rpc.filter(([method])=>method==='turn/interrupt'),[
+      ['turn/interrupt',{threadId:'shared',turnId:'fresh'}],
+    ]);
+  } finally {
+    stopped.resolve({});
+    api.turns.get('shared')?.notify('turn/completed',{turn:{id:'fresh',status:'interrupted',items:[]}});
+  }
+});
+
+test('a confirmed interruption is distinct from a system error in workbench content and lists', async t => {
+  const f=fixture(t), last=f.remote.turns.at(-1);
+  last.status='interrupted';
+  Object.assign(f.remote.thread,{lastTurnStatus:last.status,lastTurnCompletedAt:last.completedAt});
+  assert.equal((await f.run('content',target)).thread.status,'interrupted');
+  const {threadId,...project}=target;
+  assert.equal((await f.run('threads',project)).threads[0].status,'interrupted');
+  last.error={message:'connection lost'};
+  const {thread}=await f.run('content',target);
+  assert.equal(thread.status,'error');
+  assert.equal(thread.error,'connection lost');
+  delete last.error;
+  f.remote.thread.status='systemError';
+  assert.equal((await f.run('content',target)).thread.status,'error');
+});
+
+test('interrupt rejects invalid scope and parameters before any native call and distinguishes failed preflight from an uncertain write', async t => {
+  const f = fixture(t), args = {...target,expectedTurnId:'native-turn',requestId:'stop'};
+  const calls = [];
+  f.local.api.interruptTurn = () => assert.fail('wrong host received interrupt');
+  f.remote.api.interruptTurn = async (...params) => {
+    calls.push(params);
+    if (calls.length === 1) throw Object.assign(new Error('无法核实当前轮次。'),{status:503});
+    throw Object.assign(new Error('停止请求是否受理仍待确认。'),{status:409,code:'outcome_unknown'});
+  };
+  for (const key of Object.keys(args)) {
+    const missing = {...args};
+    delete missing[key];
+    await assert.rejects(f.run('interrupt',missing),{status:400});
+  }
+  await assert.rejects(f.run('interrupt',{...args,projectId:'project:empty',requestId:'wrong-project'}),{status:404});
+  f.remote.thread.archived = true;
+  await assert.rejects(f.run('interrupt',{...args,requestId:'archived'}),{status:404});
+  f.remote.thread.archived = false;
+  assert.equal(calls.length,0);
+  await assert.rejects(f.run('interrupt',args),{status:503});
+  f.reopen();
+  await assert.rejects(f.run('interrupt',args),{status:409,code:'outcome_unknown'});
+  f.reopen();
+  await assert.rejects(f.run('interrupt',args),{status:409,code:'outcome_unknown'});
+  assert.deepEqual(calls,[['shared','native-turn'],['shared','native-turn']]);
+  f.remote.api.interruptTurn = undefined;
+  await assert.rejects(f.run('interrupt',{...args,requestId:'unsupported'}),{status:501});
+});
+
 test('project creation of a chat shares the send request namespace; abandoned requests remain uncertain after restart', async t => {
   const f = fixture(t);
   const args = {connectionId:'remote',projectId:'project:empty',requestId:'once'};
