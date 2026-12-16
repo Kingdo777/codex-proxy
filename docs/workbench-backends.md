@@ -10,7 +10,7 @@
 
 ## 使用办公平台的消息通道
 
-在保存 Codex 项目的对端机器上配置办公机器人，把 `CODEX_PROXY_OFFICE_TRANSPORT_SESSION_ID` 设为指定办公会话的实际 ID，再重启代理。在工作台一侧，插件返回相同的 `sessionId`，通过平台 SDK 发信，只将该会话中来自对端机器人的原始回复交给 `onMessage`。对端内置的工作台处理器会自动完成请求，其他办公会话继续使用普通聊天菜单。[完整接入步骤](../public/workbench-plugins/guide.md#通过真实办公会话连接两端)
+在保存 Codex 项目的接收端配置办公机器人和回调地址。工作台一侧的插件使用平台提供的 `sessionId`，通过平台 SDK 发信，将同一会话中来自对端机器人的原始回复交给 `onMessage`。代理按消息内容自动区分工作台请求和普通聊天，同一会话仍可使用数字菜单。[完整接入步骤](../public/workbench-plugins/guide.md#通过真实办公会话连接两端)
 
 ## 从源码打包
 

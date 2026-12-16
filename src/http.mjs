@@ -6,7 +6,7 @@ import { effectiveScene, mobileMenuActions } from './chat.mjs';
 import { loadWorkspace, threadStatus } from './chat-data.mjs';
 import { simulatorCommandPrefix, validateWorkbenchArgs, workbenchOperations } from './workbench/contract.mjs';
 import { MAX_NPM_PACKAGE_BYTES } from './workbench/npm-package.mjs';
-import { createTransportPeer } from './workbench/transport.mjs';
+import { createTransportPeer, decodeTransportMessage, publicTransportCode } from './workbench/transport.mjs';
 
 const files = new Map([
   ['/', ['index.html', 'text/html']],
@@ -94,7 +94,7 @@ function listener(handler) {
       if (!error.status) console.error('处理 HTTP 请求时遇到内部错误。');
       if (!res.headersSent) json(res, error.status || 500, {
         error: error.status ? error.message : '服务暂时无法完成请求。',
-        ...(error.status === 409 && error.code === 'outcome_unknown' && {code:'outcome_unknown'}),
+        code: publicTransportCode(error),
       });
       else res.end();
     });
@@ -115,16 +115,18 @@ function requireSessionId(sessionId) {
   return sessionId;
 }
 
-async function readMessage(request, simulator = false, transportSession) {
+async function readMessage(request, simulator = false) {
   let size;
-  const { sessionId, text, expectedCompletionId } = await readBody(request,transportSession ? 1024 : 256,n=>{ size=n; });
-  const machine = transportSession !== undefined && sessionId === transportSession;
-  if (!machine && size>256*1024) throw new HttpError(413,'消息超过 256 KiB。');
+  const { sessionId, text, expectedCompletionId } = await readBody(request,simulator ? 256 : 1024,n=>{ size=n; });
   requireSessionId(sessionId);
   if (typeof text !== 'string' || !text.trim()) throw new HttpError(400, 'text 必须是非空字符串。');
-  if (!machine && text.trimStart().startsWith(simulatorCommandPrefix)) {
-    throw new HttpError(400, '此命令需要通过本机模拟器的专用命令入口提交。');
+  if (text.trimStart().startsWith(simulatorCommandPrefix)) {
+    if (simulator) throw new HttpError(400, '请通过本机模拟器的专用命令入口提交工作台请求。');
+    const frame = decodeTransportMessage({sessionId,text});
+    if (!frame) throw new HttpError(400, '工作台消息格式不完整，请检查插件是否原样转发了文本和换行。');
+    return {sessionId,text,frame};
   }
+  if (size > 256 * 1024) throw new HttpError(413,'消息超过 256 KiB。');
   if (simulator && expectedCompletionId !== undefined) {
     if (!Number.isSafeInteger(expectedCompletionId) || expectedCompletionId <= 0 ||
         !/^[1-9]\d*$/.test(text.trim()) || !Number.isSafeInteger(Number(text.trim()))) {
@@ -148,12 +150,16 @@ export function callbackServer({ store, worker }) {
     const path = '/callbacks/office/' + store.settings().secret;
     if (req.url !== path) throw new HttpError(404, '回调地址不存在。');
     only(req, res, 'POST');
-    const message = await readMessage(req,false,worker.transport?.sessionId);
+    const message = await readMessage(req);
     const settings = store.settings();
     if (req.url !== '/callbacks/office/' + settings.secret) throw new HttpError(404, '回调地址已变更。');
     if (!settings.token) throw new HttpError(503, '请先在设置页配置机器人。');
-    if (worker.transport?.sessionId===message.sessionId) {
-      worker.transport.enqueue(settings,message);
+    if (message.frame) {
+      // A platform can echo the bot's own reply into this callback.
+      if (message.frame.operation !== 'reply') {
+        if (!worker.transport) throw new HttpError(503, '办公工作台服务暂不可用。');
+        worker.transport.enqueue(settings,message);
+      }
       return json(res,202,{accepted:true});
     }
     acceptMessage(store, worker, res, accountKey(settings), message);

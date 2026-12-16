@@ -15,46 +15,63 @@ function smallReply(sessionId,id,writing) {
 // Machine requests never enter a human inbox. Replies use the existing
 // durable outbox under an account key that cannot represent an office user.
 export class OfficeTransport {
-  constructor({store,sessionId,sendSimulatorCommand,deliver,signal,schedule}) {
-    if (typeof sessionId!=='string' || !sessionId.trim() || sessionId.length>1024) {
-      throw Error('CODEX_PROXY_OFFICE_TRANSPORT_SESSION_ID 需要 1 到 1024 个字符的非空会话 ID。');
-    }
-    Object.assign(this,{store,sessionId,deliver,signal,schedule});
+  constructor({store,sendSimulatorCommand,deliver,signal,schedule}) {
+    Object.assign(this,{store,deliver,signal,schedule});
     this.peer=createTransportPeer(sendSimulatorCommand);
     this.jobs=new Map();
     this.deliveries=new Map();
-    store.db.exec(`CREATE TABLE IF NOT EXISTS office_transport_requests (
-      id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, frameId TEXT NOT NULL, fingerprint TEXT NOT NULL,
-      text TEXT, writing INTEGER NOT NULL, finishedAt INTEGER, UNIQUE(scope,frameId)
-    );
-    CREATE INDEX IF NOT EXISTS office_transport_pending ON office_transport_requests(scope,id) WHERE text IS NOT NULL;
-    CREATE INDEX IF NOT EXISTS office_transport_finished ON office_transport_requests(finishedAt) WHERE finishedAt IS NOT NULL;`);
+    this.recoverLegacySessions(store.settings());
   }
 
-  scope(settings) {
+  scope(settings,sessionId) {
     // The callback secret changes on a bot/account replacement. An old
     // request or pending reply must not transfer to its replacement.
-    return prefix+digest(JSON.stringify([settings.url,settings.appId,settings.secret,this.sessionId]));
+    return prefix+digest(JSON.stringify([settings.url,settings.appId,settings.secret,sessionId]));
+  }
+
+  recoverLegacySessions(settings) {
+    const db=this.store.db;
+    if (!db.prepare('SELECT 1 FROM office_transport_requests WHERE sessionId IS NULL AND text IS NOT NULL LIMIT 1').get()) return;
+    // 0.1.22 stored a hash of (bot, callback secret, room), but not the room.
+    // Only a matching hash can restore an address. Unresolved work stays idle
+    // until a webhook for the original room supplies it.
+    const account=this.store.activeOfficeAccount();
+    const rooms=db.prepare(`SELECT sessionId FROM sessions WHERE account=?
+      UNION SELECT sessionId FROM inbox WHERE account=?
+      UNION SELECT sessionId FROM outbox WHERE account=? OR account GLOB 'office-machine:*'`).all(account,account,account);
+    const legacy=process.env.CODEX_PROXY_OFFICE_TRANSPORT_SESSION_ID;
+    if (legacy) rooms.push({sessionId:legacy});
+    this.store.transaction(()=>{
+      for (const {sessionId} of rooms) this.restoreScope(this.scope(settings,sessionId),sessionId);
+    });
+  }
+
+  restoreScope(scope,sessionId) {
+    this.store.db.prepare('UPDATE office_transport_requests SET sessionId=? WHERE scope=? AND sessionId IS NULL').run(sessionId,scope);
   }
 
   enqueue(settings,message) {
-    if (message.sessionId!==this.sessionId || !settings.token) throw error(403,'机器会话不匹配。');
-    const frame=decodeTransportMessage(message);
+    if (!settings.token || settings.secret!==this.store.settings().secret) throw error(403,'办公机器人配置已变更。');
+    // The callback already parsed the envelope. Internal callers can also
+    // enqueue the original {sessionId, text} pair directly.
+    const frame=message.frame ?? decodeTransportMessage(message);
     if (!frame) throw error(400,'此会话需要有效的工作台机器消息。');
     if (frame.operation==='reply') return;
     if (this.signal.aborted) throw error(503,'工作台正在关闭。');
-    const {id,args}=frame.data, scope=this.scope(settings), hash=digest(message.text), db=this.store.db;
+    const {sessionId}=message;
+    const {id,args}=frame.data, scope=this.scope(settings,sessionId), hash=digest(message.text), db=this.store.db;
     this.store.transaction(()=>{
+      this.restoreScope(scope,sessionId);
       const old=db.prepare('SELECT fingerprint FROM office_transport_requests WHERE scope=? AND frameId=?').get(scope,id);
       if (old) {
         if (old.fingerprint!==hash) throw error(409,'此机器消息编号已用于另一条请求。');
         return;
       }
-      const {n}=db.prepare(`SELECT (SELECT count(*) FROM office_transport_requests WHERE scope=? AND text IS NOT NULL)
-        +(SELECT count(*) FROM outbox WHERE account=? AND nextTry>=0) AS n`).get(scope,scope);
+      const {n}=db.prepare(`SELECT (SELECT count(*) FROM office_transport_requests WHERE sessionId IS NOT NULL AND text IS NOT NULL)
+        +(SELECT count(*) FROM outbox WHERE account GLOB 'office-machine:*' AND nextTry>=0) AS n`).get();
       if (n>=maxQueued) throw error(429,'机器消息队列已满，请稍后重试。');
-      db.prepare('INSERT INTO office_transport_requests(scope,frameId,fingerprint,text,writing) VALUES(?,?,?,?,?)')
-        .run(scope,id,hash,message.text,Number(Boolean(args && Object.hasOwn(args,'requestId'))));
+      db.prepare('INSERT INTO office_transport_requests(scope,sessionId,frameId,fingerprint,text,writing) VALUES(?,?,?,?,?,?)')
+        .run(scope,sessionId,id,hash,message.text,Number(Boolean(args && Object.hasOwn(args,'requestId'))));
     });
     this.schedule();
   }
@@ -70,38 +87,39 @@ export class OfficeTransport {
 
   tick(settings) {
     if (this.signal.aborted || !settings.token) return;
-    const db=this.store.db, scope=this.scope(settings), now=Date.now();
-    if (this.previousScope!==scope) {
-      this.store.transaction(()=>{
-        db.prepare('DELETE FROM office_transport_requests WHERE scope<>?').run(scope);
-        db.prepare('DELETE FROM outbox WHERE account GLOB ? AND account<>?').run(prefix+'*',scope);
-      });
-      this.previousScope=scope;
-    }
+    const db=this.store.db, now=Date.now();
     if (!this.nextPrune || now>=this.nextPrune) {
       // Keep a small fingerprint, not content, for webhook retries after a
       // successful delivery; writes also have the agent's durable requestId.
       db.prepare('DELETE FROM office_transport_requests WHERE finishedAt<?').run(now-24*60*60*1000);
       this.nextPrune=now+60_000;
     }
-    const jobs=db.prepare('SELECT * FROM office_transport_requests WHERE scope=? AND text IS NOT NULL ORDER BY id LIMIT ?').all(scope,concurrent);
+    const jobs=db.prepare('SELECT * FROM office_transport_requests WHERE sessionId IS NOT NULL AND text IS NOT NULL ORDER BY id LIMIT ?').all(concurrent);
     this.start(jobs,this.jobs,row=>this.process(row,settings));
-    const replies=db.prepare('SELECT * FROM outbox WHERE account=? AND nextTry BETWEEN 0 AND ? ORDER BY id LIMIT ?').all(scope,now,concurrent);
+    const replies=db.prepare("SELECT * FROM outbox WHERE account GLOB 'office-machine:*' AND nextTry BETWEEN 0 AND ? ORDER BY id LIMIT ?").all(now,concurrent);
     this.start(replies,this.deliveries,row=>this.send(row,settings));
   }
 
   async process(row,settings) {
-    const message={sessionId:this.sessionId,text:row.text};
+    if (row.scope!==this.scope(settings,row.sessionId)) {
+      this.store.db.prepare('DELETE FROM office_transport_requests WHERE id=?').run(row.id);
+      return;
+    }
+    const message={sessionId:row.sessionId,text:row.text};
     const reply=await this.peer(message);
-    if (this.signal.aborted || this.scope(this.store.settings())!==this.scope(settings)) return;
+    if (this.signal.aborted || this.store.settings().secret!==settings.secret) return;
     this.store.transaction(()=>{
       const change=this.store.db.prepare('UPDATE office_transport_requests SET text=NULL WHERE id=? AND text IS NOT NULL').run(row.id);
-      if (change.changes) this.store.addReply({account:row.scope,sessionId:this.sessionId},reply.text);
+      if (change.changes) this.store.addReply({account:row.scope,sessionId:row.sessionId},reply.text);
     });
     this.schedule();
   }
 
   async send(row,settings) {
+    if (row.account!==this.scope(settings,row.sessionId)) {
+      this.store.db.prepare('DELETE FROM outbox WHERE id=?').run(row.id);
+      return;
+    }
     try {
       await this.deliver(settings,row.sessionId,row.text,AbortSignal.any([this.signal,AbortSignal.timeout(15_000)]));
     } catch (failure) {

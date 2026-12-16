@@ -47,7 +47,7 @@ GitHub API 限流或暂时无法连接时，更新器会尝试从本仓库的正
 
 v2 插件实现 `createBackend({onMessage})`，通过 `send({sessionId,text})` 发件，收到对端消息时用 `onMessage({sessionId,text})` 原样上报。工作台负责生成请求和匹配回复。开发者使用 `npm pack` 将入口和运行依赖打成 `.tgz`，Windows 桌面版自带 Node.js。升级前的 v1 插件需适配 v2，重新打包、安装并启用。[开发指南](public/workbench-plugins/guide.md) · [类型声明](public/workbench-plugins/backend.d.ts) · [示例工程与打包命令](docs/workbench-backends.md)
 
-也可以通过办公软件访问另一台代理。先在对端配置好办公机器人，将 `CODEX_PROXY_OFFICE_TRANSPORT_SESSION_ID` 设为指定办公会话的实际 ID 并重启代理。工作台一侧的插件使用相同的 `sessionId`，通过平台 SDK 发消息、接收对端机器人的回复。其他办公会话继续使用数字菜单。[办公通道接入步骤](public/workbench-plugins/guide.md#通过真实办公会话连接两端)
+也可以通过办公软件访问另一台代理。在接收端配置好办公机器人和回调地址，在工作台启用办公插件即可。代理自动识别工作台请求，普通聊天和工作台可以共用同一会话，回复按收到的 `sessionId` 原路发回。能向机器人发送消息的会话都能操作工作台，请在办公平台将机器人访问范围限制为可信用户。[办公通道接入步骤](public/workbench-plugins/guide.md#通过真实办公会话连接两端)
 
 ## 在办公软件里操作
 
@@ -175,7 +175,6 @@ x-app-token: <Token>
 | `CODEX_PROXY_DATA_DIR` | 保存配置、会话选择和收发队列的本机目录 |
 | `CODEX_PROXY_WORKBENCH_CONFIG` | 工作台后端配置文件路径，可放在安装目录外，供更新后的客户端继续使用 |
 | `CODEX_PROXY_PEER_URL` | HTTP 中继示例插件的完整对端 URL，默认是 `http://127.0.0.1:<CODEX_PROXY_PORT 或 4317>/api/simulator/transport` |
-| `CODEX_PROXY_OFFICE_TRANSPORT_SESSION_ID` | 工作台机器收发专用的单个办公会话 ID。默认关闭，在对端配置办公机器人后按需启用。启用后该会话只接受机器消息 |
 | `CODEX_BIN` | 指定 Codex CLI 可执行文件路径。Windows 默认查找 Codex 桌面环境、PATH 和当前用户的 Microsoft Store 安装 |
 | `CODEX_APP_SERVER_URL` | 可选的共享 Codex App Server WebSocket 地址 |
 | `CODEX_APP_SERVER_TOKEN_FILE` | 共享 App Server 的 Bearer 令牌文件 |

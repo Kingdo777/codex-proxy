@@ -26,6 +26,12 @@ async function openBrowser(t) {
     '--disable-background-networking','--remote-debugging-port=0','--user-data-dir='+profile,'about:blank'],{stdio:'ignore',windowsHide:true});
   let socket;
   t.after(async () => {
+    if (socket?.readyState===WebSocket.OPEN) {
+      // Edge can start its actual browser in a different process from the launcher.
+      const closed=new Promise(resolve=>socket.addEventListener('close',resolve,{once:true}));
+      socket.send(JSON.stringify({id:0,method:'Browser.close'}));
+      await Promise.race([closed,delay(1500)]);
+    }
     socket?.close();
     if (browser.exitCode===null) browser.kill();
     await rm(profile,{recursive:true,force:true,maxRetries:5,retryDelay:250}).catch(()=>{});
@@ -55,6 +61,85 @@ async function openBrowser(t) {
   await command('Page.enable');
   return {command,evalJs,tabId:target.id,resize:(width,height)=>command('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:false})};
 }
+
+test('a reported transport fault pauses background queries and read receipts until an explicit successful refresh in Edge',
+  {skip:!existsSync(edge),timeout:60000},async t=>{
+  const firstProject=Promise.withResolvers(), readGate=Promise.withResolvers(), calls=[];
+  const thread={id:'thread',title:'恢复测试',status:'idle'};
+  const hosts=[{id:'local',kind:'local',name:'本地',projects:[{id:'project',name:'示例项目'}]}];
+  let phase='starting', recentAttempts=0;
+  const server=createServer(async (req,res)=>{
+    const path=new URL(req.url,'http://localhost').pathname;
+    if (!path.startsWith('/api/workbench/')) {
+      const name=path==='/workbench'?'index.html':path.slice(1);
+      if (!assets.has(name)) {res.writeHead(404).end();return;}
+      const type=name.endsWith('.js')?'text/javascript':name.endsWith('.css')?'text/css':'text/html';
+      res.writeHead(200,{'Content-Type':type+'; charset=utf-8'}).end(await readFile(new URL('../public/'+name,import.meta.url)));
+      return;
+    }
+    const op=path.split('/').at(-1); calls.push(op);
+    const reply=(status,data)=>res.writeHead(status,{'Content-Type':'application/json','X-Workbench-Backend':'example'}).end(JSON.stringify(data));
+    if (op==='backends') {reply(200,{active:'example',backends:[{id:'example',label:'测试插件',source:'installed'}]});return;}
+    if (phase==='starting') {
+      if (op==='projects') {await firstProject.promise; reply(200,{hosts});}
+      else reply(502,{code:'transport_unavailable',error:'无效的工作台答复'});
+      return;
+    }
+    if (phase==='offline') {reply(504,{code:'transport_unavailable',error:'等待插件超时'});return;}
+    if (op==='recent') {
+      recentAttempts++;
+      if (recentAttempts===1) {reply(400,{error:'业务参数不受支持'});return;}
+      if (recentAttempts===2) {reply(403,{error:'无权访问最近对话'});return;}
+    }
+    if (op==='projects') reply(200,{hosts});
+    else if (op==='recent') reply(200,{threads:[]});
+    else if (op==='threads') reply(200,{threads:[thread]});
+    else if (op==='content') reply(200,{thread:{...thread,model:'demo',contextUsage:{used:1,limit:100}},hasMore:false,
+      turns:[{id:'done',status:'completed',userText:'示例问题',assistantText:'示例答复'}]});
+    else if (op==='read' && phase==='read-offline') {
+      await readGate.promise; reply(503,{error:'投递失败',code:'transport_unavailable'});
+    } else if (op==='read') reply(200,{acknowledged:true});
+    else reply(501,{error:'未实现'});
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(async()=>{firstProject.resolve();readGate.resolve();server.closeAllConnections();await new Promise(resolve=>server.close(resolve));});
+  const {command,evalJs,tabId}=await openBrowser(t);
+  await command('Page.addScriptToEvaluateOnNewDocument',{source:`
+    const originalTimeout=window.setTimeout.bind(window);
+    window.setTimeout=(fn,ms,...args)=>originalTimeout(fn,[30000,15000,12000,6000,4000].includes(ms)?90:ms,...args);
+  `});
+  const el=selector=>'document.querySelector('+JSON.stringify(selector)+')';
+  const click=selector=>evalJs(el(selector)+'.click()');
+  const wait=condition=>until(()=>evalJs(condition),condition);
+  const banner=el('#wb-transport-note')+'.textContent';
+  await command('Page.navigate',{url:'http://127.0.0.1:'+server.address().port+'/workbench'});
+  await command('Page.bringToFront');
+  await wait(banner+'.includes("接收端版本") && '+banner+'.includes("机器人回调")');
+  firstProject.resolve(); await delay(150);
+  assert.deepEqual(calls.slice().sort(),['projects','recent']);
+  assert.equal(await evalJs('!!'+el('[data-wb-host]')),false,'late results from before the fault are discarded');
+  await click('#wb-backends');await wait('!!'+el('.wb-backend-active'));await click('.wb-backend-dialog .wb-close');
+  const other=await command('Target.createTarget',{url:'about:blank',background:false});
+  await command('Target.activateTarget',{targetId:other.targetId});await wait('document.hidden');
+  await command('Target.activateTarget',{targetId:tabId});await command('Page.bringToFront');await wait('!document.hidden');
+  await command('Target.closeTarget',{targetId:other.targetId});
+  await delay(225);assert.equal(calls.length,3,'management remains available and focus changes do not resume polling');
+  phase='offline';await click('#wb-refresh');await wait('!'+el('#wb-refresh')+'.disabled');await delay(225);
+  assert.deepEqual(calls.slice(3),['projects'],'one failed manual probe, no follow-up requests');
+  phase='healthy';await click('#wb-refresh');await wait(banner+'==="" && !!'+el('[data-wb-project]'));
+  await until(()=>recentAttempts>=3,'ordinary business 400 and 403 did not stop subsequent reads');
+  await click('[data-wb-project]');await wait('!!'+el('[data-wb-thread]'));phase='read-offline';
+  await click('[data-wb-thread]');await wait(el('#wb-transcript')+'.textContent.includes("示例答复")');
+  await evalJs('const input='+el('#wb-input')+';input.value="保留草稿";input.dispatchEvent(new Event("input",{bubbles:true}))');
+  await until(()=>calls.includes('read'),'visible read receipt');readGate.resolve();await wait(banner+'.includes("机器人回调")');
+  const pausedCount=calls.length;await delay(450);
+  assert.equal(calls.length,pausedCount,'dependent and read receipt timers stay paused');
+  assert.equal(await evalJs(el('#wb-input')+'.value'),'保留草稿');
+  phase='healthy';await click('#wb-refresh');
+  await until(()=>calls.filter(op=>op==='read').length===2,'visible receipt resumes after manual recovery');
+  assert.equal(await evalJs(banner),'');
+  assert.ok(!calls.includes('send'));
+});
 
 test('workbench in Edge keeps host, pagination, sends, visible read receipts and drafts scoped to the selection',
   {skip:!existsSync(edge),timeout:90000}, async t => {

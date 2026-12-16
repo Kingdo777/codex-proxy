@@ -10,7 +10,7 @@ import { Store } from '../src/store.mjs';
 import { createSimulatorAgent } from '../src/simulator-agent.mjs';
 import { createTransportBackend, decodeTransportMessage } from '../src/workbench/transport.mjs';
 
-const room='dedicated office session', prefix='/agent-dummy-UI/';
+const room='ordinary office session', prefix='/agent-dummy-UI/';
 const configuration={url:'http://localhost:1',appId:'synthetic-bot',token:'fixture-only'};
 const frame=(id,operation,args)=>({sessionId:room,text:prefix+operation+'\n'+JSON.stringify({id,args})});
 const pause=()=>new Promise(resolve=>setImmediate(resolve));
@@ -47,7 +47,7 @@ test('office callback acknowledges first, posts a verbatim correlated reply to t
   }));
   store.saveSettings({...configuration,url:office});
   const result={accepted:true,mode:'start',turnId:'control\n换行 "quote" 👋'};
-  worker.enableTransport(room,async(cmd,args)=>{calls.push([cmd,args]);started.resolve();await proceed.promise;return result;});
+  worker.enableTransport(async(cmd,args)=>{calls.push([cmd,args]);started.resolve();await proceed.promise;return result;});
   const origin=await listen(t,callbackServer({store,worker}));callback=origin+'/callbacks/office/'+store.settings().secret;
   const bridge=await createTransportBackend(({onMessage})=>{receive=onMessage;return {sessionId:room,async send(m){
     request=m;accepted.resolve((await post(callback,m)).status);
@@ -76,18 +76,18 @@ test('office callback acknowledges first, posts a verbatim correlated reply to t
   assert.equal(receipt.text,null);assert.ok(receipt.finishedAt);
 });
 
-test('machines require the exact configured room and callback secret, ordinary text keeps the 256 KiB limit, and pending work is bounded',async t=>{
+test('machines share an authenticated room with ordinary chat, ordinary text keeps the 256 KiB limit, and pending work is bounded',async t=>{
   const store=new Store(await directory(t)), worker=new OfficeWorker(store,{});
   worker.schedule=()=>{};
-  worker.enableTransport(room,async()=>assert.fail('queued but not scheduled'));
+  worker.enableTransport(async()=>assert.fail('queued but not scheduled'));
   t.after(async()=>{await worker.stop();store.close();});
   const origin=await listen(t,callbackServer({store,worker})), callback=origin+'/callbacks/office/'+store.settings().secret;
   const request=frame('one','projects',{});
   assert.equal((await post(origin+'/callbacks/office/wrong',request)).status,404);
   assert.equal((await post(callback,request)).status,503);
   store.saveSettings(configuration);
-  assert.equal((await post(callback,{...request,sessionId:'human room'})).status,400);
-  assert.equal((await post(callback,{sessionId:room,text:'ordinary chat'})).status,400);
+  assert.equal((await post(callback,request)).status,202);
+  assert.equal((await post(callback,{sessionId:room,text:'ordinary chat'})).status,202);
   assert.equal((await post(callback,{sessionId:room,text:prefix+'projects\n{"args":{}}'})).status,400);
   assert.equal((await post(callback,{sessionId:'human room',text:'你好'})).status,202);
   const padded='x'.repeat(270*1024);
@@ -95,14 +95,45 @@ test('machines require the exact configured room and callback secret, ordinary t
   const sizeable=frame('large','send',{connectionId:'c',projectId:'p',threadId:'t',requestId:'business',text:padded});
   assert.equal((await post(callback,sizeable)).status,202);
   assert.equal((await post(callback,{...sizeable,text:sizeable.text+' '.repeat(1024*1024)})).status,413);
-  for(let n=0;n<31;n++)worker.transport.enqueue(store.settings(),frame('queued-'+n,'projects',{}));
+  for(let n=0;n<30;n++)worker.transport.enqueue(store.settings(),frame('queued-'+n,'projects',{}));
   assert.equal((await post(callback,frame('last','projects',{}))).status,429);
   assert.equal((await post(callback,sizeable)).status,202,'webhook retries still get acknowledged when full');
-  assert.deepEqual(store.db.prepare('SELECT text FROM inbox').all().map(r=>r.text),['你好']);
+  assert.deepEqual(store.db.prepare('SELECT text FROM inbox').all().map(r=>r.text),['ordinary chat','你好']);
   store.saveSettings({...configuration,url:'http://localhost:2'});
   assert.equal((await post(callback,request)).status,404,'replaced bot secret is invalid');
   await tick(worker,store);
   assert.equal(store.db.prepare('SELECT count(*) AS n FROM office_transport_requests').get().n,0);
+});
+
+test('one robot routes workspace polls and ordinary messages by content across multiple office sessions',async t=>{
+  const store=new Store(await directory());
+  store.saveSettings(configuration);
+  const replies=[];
+  const worker=new OfficeWorker(store,{},async (_settings,sessionId,text)=>replies.push({sessionId,text}));
+  worker.schedule=()=>{};
+  worker.enableTransport(async(command,args)=>({command,projectId:args.projectId}));
+  t.after(async()=>{await worker.stop();store.close();});
+  const origin=await listen(t,callbackServer({store,worker}));
+  const callback=origin+'/callbacks/office/'+store.settings().secret;
+  for(const id of ['room-a','room-b']) {
+    const request=frame('same-request-id','threads',{connectionId:'local',projectId:'project-'+id});
+    const message={sessionId:id,text:request.text.replace('\n','\r\n')};
+    assert.equal((await post(callback,message)).status,202);
+    assert.equal((await post(callback,message)).status,202);
+  }
+  assert.deepEqual(store.completionTargets(),[]);
+  assert.equal((await post(callback,{sessionId:'room-a',text:'1'})).status,202);
+  await tick(worker,store);
+  await tick(worker,store);
+  assert.equal(replies.length,2);
+  for (const id of ['room-a','room-b']) {
+    const response=replies.find(r=>r.sessionId===id);
+    assert.deepEqual(decodeTransportMessage(response).data,{id:'same-request-id',result:{command:prefix+'threads',projectId:'project-'+id}});
+    assert.equal((await post(callback,response)).status,202);
+  }
+  assert.deepEqual(store.pending(store.activeOfficeAccount(),5).map(row=>[row.sessionId,row.text]),[['room-a','1']]);
+  await tick(worker,store);
+  assert.equal(replies.length,2);
 });
 
 test('recovery reuses the native write receipt across a crash; delivery retries never execute the command twice',async t=>{
@@ -111,7 +142,7 @@ test('recovery reuses the native write receipt across a crash; delivery retries 
   const codex={addConnection(input){calls.push(input);return {id:'fixture',name:input.name,kind:'ssh'};}};
   const args={name:'假连接',target:'unused',requestId:'durable-operation'};
   let agent=createSimulatorAgent({store,codex}),worker=new OfficeWorker(store,codex);
-  const make=(deliver)=>{worker=new OfficeWorker(store,codex,deliver);worker.schedule=()=>{};worker.enableTransport(room,agent);};
+  const make=(deliver)=>{worker=new OfficeWorker(store,codex,deliver);worker.schedule=()=>{};worker.enableTransport(agent);};
   make(async()=>assert.fail('no dispatch before simulated crash'));
   worker.transport.enqueue(store.settings(),frame('initial','addConnection',args));
   const genuine=await agent(prefix+'addConnection',args);
@@ -139,7 +170,7 @@ test('413 sends a single correlated error instead of markdown fragments, with un
     if(text.length>1000)throw Object.assign(Error('HTTP 413'),{status:413});
   });
   store.saveSettings(configuration);worker.schedule=()=>{};
-  worker.enableTransport(room,async()=>({full:'z'.repeat(1100*1024)}));
+  worker.enableTransport(async()=>({full:'z'.repeat(1100*1024)}));
   t.after(async()=>{await worker.stop();store.close();});
   worker.transport.enqueue(store.settings(),frame('read','projects',{}));
   worker.transport.enqueue(store.settings(),frame('write','createThread',{connectionId:'local',projectId:'p',requestId:'write'}));

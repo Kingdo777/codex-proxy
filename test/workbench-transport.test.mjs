@@ -101,6 +101,7 @@ test('unconfirmed writes have a distinct outcome on timeout, send failure or a m
     try {
       const [reading,writing]=await Promise.allSettled([backend.threads(root),backend.send(prompt)]);
       assert.equal(reading.reason.status,readStatus,mode);assert.doesNotMatch(reading.reason.message,/secret/);
+      assert.equal(reading.reason.code,'transport_unavailable');
       assert.equal(writing.reason.status,409,mode);assert.equal(writing.reason.code,'outcome_unknown',mode);
       assert.equal(wire.length,2,'lost writes must not be retried automatically');
     } finally {await backend.dispose();}

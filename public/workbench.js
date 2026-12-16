@@ -38,27 +38,46 @@ function definitivelyRejected(error) {
 export function mountWorkbench(root) {
   const life = new AbortController();
   let disposed = false, savedRoute = null, backend = null, reloading = false, hasTreeState=false;
+  let transportFault=null, readLifetime=new AbortController();
   const storageKey = name => 'codex-proxy.workbench.v2/'+encodeURIComponent(backend)+'/'+name;
   const draftKey = selected => storageKey('draft/'+keyOf(selected));
   function reloadBackend() {
     if (disposed || reloading) return;
     reloading=true; root.inert=true; window.location.reload();
   }
-  async function post(action,payload,signal) {
+  function pauseTransport(error) {
+    transportFault=error;
+    const message='后端插件未收到有效回复，自动刷新已暂停。请确认接收端版本支持工作台消息，并检查机器人回调是否正常转发，然后点击「刷新」。';
+    note('transport',message,true);
+    if (!projectsVersion) note('tree','');
+    if (recentPending) note('recent','');
+    if (current && !current.loaded) note('content','');
+    stopAll();
+    readLifetime.abort();
+    readLifetime=new AbortController();
+    if (current) clearTimeout(current.readTimer);
+  }
+  async function post(action,payload,signal,reconnect=false) {
+    const reading=!Object.hasOwn(payload,'requestId');
+    if (reading && transportFault && !reconnect) throw transportFault;
+    const lifetime=readLifetime;
+    const requestSignal=AbortSignal.any([signal,AbortSignal.timeout(30000),...(reading?[lifetime.signal]:[])]);
     const headers={'Content-Type':'application/json'};
     if (backend) headers['X-Workbench-Backend']=backend;
     const response=await fetch('/api/workbench/'+action,{method:'POST',cache:'no-store',headers,
-      body:JSON.stringify(payload),signal:AbortSignal.any([signal,AbortSignal.timeout(30000)])});
-    if (response.status===412 && !signal.aborted) reloadBackend();
+      body:JSON.stringify(payload),signal:requestSignal});
+    if (response.status===412 && !requestSignal.aborted) reloadBackend();
     const data=await response.json().catch(()=>null);
-    if (disposed || reloading || signal.aborted) throw new DOMException('页面已更新','AbortError');
+    if (disposed || reloading || requestSignal.aborted) throw new DOMException('页面已更新','AbortError');
     const responseBackend=response.headers.get('X-Workbench-Backend');
     if (backend && responseBackend && backend!==responseBackend) {
       reloadBackend(); throw new DOMException('工作台后端已切换','AbortError');
     }
     if (!response.ok || !data) {
       const error=new Error(typeof data?.error==='string'?data.error:'无法读取服务响应（HTTP '+response.status+'）');
-      error.status=response.status; error.code=data?.code; throw error;
+      error.status=response.status; error.code=data?.code;
+      if (lifetime===readLifetime && error.code==='transport_unavailable') pauseTransport(error);
+      throw error;
     }
     if (!backend && ['recent','projects'].includes(action)) {
       backend=responseBackend || 'simulator';
@@ -80,6 +99,7 @@ export function mountWorkbench(root) {
   root.classList.add('wb-root');
   document.body.classList.add('wb-page');
   root.innerHTML='<header class="wb-head"><h1>对话工作台</h1><div class="wb-head-tools"><button type="button" class="button" id="wb-backends" aria-haspopup="dialog">管理后端</button><button type="button" class="button wb-refresh" id="wb-refresh"><span aria-hidden="true">↻</span>刷新</button></div></header>'+
+    '<div class="wb-note" id="wb-transport-note" role="status"></div>'+
     '<div class="wb-layout" data-step="tree"><nav class="wb-pane wb-tree" aria-label="对话导航"><div class="wb-pane-head"><h2 id="wb-tree-heading">主机与项目</h2></div>'+
     '<div class="wb-tree-tools"><button type="button" id="wb-new-project">创建项目</button><button type="button" id="wb-add-connection">添加远程连接</button></div><input class="wb-search" id="wb-tree-filter" type="search" aria-label="搜索主机、项目或已加载的对话" placeholder="搜索主机、项目或对话"><div class="wb-note" id="wb-tree-note" role="status"></div>'+
     '<div class="wb-list" id="wb-tree-list"><details id="wb-recent" class="wb-host" open><summary class="wb-host-row"><span class="wb-chevron" aria-hidden="true"></span><strong class="wb-host-name">最近对话</strong></summary><div class="wb-host-children"><div id="wb-recent-list" aria-label="跨主机最近对话"></div><p class="wb-note" id="wb-recent-note" role="status"></p></div></details></div></nav>'+
@@ -244,7 +264,7 @@ export function mountWorkbench(root) {
     if (creation?.unknown && !creation.pending) children.append(bind(element('button','wb-resolve','已核对，结束本次请求'),'wbResolveCreate',item.id,branch));
     if (branch.error) children.append(element('p','wb-note wb-error',branch.error));
     for (const thread of rows) children.append(threadRow(branch,thread));
-    if (!rows.length && !branch.error) children.append(element('p','wb-hint',branch.loaded?'暂无对话。':'正在读取对话…'));
+    if (!rows.length && !branch.error) children.append(element('p','wb-hint',branch.loaded?'暂无对话。':transportFault?'尚未读取对话。':'正在读取对话…'));
     branch.rendered=true;
     group.append(children); return group;
   }
@@ -341,7 +361,7 @@ export function mountWorkbench(root) {
     setText(find('#wb-chat-title'),thread.title || '未命名对话');
     setText(find('#wb-chat-location'),hostLabel(branch.host)+' / '+(branch.item.name || branch.item.id));
     find('#wb-chat-status').replaceChildren(statusNode(thread.status));
-    input.value=current.draft.text; updateComposer(current); note('content','正在读取对话正文…'); refresh('content');
+    input.value=current.draft.text; updateComposer(current); note('content',transportFault?'':'正在读取对话正文…'); refresh('content');
   }
 
   function observeResults(v) {
@@ -353,7 +373,7 @@ export function mountWorkbench(root) {
       queueRead(v);
     },{root:log});
   }
-  function readable(v) { return !disposed && v===current && !document.hidden && document.hasFocus(); }
+  function readable(v) { return !disposed && !transportFault && v===current && !document.hidden && document.hasFocus(); }
   function queueRead(v,delay=400) {
     clearTimeout(v.readTimer);
     if (readable(v) && !v.reading && v.visible.size) v.readTimer=setTimeout(()=>acknowledge(v),delay);
@@ -517,8 +537,8 @@ export function mountWorkbench(root) {
   }
   function contentVisible() { return Boolean(current && log.getClientRects().length); }
   function recentVisible() { return recentPanel.open && tree.getClientRects().length>0; }
-  async function refresh(layer,branch=null,verifyMissing=false,forceCatalog=false) {
-    if (document.hidden || disposed || (layer==='content' && !(contentVisible() || (verifyMissing && current))) ||
+  async function refresh(layer,branch=null,verifyMissing=false,forceCatalog=false,reconnect=false) {
+    if ((transportFault && !reconnect) || document.hidden || disposed || (layer==='content' && !(contentVisible() || (verifyMissing && current))) ||
         (layer==='recent' && (!recentVisible() || (recentUnsupported && !manual && !forceCatalog))) ||
         (branch && (!branch.rendered || !tree.getClientRects().length || branch.host.error || branch.host.pending))) return;
     const key=branch?.key || layer;
@@ -530,8 +550,12 @@ export function mountWorkbench(root) {
     const payload=['projects','recent'].includes(layer)?(manual || forceCatalog?{refresh:true}:{}):branch?branch.scope:v.scope;
     token.promise=(async()=>{
       try {
-        const data=await post(layer,payload,controller.signal);
+        const data=await post(layer,payload,controller.signal,reconnect);
         if (controller.signal.aborted || disposed || document.hidden) return;
+        if (reconnect) {
+          transportFault=null; note('transport','');
+          if (current) {current.toolStamp=null;current.checkedModel=false;}
+        }
         if (layer==='projects') {
           if (!find('#wb-tree-note').classList.contains('wb-error') || catalogError) note('tree','');
           catalogError=false; updateHosts(data);
@@ -608,7 +632,7 @@ export function mountWorkbench(root) {
           const active=v?.status==='active' || (v?.draft.notice && Date.now()<v.draft.followUntil);
           const interval=(layer==='projects' && hosts.some(h=>h.pending)) || (layer==='recent' && recentPending)?refreshMs.connecting:
             layer==='content' && (active || waitingForNewThread)?refreshMs.generating:refreshMs[layer];
-          if (!document.hidden && !disposed && (layer!=='content' || contentVisible()) &&
+          if (!transportFault && !document.hidden && !disposed && (layer!=='content' || contentVisible()) &&
             (layer!=='recent' || (recentVisible() && !recentUnsupported))) timers.set(key,setTimeout(()=>refresh(layer,branch),interval));
         }
       }
@@ -687,7 +711,16 @@ export function mountWorkbench(root) {
   async function manualRefresh() {
     if (manual) return;
     manual=true; refreshButton.disabled=true; stopAll();
-    try { await pollAll(); } finally { manual=false; refreshButton.disabled=false; }
+    try {
+      if (!transportFault) {await pollAll();return;}
+      // Probe once before restarting any dependent requests or read receipts.
+      await refresh('projects',null,false,true,true);
+      if (!transportFault) {
+        syncLists();
+        await refresh('content');
+        if (current) queueRead(current);
+      }
+    } finally { manual=false; refreshButton.disabled=false; }
   }
   function updateVisibility() {
     if (disposed) return;

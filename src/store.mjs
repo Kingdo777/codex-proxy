@@ -55,8 +55,7 @@ function inventoryGroups(items) {
 }
 
 export class Store {
-  constructor(directory, {officeTransportSessionId} = {}) {
-    this.officeTransportSessionId = officeTransportSessionId || null;
+  constructor(directory) {
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     const file = join(directory, 'proxy.sqlite');
     this.db = new DatabaseSync(file);
@@ -78,6 +77,12 @@ export class Store {
         id INTEGER PRIMARY KEY CHECK (id=1), url TEXT NOT NULL DEFAULT '',
         appId TEXT NOT NULL DEFAULT '', token TEXT NOT NULL DEFAULT '', secret TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS office_transport_requests (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, frameId TEXT NOT NULL, fingerprint TEXT NOT NULL,
+        sessionId TEXT, text TEXT, writing INTEGER NOT NULL, finishedAt INTEGER, UNIQUE(scope,frameId)
+      );
+      CREATE INDEX IF NOT EXISTS office_transport_pending ON office_transport_requests(scope,id) WHERE text IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS office_transport_finished ON office_transport_requests(finishedAt) WHERE finishedAt IS NOT NULL;
       CREATE TABLE IF NOT EXISTS chat_preferences (
         id INTEGER PRIMARY KEY CHECK (id=1), defaultScene TEXT NOT NULL CHECK (defaultScene IN ('pc','mobile'))
       );
@@ -185,6 +190,9 @@ export class Store {
       this.db.exec('ALTER TABLE inbox ADD COLUMN completionActionId INTEGER');
     }
     this.db.prepare('INSERT OR IGNORE INTO settings(id,secret) VALUES(1,?)').run(randomBytes(32).toString('hex'));
+    if (!this.db.prepare('PRAGMA table_info(office_transport_requests)').all().some(column => column.name === 'sessionId')) {
+      this.db.exec('ALTER TABLE office_transport_requests ADD COLUMN sessionId TEXT');
+    }
     this.transaction(() => this.bindSoleOfficeSession(this.activeOfficeAccount()));
   }
 
@@ -220,6 +228,7 @@ export class Store {
       this.db.prepare('UPDATE settings SET url=?,appId=?,token=?,secret=? WHERE id=1').run(url, appId, token, secret);
       if (changed) {
         const previous = accountKey(before);
+        this.db.exec("DELETE FROM office_transport_requests; DELETE FROM outbox WHERE account GLOB 'office-machine:*'");
         this.db.prepare('DELETE FROM completion_targets WHERE account=?').run(previous);
         this.db.prepare('DELETE FROM completion_actions WHERE account=?').run(previous);
         this.db.prepare('DELETE FROM outbox WHERE account=? AND completionId IS NOT NULL').run(previous);
@@ -242,7 +251,7 @@ export class Store {
       SELECT sessionId FROM sessions WHERE account=?
       UNION SELECT sessionId FROM inbox WHERE account=?
       UNION SELECT sessionId FROM outbox WHERE account=?
-    ) WHERE sessionId IS NOT ? LIMIT 2`).all(account, account, account, this.officeTransportSessionId);
+    ) LIMIT 2`).all(account, account, account);
     if (!candidates.length) return;
     this.db.prepare('INSERT INTO completion_binding_decisions(account) VALUES(?)').run(account);
     if (candidates.length === 1) {
@@ -253,19 +262,17 @@ export class Store {
 
   completionTargets() {
     return this.db.prepare(`SELECT account,sessionId,enabledAt,subscriptionId FROM completion_targets
-      WHERE account=? OR (account=? AND sessionId IS NOT ?) ORDER BY subscriptionId`)
-      .all(SIMULATOR_ACCOUNT, this.activeOfficeAccount(), this.officeTransportSessionId);
+      WHERE account IN (?,?) ORDER BY subscriptionId`).all(SIMULATOR_ACCOUNT, this.activeOfficeAccount());
   }
 
   completionEnabled(account, sessionId) {
-    if (account !== SIMULATOR_ACCOUNT && sessionId === this.officeTransportSessionId) return false;
     return Boolean(this.db.prepare('SELECT 1 FROM completion_targets WHERE account=? AND sessionId=?').get(account, sessionId));
   }
 
   setCompletionEnabled(account, sessionId, enabled, now = Date.now()) {
     return this.transaction(() => {
       if (account !== SIMULATOR_ACCOUNT) {
-        if (account !== this.activeOfficeAccount() || sessionId === this.officeTransportSessionId) return false;
+        if (account !== this.activeOfficeAccount()) return false;
         this.db.prepare('INSERT OR IGNORE INTO completion_binding_decisions(account) VALUES(?)').run(account);
       }
       if (enabled) {
@@ -406,7 +413,7 @@ export class Store {
   currentCompletionTarget(target) {
     if (!Number.isSafeInteger(target?.subscriptionId)) return null;
     const {account,sessionId,subscriptionId} = target;
-    if (account !== SIMULATOR_ACCOUNT && (account !== this.activeOfficeAccount() || sessionId === this.officeTransportSessionId)) return null;
+    if (account !== SIMULATOR_ACCOUNT && account !== this.activeOfficeAccount()) return null;
     return this.db.prepare('SELECT enabledAt FROM completion_targets WHERE account=? AND sessionId=? AND subscriptionId=?')
       .get(account,sessionId,subscriptionId);
   }
@@ -588,8 +595,8 @@ export class Store {
   }
 
   singleOfficeRecipient() {
-    const office = this.db.prepare('SELECT account,sessionId FROM completion_targets WHERE account=? AND sessionId IS NOT ? LIMIT 2')
-      .all(this.activeOfficeAccount(), this.officeTransportSessionId);
+    const office = this.db.prepare('SELECT account,sessionId FROM completion_targets WHERE account=? LIMIT 2')
+      .all(this.activeOfficeAccount());
     return office.length === 1 ? office[0] : null;
   }
 
@@ -655,10 +662,10 @@ export class Store {
   }
 
   pending(account, limit) {
-    return this.db.prepare(`SELECT i.* FROM inbox i WHERE account=? AND sessionId IS NOT ? AND running=0 AND
+    return this.db.prepare(`SELECT i.* FROM inbox i WHERE account=? AND running=0 AND
       NOT EXISTS(SELECT 1 FROM inbox p WHERE p.account=i.account AND p.sessionId=i.sessionId
         AND p.running<>2 AND p.id<i.id)
-      ORDER BY id LIMIT ?`).all(account, account === SIMULATOR_ACCOUNT ? null : this.officeTransportSessionId, limit);
+      ORDER BY id LIMIT ?`).all(account, limit);
   }
 
   session(account, sessionId) {
@@ -780,20 +787,18 @@ export class Store {
 
   recover(formatReply = (body) => body) {
     // A crash between POST and the local receipt leaves the current part ambiguous.
-    for (const row of this.db.prepare('SELECT id FROM outbox WHERE noticeSending=1 AND (account=? OR sessionId IS NOT ?)')
-      .all(SIMULATOR_ACCOUNT, this.officeTransportSessionId)) this.holdNotice(row);
+    for (const row of this.db.prepare('SELECT id FROM outbox WHERE noticeSending=1').all()) this.holdNotice(row);
     // A turn might already have reached Codex before the process stopped.
-    for (const job of this.db.prepare('SELECT * FROM inbox WHERE running<>0 AND (account=? OR sessionId IS NOT ?) ORDER BY id')
-      .all(SIMULATOR_ACCOUNT, this.officeTransportSessionId)) {
+    for (const job of this.db.prepare('SELECT * FROM inbox WHERE running<>0 ORDER BY id').all()) {
       const state = this.session(job.account, job.sessionId);
       this.finishJob(job, undefined, [formatReply('**代理已重启**\n\n上一条消息的处理结果待确认。可以进入对话查看记录。', state, this.defaultScene())]);
     }
   }
 
   dueReplies(account, limit) {
-    return this.db.prepare(`SELECT o.* FROM outbox o WHERE account=? AND sessionId IS NOT ? AND noticeSending=0 AND nextTry BETWEEN 0 AND ? AND
+    return this.db.prepare(`SELECT o.* FROM outbox o WHERE account=? AND noticeSending=0 AND nextTry BETWEEN 0 AND ? AND
       NOT EXISTS(SELECT 1 FROM outbox p WHERE p.account=o.account AND p.sessionId=o.sessionId AND p.id<o.id AND p.nextTry>=0)
-      ORDER BY id LIMIT ?`).all(account, account === SIMULATOR_ACCOUNT ? null : this.officeTransportSessionId, Date.now(), limit);
+      ORDER BY id LIMIT ?`).all(account, Date.now(), limit);
   }
 
   beginNotice(reply) {

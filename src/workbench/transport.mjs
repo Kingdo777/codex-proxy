@@ -9,19 +9,25 @@ const validId = id => typeof id==='string' && /^[A-Za-z0-9_-]{1,128}$/.test(id);
 const errorStatus = status => Number.isInteger(status) && status>=400 && status<=599;
 const unknownOutcome = () => fail(409,'操作的受理结果待确认，请刷新工作台核对后再继续。','outcome_unknown');
 
+export function publicTransportCode(error) {
+  if (error.status===409 && error.code==='outcome_unknown') return error.code;
+  if ([502,503,504].includes(error.status) && error.code==='transport_unavailable') return error.code;
+}
+
 function encode(sessionId, operation, data) {
   return {sessionId,text:simulatorCommandPrefix+operation+'\n'+JSON.stringify(data)};
 }
 
 export function decodeTransportMessage(message) {
-  if (!record(message) || !validSession(message.sessionId) || typeof message.text!=='string' ||
-      !message.text.startsWith(simulatorCommandPrefix)) return null;
-  const separator=message.text.indexOf('\n');
+  if (!record(message) || !validSession(message.sessionId) || typeof message.text!=='string') return null;
+  const text=message.text.trimStart();
+  if (!text.startsWith(simulatorCommandPrefix)) return null;
+  const separator=text.indexOf('\n');
   if (separator===-1) return null;
   try {
-    const data=JSON.parse(message.text.slice(separator+1));
+    const data=JSON.parse(text.slice(separator+1));
     if (!record(data) || !validId(data.id)) return null;
-    return {operation:message.text.slice(simulatorCommandPrefix.length,separator),data};
+    return {operation:text.slice(simulatorCommandPrefix.length,separator).trimEnd(),data};
   } catch { return null; }
 }
 
@@ -30,8 +36,7 @@ export function decodeTransportMessage(message) {
 // an upstream write ran.
 function publicFailure(error, writing) {
   if (errorStatus(error?.status) && typeof error.message==='string' && error.message.trim()) {
-    return {status:error.status,message:error.message,
-      ...(error.status===409 && error.code==='outcome_unknown' && {code:error.code})};
+    return {status:error.status,message:error.message,code:publicTransportCode(error)};
   }
   if (writing) return publicFailure(unknownOutcome(),false);
   return {status:500,message:'对端暂时无法处理工作台请求。'};
@@ -82,8 +87,8 @@ export async function createTransportBackend(createBackend,{sessionId,timeoutMs=
     const hasResult=Object.hasOwn(frame.data,'result'), hasError=Object.hasOwn(frame.data,'error');
     if (hasResult && !hasError) call.resolve(result);
     else if (!hasResult && record(error) && errorStatus(error.status) && typeof error.message==='string' && error.message.trim()) {
-      call.reject(fail(error.status,error.message,error.status===409 && error.code==='outcome_unknown' ? error.code : undefined));
-    } else call.reject(call.writing ? unknownOutcome() : fail(502,'对端返回了无效的工作台答复。'));
+      call.reject(fail(error.status,error.message,publicTransportCode(error)));
+    } else call.reject(call.writing ? unknownOutcome() : fail(502,'对端返回了无效的工作台答复。','transport_unavailable'));
   }
 
   const channel=await createBackend(Object.freeze({onMessage}));
@@ -105,9 +110,9 @@ export async function createTransportBackend(createBackend,{sessionId,timeoutMs=
     const deferred=Promise.withResolvers(), writing=Object.hasOwn(args,'requestId');
     const rejectDelivery=(status,text) => {
       const call=take(id);
-      if (call) call.reject(writing ? unknownOutcome() : fail(status,text));
+      if (call) call.reject(writing ? unknownOutcome() : fail(status,text,'transport_unavailable'));
     };
-    const timer=setTimeout(()=>rejectDelivery(504,'等待工作台后端答复超时。'),timeoutMs);
+    const timer=setTimeout(()=>rejectDelivery(504,'等待工作台答复超时，请检查机器人回调、接收端版本和插件的收件通道。'),timeoutMs);
     pending.set(id,{...deferred,writing,timer});
     // Register before send: the peer can call onMessage synchronously. An
     // acknowledgement of delivery can also arrive after the actual result.

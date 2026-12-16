@@ -131,10 +131,9 @@ export class OfficeWorker {
     this.tick();
   }
 
-  enableTransport(sessionId,sendSimulatorCommand) {
-    this.transport=new OfficeTransport({store:this.store,sessionId,sendSimulatorCommand,deliver:this.deliver,
+  enableTransport(sendSimulatorCommand) {
+    this.transport=new OfficeTransport({store:this.store,sendSimulatorCommand,deliver:this.deliver,
       signal:this.stopSignal.signal,schedule:()=>this.schedule()});
-    this.store.officeTransportSessionId = this.transport.sessionId;
   }
 
   tick() {
