@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { CodexClient } from '../src/codex.mjs';
 import { createSimulatorAgent } from '../src/simulator-agent.mjs';
+import { createTransportBackend,createTransportPeer,decodeTransportMessage } from '../src/workbench/transport.mjs';
 import { Store, SIMULATOR_ACCOUNT } from '../src/store.mjs';
 
 const prefix = '/agent-dummy-UI/';
@@ -176,6 +177,36 @@ for (const legacy of [false,true]) {
     await assert.rejects(f.run('content',{...target,beforeTurnId:'missing'}),{status:409});
   });
 }
+
+test('external workbench only fetches three native turns at a time and reuses history across a shifted cursor', async t=>{
+  const f=fixture(t), peer=createTransportPeer(f.agent), replies=[];
+  const client=await createTransportBackend(({onMessage})=>({async send(request){
+    const reply=await peer(request);
+    replies.push(decodeTransportMessage(reply).data);
+    onMessage(reply);
+  }}));
+  t.after(()=>client.dispose());
+  const read=beforeTurnId=>client.content({...target,...(beforeTurnId && {beforeTurnId})});
+  const ids=page=>page.turns.map(t=>t.id);
+  const first=await read();
+  assert.deepEqual(ids(first),['turn-142','turn-143','turn-144']);
+  assert.equal(first.hasMore,true);
+  assert.equal(f.remote.requests.find(r=>r.method==='thread/turns/list').args.limit,3);
+  const older=await read('turn-142');
+  assert.deepEqual(ids(older),['turn-139','turn-140','turn-141']);
+  assert.deepEqual(ids(await read('turn-139')),['turn-136','turn-137','turn-138']);
+  f.remote.turns.push(turn(145));
+  const next=await read();
+  assert.deepEqual(ids(next),['turn-143','turn-144','turn-145']);
+  const shifted=await read('turn-143');
+  assert.deepEqual(ids(shifted),['turn-140','turn-141','turn-142']);
+  assert.deepEqual(replies.at(-1).k.turns,[0,1,2],'no repeated body on a shifted page');
+  assert.deepEqual(await read('turn-143'),shifted);
+  assert.deepEqual(Object.keys(replies.at(-1)).sort(),['h','id']);
+  assert.deepEqual(ids(await read('turn-140')),['turn-137','turn-138','turn-139']);
+  assert.deepEqual(replies.at(-1).k.turns,[0,1,2],'reuse continues on the next shifted page');
+  assert.equal((await f.run('content',target)).turns.length,20,'local history keeps its original pagination');
+});
 
 test('expired native cursors recover using the last displayed turn ID', async t => {
   const f = fixture(t), client = f.remote.api;

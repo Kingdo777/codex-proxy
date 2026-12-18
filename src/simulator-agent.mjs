@@ -7,6 +7,9 @@ import { simulatorCommandPrefix, validateWorkbenchArgs, workbenchOperations } fr
 import { createHostListReader, createSimulatorProjectReader } from './simulator-agent-projects.mjs';
 
 const pageSize = 20;
+// Keep the first transfer over an external message channel small. History
+// remains available on demand through the same beforeTurnId pagination.
+const pluginPageSize = 3;
 function fail(status, message) { return Object.assign(new Error(message), {status}); }
 
 function statusOf(thread) {
@@ -116,7 +119,7 @@ export function createSimulatorAgent({codex, store}) {
     return {client, project, thread, current};
   }
 
-  async function operate(command, args, issuing) {
+  async function operate(command, args, issuing, compactHistory) {
     if (command === 'projects') return projects(args);
     if (command === 'recent') {
       const {hosts} = await recentHosts(args);
@@ -176,7 +179,8 @@ export function createSimulatorAgent({codex, store}) {
       }
       return {accepted:true,turnId:args.expectedTurnId};
     }
-    const snapshot = await client.getThread(thread.id, {limit:command === 'content' ? pageSize : 1,
+    const limit=command==='content' ? (compactHistory ? pluginPageSize : pageSize) : 1;
+    const snapshot = await client.getThread(thread.id, {limit,
       ...(args.beforeTurnId && {beforeTurnId:args.beforeTurnId}), observe:command === 'content' && !args.beforeTurnId,
       includeContextUsage:command === 'context' || command === 'models'});
     if (snapshot.id !== thread.id) throw missingThread();
@@ -252,7 +256,7 @@ export function createSimulatorAgent({codex, store}) {
     return started.promise;
   }
 
-  async function handle(text, args = {}) {
+  async function handle(text, args = {}, {compactHistory=false}={}) {
     checkOpen();
     const command = typeof text === 'string' && text.startsWith(simulatorCommandPrefix) ? text.slice(simulatorCommandPrefix.length) : '';
     if (!workbenchOperations.includes(command)) throw fail(400,'未知的模拟器机器命令。');
@@ -261,7 +265,7 @@ export function createSimulatorAgent({codex, store}) {
     const execute = async () => {
       const stopped = Promise.withResolvers();
       cancelRequests.add(stopped.reject);
-      try { return await Promise.race([operate(command,args, () => {issued = true;}), stopped.promise]); }
+      try { return await Promise.race([operate(command,args, () => {issued = true;},compactHistory), stopped.promise]); }
       catch (error) {
         if ([400,404,409,501,503].includes(error.status)) throw error;
         if (error.code === -32601 || (error.code === -32600 && /^Invalid request: unknown variant/.test(error.message))) {

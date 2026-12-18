@@ -1,5 +1,6 @@
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -74,6 +75,91 @@ test('office callback acknowledges first, posts a verbatim correlated reply to t
   for(const table of ['sessions','inbox','simulator_messages','outbox']) assert.equal(store.db.prepare('SELECT count(*) AS n FROM '+table).get().n,0,table);
   const receipt=store.db.prepare('SELECT text,finishedAt FROM office_transport_requests').get();
   assert.equal(receipt.text,null);assert.ok(receipt.finishedAt);
+});
+
+test('office content polls transfer only changes, deduplicate webhook retries, and cannot reuse another bot’s history',async t=>{
+  const store=new Store(await directory()), worker=new OfficeWorker(store,{});
+  const requests=[], deliveries=[], calls=[];
+  const args={connectionId:'ssh:development-server',projectId:'project:513217ad-96ad-485b-aff1-337855db5965',
+    threadId:'3fa38a81-715d-4dda-8d2f-f48927ce268d'};
+  const history={
+    thread:{id:args.threadId,title:'远程检查',status:'active'},hasMore:false,
+    turns:Array.from({length:18},(_,i)=>({
+      id:'turn-'+i,status:i===17 ? 'inProgress' : 'completed',userText:'核对第 '+i+' 组结果。',
+      assistantText:'## 结果 '+i+'\n\n'+Array.from({length:100},(_,n)=>
+        '- '+createHash('sha256').update(i+'-'+n).digest('base64')).join('\n'),
+    })),
+  };
+  let receive,origin;
+  const callback=()=>origin+'/callbacks/office/'+store.settings().secret;
+  const office=await listen(t,createServer(async(req,res)=>{
+    const chunks=[];for await (const chunk of req) chunks.push(chunk);
+    const bytes=Buffer.concat(chunks), message=JSON.parse(bytes);
+    const reply={sessionId:message.sessionId,text:message.text};
+    const echo=await post(callback(),reply);
+    deliveries.push({bytes:bytes.length,reply,echo:echo.status});
+    res.writeHead(204).end();
+    receive(reply);
+  }));
+  store.saveSettings({...configuration,url:office});
+  worker.enableTransport(async(command,params)=>{
+    calls.push({command,params});
+    return structuredClone(history);
+  });
+  origin=await listen(t,callbackServer({store,worker}));
+  const bridge=await createTransportBackend(({onMessage})=>{
+    receive=onMessage;
+    return {sessionId:room,async send(message) {
+      requests.push(message);
+      const response=await post(callback(),message);
+      if (response.status!==202) throw Error('callback returned '+response.status);
+    }};
+  });
+  t.after(async()=>{await bridge.dispose();await worker.stop();store.close();});
+  async function poll() {
+    const firstRequest=requests.length, firstReply=deliveries.length;
+    assert.deepEqual(await bridge.content(args),history);
+    return {up:requests.slice(firstRequest).reduce((sum,m)=>sum+Buffer.byteLength(JSON.stringify(m)),0),
+      down:deliveries.slice(firstReply).reduce((sum,m)=>sum+m.bytes,0)};
+  }
+
+  const first=await poll();
+  assert.ok(first.down>32*1024,'fixture includes substantial, varied content');
+  const repeat=await poll();
+  assert.ok(repeat.up<first.up,'a repeated poll can omit the full project and thread identifiers');
+  assert.ok(repeat.down<first.down/20,'unchanged history should have a short reply');
+  const repeatedFrame=requests.at(-1);
+  const initialCallback=callback();
+  assert.equal((await post(initialCallback,repeatedFrame)).status,202);
+  await tick(worker,store);
+  assert.equal(calls.length,2,'redelivery of the same poll cannot run it twice');
+  assert.equal(deliveries.length,2);
+
+  history.turns.at(-1).assistantText+='\n\n新结果：**通过**，路径 `A|B`。🙂';
+  const delta=await poll();
+  assert.ok(delta.down<first.down/20,'one appended line should not retransmit the history');
+  const stable=await poll();
+  assert.ok(stable.down<first.down/20);
+  for (const entry of calls) assert.deepEqual(entry,{command:prefix+'content',params:args});
+  t.diagnostic('办公 HTTP JSON 字节（请求/回复）：首次 '+first.up+'/'+first.down+'，未变 '+repeat.up+'/'+repeat.down+
+    '，追加一行 '+delta.up+'/'+delta.down);
+
+  // Reuse the actual compact request after replacing the bot. No client is
+  // waiting for this frame, so the replacement cannot ask it to supply args.
+  const compactRequest=requests.at(-1);
+  await worker.transport.stop();
+  store.saveSettings({...configuration,url:office,appId:'replacement'});
+  assert.equal((await post(initialCallback,compactRequest)).status,404);
+  worker.schedule=()=>{};
+  assert.equal((await post(callback(),compactRequest)).status,202);
+  await tick(worker,store);await tick(worker,store);
+  assert.equal(calls.length,4,'a replacement bot must not resolve a reference from the previous bot');
+  assert.equal(deliveries.length,5);
+  assert.ok(deliveries.at(-1).bytes<first.down/20);
+  assert.ok(deliveries.every(d=>d.echo===202));
+  for (const table of ['sessions','inbox','simulator_messages','outbox']) {
+    assert.equal(store.db.prepare('SELECT count(*) AS n FROM '+table).get().n,0,table);
+  }
 });
 
 test('machines share an authenticated room with ordinary chat, ordinary text keeps the 256 KiB limit, and pending work is bounded',async t=>{

@@ -43,7 +43,8 @@ try {
         'src/simulator-agent.mjs','src/office-transport.mjs',
         'src/simulator-agent-projects.mjs','src/completion-content.mjs','src/workbench/config.json','src/workbench/index.mjs',
         'src/workbench/contract.mjs','src/workbench/plugin-package.mjs','src/workbench/npm-package.mjs',
-        'src/workbench/plugin-storage.mjs','src/workbench/transport.mjs','src/workbench/backends/simulator/index.mjs') {
+        'src/workbench/plugin-storage.mjs','src/workbench/transport.mjs','src/workbench/sync.mjs',
+        'src/workbench/delta.mjs','src/workbench/backends/simulator/index.mjs') {
         Check (Test-Path -LiteralPath (Join-Path $payload $asset) -PathType Leaf) "Incomplete update: $asset"
     }
     $runtimeNode = Join-Path $portable 'runtime/node.exe'

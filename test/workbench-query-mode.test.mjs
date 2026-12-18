@@ -7,7 +7,7 @@ import test from 'node:test';
 import { adminServer } from '../src/http.mjs';
 import { createWorkbench } from '../src/workbench/index.mjs';
 import { QueryScheduler } from '../src/workbench/query-scheduler.mjs';
-import { createTransportBackend, decodeTransportMessage } from '../src/workbench/transport.mjs';
+import { createTransportBackend, createTransportPeer, decodeTransportMessage } from '../src/workbench/transport.mjs';
 import { tarEntry,tgz } from '../test-support/workbench-tar.mjs';
 
 const source = `globalThis.slowFixture.imports++;
@@ -29,8 +29,8 @@ async function setup(t) {
   const manager=createWorkbench(options);
   const sent=[];
   globalThis.slowFixture={imports:0,send(message,onMessage){
-    const {operation,data:{id}}=decodeTransportMessage(message);
-    sent.push({operation,reply:result=>onMessage({sessionId:message.sessionId,text:'/agent-dummy-UI/reply\n'+JSON.stringify({id,result})})});
+    const {operation}=decodeTransportMessage(message);
+    sent.push({operation,reply:async result=>onMessage(await createTransportPeer(()=>result)(message))});
   }};
   t.after(async()=>{await manager.close();delete globalThis.slowFixture;await rm(dir,{recursive:true,force:true});});
   return {manager,options,sent};

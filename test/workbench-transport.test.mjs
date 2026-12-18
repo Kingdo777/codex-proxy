@@ -14,7 +14,7 @@ const body=message=>JSON.parse(message.text.slice(message.text.indexOf('\n')+1))
 const envelope=(sessionId,op,data)=>({sessionId,text:prefix+op+'\n'+JSON.stringify(data)});
 const reply=(message,value)=>envelope(message.sessionId,'reply',{id:body(message).id,...value});
 
-test('all operations round trip as opaque text and sessionId; the transport UUID is independent of the durable requestId',async()=>{
+test('all operations round trip as opaque text and sessionId; the transport ID is independent of the durable requestId',async()=>{
   const messages=[],calls=[];
   const peer=createTransportPeer(async (command,args)=>{ calls.push([command,args]);return {answer:args}; });
   const backend=await createTransportBackend(async context=>{
@@ -46,17 +46,17 @@ test('concurrent requests match actual replies across reordering, duplicate call
   receive(envelope('requested','projects',{id:body(wire[0]).id,result:'wrong operation'}));
   receive({sessionId:'requested',text:'an office conversation'});
   receive({sessionId:'requested',text:prefix+'reply\n{'});
-  receive(reply(wire[1],{result:{second:true}}));
+  receive(await createTransportPeer(()=>({second:true}))(wire[1]));
   assert.deepEqual(await second,{second:true});
   receive(reply(wire[1],{result:{second:'duplicate'}}));
-  receive(reply(wire[0],{result:{first:true}}));
+  receive(await createTransportPeer(()=>({first:true}))(wire[0]));
   assert.deepEqual(await first,{first:true});
   acknowledged.reject(Error('late delivery ACK failure'));
   await backend.dispose();
   const sessions=[];
   for (let i=0;i<2;i++) {
-    const other=await createTransportBackend(({onMessage})=>({send(message){
-      sessions.push(message.sessionId);onMessage(reply(message,{result:{}}));throw Error('late sync failure');
+    const other=await createTransportBackend(({onMessage})=>({async send(message){
+      sessions.push(message.sessionId);onMessage(await createTransportPeer(()=>({}))(message));throw Error('late sync failure');
     }}));
     assert.deepEqual(await other.projects(),{});await other.dispose();
   }

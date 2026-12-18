@@ -266,9 +266,17 @@ export function adminServer({ store, codex, callbackOrigin, worker, updater, wor
       res.once('close',cancel);
       if (res.destroyed) cancel();
       try {
+        let unchanged=false;
+        const onRevision=revision=>{
+          if (res.destroyed) return true;
+          res.setHeader('x-workbench-revision',revision);
+          unchanged=req.headers['x-workbench-revision']===revision;
+          return unchanged;
+        };
         const result = await dispatch(operation,args,req.headers['x-workbench-backend'],
-          id=>res.setHeader('x-workbench-backend',id),{signal:lifetime.signal,slowQuery:mode===undefined ? undefined : mode==='1'});
-        if (!res.destroyed) json(res,200,result);
+          id=>res.setHeader('x-workbench-backend',id),{signal:lifetime.signal,slowQuery:mode===undefined ? undefined : mode==='1',onRevision});
+        if (!res.destroyed && unchanged) res.writeHead(204).end();
+        else if (!res.destroyed) json(res,200,result);
       } finally { res.off('close',cancel); }
       return;
     }

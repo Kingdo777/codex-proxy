@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -10,6 +11,18 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 const edge = join(process.env['ProgramFiles(x86)'] || '', 'Microsoft/Edge/Application/msedge.exe');
 const assets = new Set(['index.html','styles.css','app.js','simulator.css','simulator.js','workbench.js','workbench-tools.js','workbench-render.js','workbench-backends.js','workbench.css']);
+function snapshotReply(req,res,call,backend,action,status,data) {
+  const headers={'Content-Type':'application/json','X-Workbench-Backend':backend};
+  const body=JSON.stringify(data);
+  if (status===200 && ['projects','recent','threads','content'].includes(action)) {
+    const revision=createHash('sha256').update(body).digest('base64url').slice(0,16);
+    headers['X-Workbench-Revision']=revision;
+    call.revision=req.headers['x-workbench-revision'];
+    if (call.revision===revision) status=204;
+  }
+  call.responseStatus=status;
+  res.writeHead(status,headers).end(status===204?undefined:body);
+}
 async function until(fn, message) {
   const stop = Date.now()+10000;
   let last;
@@ -18,6 +31,17 @@ async function until(fn, message) {
     await delay(60);
   } while (Date.now()<stop);
   throw new Error(message+' ('+String(last)+')');
+}
+
+async function captureRequestBudgets(command) {
+  await command('Page.addScriptToEvaluateOnNewDocument',{source:`
+    const timeoutSignal=AbortSignal.timeout, originalFetch=window.fetch;
+    let latestBudget;window.workbenchBudgets={};
+    AbortSignal.timeout=function(ms) {latestBudget=ms;return timeoutSignal.call(this,ms);};
+    window.fetch=function(url,options) {
+      if (typeof url==='string' && url.startsWith('/api/workbench/')) window.workbenchBudgets[url.split('/').at(-1)]=latestBudget;
+      return originalFetch.call(this,url,options);
+    };`});
 }
 
 async function openBrowser(t) {
@@ -144,7 +168,8 @@ test('a reported transport fault pauses background queries and read receipts unt
 test('workbench in Edge keeps host, pagination, sends, visible read receipts and drafts scoped to the selection',
   {skip:!existsSync(edge),timeout:90000}, async t => {
   let backend='fixture-a', uncertainCreateId, failSend=true, holdSlow=true, pendingHost=false, archived=false;
-  let created=false, running=false, observed=true, prior=true, hiddenArrival=false, turnText='清单的结论';
+  let created=false, running=false, observed=true, hiddenArrival=false, turnText='清单的结论';
+  let samplePage,olderSample;
   let listIncludesCreated=false, createdContentMissing=true, firstText='', holdList;
   const firstSend=Promise.withResolvers(), slow=Promise.withResolvers(), requests=[];
   const firstStop=Promise.withResolvers();
@@ -170,8 +195,9 @@ test('workbench in Edge keeps host, pagination, sends, visible read receipts and
       const action=path.split('/').at(-1);
       let raw=''; for await(const chunk of req) raw+=chunk;
       const args=raw ? JSON.parse(raw) : {}, selected=req.headers['x-workbench-backend'];
-      requests.push({action,args,selected});
-      const reply=(status,data)=>{res.writeHead(status,{'Content-Type':'application/json','X-Workbench-Backend':backend});res.end(JSON.stringify(data));};
+      const call={action,args,selected};
+      requests.push(call);
+      const reply=(status,data)=>snapshotReply(req,res,call,backend,action,status,data);
       if (action==='backends') {reply(200,{active:backend,backends:[{id:backend,source:'installed',slowQuery:false}]});return;}
       if (selected && selected!==backend) {reply(412,{error:'已切换后端'});return;}
       if (action==='projects') {reply(200,{hosts:hosts()});return;}
@@ -221,6 +247,14 @@ test('workbench in Edge keeps host, pagination, sends, visible read receipts and
         }
         if (args.threadId==='stable' && archived) {reply(404,{error:'已归档'});return;}
         const thread=list().find(x=>x.id===args.threadId), isStable=thread?.id==='stable';
+        if (isStable && samplePage) {
+          let page=samplePage;
+          if (args.beforeTurnId) {
+            page=olderSample.page;
+            olderSample.started.resolve();await olderSample.release.promise;
+          }
+          reply(200,{thread,...page});return;
+        }
         let turns=[];
         if (thread?.id==='slow') turns=[{id:'slow-reply',status:'completed',userText:'慢请求',assistantText:'另一对话的回复'}];
         if (isStable && args.beforeTurnId) {
@@ -232,7 +266,7 @@ test('workbench in Edge keeps host, pagination, sends, visible read receipts and
         }
         if ((running || interrupted) && isStable && !args.beforeTurnId) turns.push({id:latestTurn,status:interrupted?'interrupted':'inProgress',userText:'进行中',assistantText:'分段响应',progress:'正在读取文件',liveTextPartial:true});
         if (hiddenArrival && isStable && !args.beforeTurnId) turns.push({id:'mobile-unseen',status:'completed',userText:'手机导航',assistantText:'仅在正文可见后确认'});
-        reply(200,{thread:{...thread,status:running&&isStable?(observed?'active':'unknown'):'idle'},turns,hasMore:Boolean(isStable && !args.beforeTurnId && prior)});return;
+        reply(200,{thread:{...thread,status:running&&isStable?(observed?'active':'unknown'):'idle'},turns,hasMore:Boolean(isStable && !args.beforeTurnId)});return;
       }
       reply(400,{error:'unknown action'});
     } catch (error) { res.writeHead(500);res.end(String(error)); }
@@ -240,6 +274,7 @@ test('workbench in Edge keeps host, pagination, sends, visible read receipts and
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
   t.after(async()=>{holdSlow=false;slow.resolve();firstSend.resolve();firstStop.resolve();server.closeAllConnections();await new Promise(resolve=>server.close(resolve));});
   const {command,evalJs,resize,tabId}=await openBrowser(t);
+  await captureRequestBudgets(command);
   const inPage=(expression)=>until(()=>evalJs(expression),expression);
   const click=selector=>evalJs('document.querySelector('+JSON.stringify(selector)+').click()');
   const element=selector=>'document.querySelector('+JSON.stringify(selector)+')';
@@ -307,18 +342,52 @@ test('workbench in Edge keeps host, pagination, sends, visible read receipts and
   assert.ok(records('read').every(x=>x.args.threadId==='stable'));
   assert.deepEqual([...new Set(records('read').map(x=>x.args.connectionId))].sort(),['local','other','ubuntu']);
   await type('发布草稿');
-  await evalJs('document.querySelector("#wb-input").setSelectionRange(1,2)');
+  await evalJs(`const textarea=document.querySelector("#wb-input");textarea.focus();textarea.setSelectionRange(1,2);
+    const transcript=document.querySelector("#wb-transcript"), originalRound=transcript.querySelector("[data-round]"), originalProject=document.querySelector("[data-wb-project]");
+    let redraws=0;const observer=new MutationObserver(records=>redraws+=records.length);
+    observer.observe(transcript,{childList:true,subtree:true,characterData:true});`);
   await click('#wb-refresh'); await inPage('!document.querySelector("#wb-refresh").disabled');
   assert.equal(records('projects').at(-1).args.refresh,true);
+  for (const op of ['projects','threads','content']) assert.equal(records(op).at(-1).responseStatus,204,op+' reuses its own revision on ordinary manual refresh');
+  assert.equal(records('content').find(c=>c.args.connectionId==='other').revision,undefined,'identical thread IDs on other hosts start with their own snapshot');
+  assert.equal(await evalJs('redraws===0 && originalRound===transcript.querySelector("[data-round]") && originalProject===document.querySelector("[data-wb-project]") && document.activeElement===textarea'),true);
+  await evalJs('observer.disconnect()');
   assert.deepEqual(await evalJs('[document.querySelector("#wb-input").value,document.querySelector("#wb-input").selectionStart,document.querySelector("#wb-input").selectionEnd]'),['发布草稿',1,2]);
   await evalJs('document.querySelector("#wb-transcript").scrollTop=0');
   await until(()=>records('read').some(x=>x.args.turnId==='first'),'offscreen result acknowledged only after scroll');
-  await click('[data-before]'); prior=false;
+  await click('[data-before]');
   await inPage('document.querySelectorAll("[data-round]").length===4');
   assert.deepEqual(await evalJs('Array.from(document.querySelectorAll("[data-round]"),x=>x.dataset.round)'),['old','first','long','latest']);
   const beforeTop=await evalJs('document.querySelector("[data-round=long]").getBoundingClientRect().top');
   turnText='清单的后续结论';await click('#wb-refresh');await inPage('document.querySelector("#wb-transcript").textContent.includes("后续结论")');
   assert.ok(Math.abs((await evalJs('document.querySelector("[data-round=long]").getBoundingClientRect().top'))-beforeTop)<3);
+  assert.equal(await evalJs('document.querySelector("[data-round=old]")?.dataset.round'),'old','a refreshed partial page retains the loaded history');
+  const idsOnScreen='Array.from(document.querySelectorAll("[data-round]"),node=>node.dataset.round)';
+  const pageOf=(ids,hasMore)=>({turns:ids.map(id=>({id,status:'completed',userText:id,assistantText:'示例 '+id})),hasMore});
+  async function showPage(ids,hasMore,expected) {
+    samplePage=pageOf(ids,hasMore);
+    await click('#wb-refresh');await inPage('!document.querySelector("#wb-refresh").disabled');
+    assert.deepEqual(await evalJs(idsOnScreen),expected);
+  }
+  await showPage(['first','inserted','latest'],true,['old','first','inserted','latest']);
+  await showPage(['a','c'],false,['a','c']);
+  await evalJs('const savedC=document.querySelector("[data-round=c]")');
+  await showPage(['a','b','c'],false,['a','b','c']);
+  await showPage(['c','a','b'],false,['c','a','b']);
+  assert.equal(await evalJs('savedC===document.querySelector("[data-round=c]")'),true,'a reorder keeps the existing turn element');
+  await showPage(['a','b'],false,['a','b']);
+  await showPage(['a'],false,['a']);
+  await showPage(['a'],true,['a']);
+  olderSample={started:Promise.withResolvers(),release:Promise.withResolvers(),page:pageOf(['gone'],false)};
+  t.after(()=>olderSample.release.resolve());
+  await click('[data-before]');await olderSample.started.promise;
+  await showPage([],false,[]);
+  olderSample.release.resolve();
+  await inPage('document.querySelector("#wb-transcript .wb-empty") && !document.querySelector("[data-before]")');
+  await delay(100);
+  assert.deepEqual(await evalJs(idsOnScreen),[],'an older reply cannot resurrect a gap removed by the authoritative empty page');
+  samplePage=null;
+  await click('#wb-refresh');await inPage('document.querySelector("#wb-transcript").textContent.includes("后续结论") && !document.querySelector("#wb-refresh").disabled');
   await click('#wb-send');await inPage('document.querySelector("#wb-send-note").textContent==="临时不可用"');
   assert.equal(await evalJs('document.querySelector("#wb-stop").offsetWidth'),0,'idle chat has no visible stop button');
   assert.equal(await evalJs('document.querySelector("#wb-input").value'),'发布草稿');
@@ -329,6 +398,7 @@ test('workbench in Edge keeps host, pagination, sends, visible read receipts and
   await until(()=>records('send').length===3,'steer request');
   assert.equal(records('send').at(-1).args.expectedTurnId,'live');
   assert.ok(records('send').every(x=>x.args.connectionId==='ubuntu' && x.args.projectId==='shared' && x.args.threadId==='stable'));
+  assert.deepEqual(await evalJs('[workbenchBudgets.projects,workbenchBudgets.content,workbenchBudgets.send,workbenchBudgets.read]'),[55000,55000,30000,30000]);
   assert.ok(requests.every(x=>x.selected==='fixture-a' || (!x.selected && ['backends','projects','recent'].includes(x.action))));
   const other=await command('Target.createTarget',{url:'about:blank',background:false});
   await command('Target.activateTarget',{targetId:other.targetId});
@@ -351,6 +421,7 @@ test('workbench in Edge keeps host, pagination, sends, visible read receipts and
   assert.deepEqual(target,{connectionId:'ubuntu',projectId:'shared',threadId:'stable',expectedTurnId:'live'});
   // The same thread ID exists on both hosts. A late reply must stay on its original host.
   await click(threadRow('local','stable'));await inPage(element('#wb-transcript')+'.textContent.includes("当前回复来自 local")');
+  assert.equal(records('content').filter(c=>c.args.connectionId==='local').at(-1).responseStatus,204,'reopening a chat paints its own cached snapshot after confirmation');
   firstStop.resolve();await delay(150);
   assert.equal(records('interrupt').length,1,'double clicking issues a single interrupt');
   assert.equal(records('send').length,3,'interrupt never submits the composer');
@@ -644,8 +715,9 @@ test('slow-query plugins only fetch selected chat content on demand and serializ
     }
     const op=path.slice('/api/workbench/'.length), raw=(await Array.fromAsync(req)).join('');
     const args=raw?JSON.parse(raw):{},selected=req.headers['x-workbench-backend'];
-    calls.push({op,args,method:req.method,selected,slowHeader:req.headers['x-workbench-slow-query'],at:Date.now()});
-    const reply=(data,status=200)=>res.writeHead(status,{'Content-Type':'application/json','X-Workbench-Backend':'bridge'}).end(JSON.stringify(data));
+    const call={op,args,method:req.method,selected,slowHeader:req.headers['x-workbench-slow-query'],at:Date.now()};
+    calls.push(call);
+    const reply=(data,status=200)=>snapshotReply(req,res,call,'bridge',op,status,data);
     if (op==='backends') {await selection.promise;reply(backends());return;}
     if (op==='backends/query-mode') {
       if (args.id==='secondary') {
@@ -680,6 +752,7 @@ test('slow-query plugins only fetch selected chat content on demand and serializ
   const {command,evalJs,resize}=await openBrowser(t);
   // Advance list polls without a five-minute sleep. Short timers still run
   // normally so selection debounces and visible read receipts can fire.
+  await captureRequestBudgets(command);
   await command('Page.addScriptToEvaluateOnNewDocument',{source:`
     const scheduled=new Map(), originalSet=setTimeout, originalClear=clearTimeout, realNow=Date.now;
     let offset=0;
@@ -747,6 +820,12 @@ test('slow-query plugins only fetch selected chat content on demand and serializ
   await click('#wb-refresh');await pendingReply('recent',3);await wait('!'+$('#wb-refresh')+'.disabled');
   assert.equal(count('content'),2,'directory refresh never fetches chat content');
   assert.equal(count('context')+count('models'),0);
+  for (const op of ['projects','recent','threads']) assert.equal(calls.filter(c=>c.op===op).at(-1).responseStatus,204);
+  await evalJs('const previousTime='+$('#wb-updated-at')+'.textContent, cachedRound='+$('#wb-transcript')+'.querySelector("[data-round]");advancePolls(61000)');
+  await click('#wb-update-thread');await wait('!'+$('#wb-update-thread')+'.disabled && '+$('#wb-updated-at')+'.textContent!==previousTime');
+  assert.equal(calls.filter(c=>c.op==='content').at(-1).responseStatus,204,'restored snapshot validates against the same host and dialog');
+  assert.equal(await evalJs('cachedRound==='+$('#wb-transcript')+'.querySelector("[data-round]")'),true);
+  assert.equal(count('read'),1,'unchanged cached content does not repeat a known read receipt');
   const beforeSend=calls.length;
   await evalJs('(()=>{const input='+$('#wb-input')+';input.value="开始生成";input.dispatchEvent(new Event("input",{bubbles:true}));})()');
   await click('#wb-send');await wait($('#wb-input')+'.value===""');
@@ -776,6 +855,7 @@ test('slow-query plugins only fetch selected chat content on demand and serializ
   assert.equal(await evalJs(stop+'.offsetWidth'),0);
   assert.deepEqual(ops().slice(beforeSend),['send','interrupt','content','content']);
   assert.ok(calls.filter(c=>c.op!=='backends').every(c=>c.slowHeader==='1'),'requests also select the slow peer timeout');
+  assert.deepEqual(await evalJs('[workbenchBudgets.threads,workbenchBudgets.content,workbenchBudgets.interrupt,workbenchBudgets.send]'),[185000,185000,100000,100000]);
 
   const checkbox=id=>'[data-wb-query-mode="'+id+'"]', dialog='.wb-backend-dialog';
   await click('#wb-backends');await wait('!!'+$(checkbox('bridge')));

@@ -76,6 +76,40 @@ test('plugin management accepts packages only from the local interface and rejec
   assert.equal((await post(origin,management+'/select',{id:'simulator',entry:'index.mjs'})).status,400);
 });
 
+test('conditional workbench POST returns 204 only for a verified snapshot of the same resource and backend', async t => {
+  let answer='第一段',calls=0;
+  const workbench=createWorkbench({sendSimulatorCommand:async ()=>{
+    calls++;
+    return {turns:[{id:'a',assistantText:answer}]};
+  }});
+  t.after(()=>workbench.close());
+  const origin=await listen(t,adminServer({workbench}));
+  const url='/api/workbench/content';
+  const first=await post(origin,url,thread);
+  const hash=first.headers.get('x-workbench-revision');
+  assert.match(hash,/^[\w-]{16}$/);
+  assert.equal((await first.json()).turns[0].assistantText,answer);
+  const headers={'X-Workbench-Revision':hash};
+  const same=await post(origin,url,thread,headers);
+  assert.equal(same.status,204);
+  assert.equal(same.headers.get('x-workbench-revision'),hash);
+  assert.equal(same.headers.get('x-workbench-backend'),'simulator');
+  assert.equal(await same.text(),'');
+  for (const args of [{...thread,beforeTurnId:'earlier'},{...thread,connectionId:'local'}]) {
+    const other=await post(origin,url,args,headers);
+    assert.equal(other.status,200);
+    assert.notEqual(other.headers.get('x-workbench-revision'),hash);
+  }
+  assert.equal((await post(origin,url,thread,{...headers,'X-Workbench-Backend':'wrong'})).status,412);
+  assert.equal((await post(origin,url,thread)).status,200,'a new tab needs the locally reconstructed body');
+  answer+='和追加内容';
+  const updated=await post(origin,url,thread,headers);
+  assert.equal(updated.status,200);
+  assert.notEqual(updated.headers.get('x-workbench-revision'),hash);
+  assert.equal((await updated.json()).turns[0].assistantText,answer);
+  assert.equal(calls,6);
+});
+
 test('default workbench and direct simulator machine entry delegate identical structured commands', async t => {
   const calls = [];
   const sendSimulatorCommand = async (command, args) => {

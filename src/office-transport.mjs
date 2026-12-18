@@ -106,7 +106,7 @@ export class OfficeTransport {
       return;
     }
     const message={sessionId:row.sessionId,text:row.text};
-    const reply=await this.peer(message);
+    const reply=await this.peer(message,row.scope);
     if (this.signal.aborted || this.store.settings().secret!==settings.secret) return;
     this.store.transaction(()=>{
       const change=this.store.db.prepare('UPDATE office_transport_requests SET text=NULL WHERE id=? AND text IS NOT NULL').run(row.id);

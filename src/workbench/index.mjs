@@ -77,7 +77,7 @@ export function createWorkbench({ sendSimulatorCommand, dataDir, configPath = pr
   const directories = external === builtInBackends ? [['builtin',builtInBackends]] :
     [['configured',external],['builtin',builtInBackends]];
   const storage = pluginStorage(dataDir);
-  const simulatorPeer = createTransportPeer(sendSimulatorCommand ?? (() => { throw backendError(503,'模拟器服务暂不可用。'); }));
+  const simulatorPeer = createTransportPeer(sendSimulatorCommand ?? (() => { throw backendError(503,'模拟器服务暂不可用。'); }),{local:true});
   let current, activeBackend, closed = false, mutations = Promise.resolve();
   const retiring = new Map();
   const schedulers = new Map();
@@ -199,7 +199,7 @@ export function createWorkbench({ sendSimulatorCommand, dataDir, configPath = pr
     if (instance === current) { activeBackend = handle; dispatch.backendId = identity; }
     return gate.run(slow=>{
       checkMode();
-      return handle.backend[operation](args,slow);
+      return handle.backend[operation](args,slow,options.onRevision);
     },Object.hasOwn(args ?? {},'requestId'),signal);
   }
   async function dispatch(operation, args, expectedBackend, onBackend, options = {}) {
