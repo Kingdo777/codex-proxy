@@ -147,7 +147,11 @@ export async function createTransportBackend(createBackend,{sessionId,timeoutMs=
     }
     if (op==='read') return (await exchange(op,{args},slowQuery)).result;
     snapshots.afterWrite();
-    try { return (await exchange(op,{args},slowQuery)).result; }
+    try {
+      const {result}=await exchange(op,{args},slowQuery);
+      if (op==='forkThread') snapshots.rememberFork(args,result?.thread?.id);
+      return result;
+    }
     finally { snapshots.afterWrite(); }
   }]));
   backend.dispose=()=>{

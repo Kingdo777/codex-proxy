@@ -165,7 +165,9 @@ export function pluginStorage(dataDir) {
       if (selected.source!=='installed') return selected;
       // Older releases saved their selection without an API version. Keep
       // their files on disk and require a fresh selection for a v2 replacement.
-      if (selected.apiVersion === undefined || selected.apiVersion === 1) return {id:'simulator',source:'builtin'};
+      if (selected.apiVersion === undefined || selected.apiVersion === 1) {
+        throw backendError(503,'原插件已不受支持，请在「管理后端」中重新选择后端。');
+      }
       if (selected.apiVersion === BACKEND_API_VERSION && selected.format === 'npm') {
         const active = await installed(selected.id);
         if (active && active.digest === selected.digest) return selected;

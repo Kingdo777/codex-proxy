@@ -218,7 +218,8 @@ export function adminServer({ store, codex, callbackOrigin, worker, updater, wor
       if (path === '/api/workbench/backends') {
         only(req, res, 'GET');
         if (!workbench?.listBackends) throw new HttpError(503, '工作台后端管理暂不可用。');
-        return json(res, 200, await workbench.listBackends());
+        const list=await workbench.listBackends(id=>res.setHeader('x-workbench-backend',id));
+        return json(res, 200, list);
       }
       only(req, res, 'POST');
       if (!workbench?.installBackend || !workbench?.selectBackend) throw new HttpError(503, '工作台后端管理暂不可用。');

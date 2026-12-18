@@ -9,6 +9,7 @@ const inputs = {
   interrupt: [[...thread, 'expectedTurnId', 'requestId'], []],
   read: [[...thread, 'turnId'], []],
   createThread: [[...project, 'requestId'], []],
+  forkThread: [[...thread, 'requestId'], []],
   createProject: [['connectionId', 'path', 'name', 'requestId'], []],
   addConnection: [['name', 'target', 'requestId'], ['port']],
   models: [thread, []],

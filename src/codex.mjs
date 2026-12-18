@@ -697,6 +697,69 @@ export class CodexClient {
     }
   }
 
+  async forkThread(threadId, {projectId,cwd} = {}) {
+    if (![threadId,projectId].every(id=>typeof id==='string' && id.trim())) {
+      throw Object.assign(new Error('请先在项目中选择要分叉的对话。'),{status:400});
+    }
+    const unavailable=()=>Object.assign(new Error('原对话已移除、归档或更换项目，请重新选择。'),{status:409});
+    const uncertain=()=>Object.assign(new Error('分叉结果待确认，请先刷新项目的对话列表。'),{status:409,code:'outcome_unknown'});
+    let source,transport;
+    try {
+      await this.connect();
+      transport=this.transport;
+      ({thread:source}=await this.rpc('thread/read',{threadId}));
+      if (!visibleThread(source) || source.id!==threadId || !source.cwd || (cwd && source.cwd!==cwd) ||
+          source.canAcceptDirectInput===false || (source.projectId && source.projectId!==projectId)) throw unavailable();
+      // A desktop-only Linux registration may have no native project ID.
+      // Verify the directory on this connection, including nested workdirs.
+      if (!source.projectId) {
+        const {roots}=await this.projectForThread(projectId);
+        const paths=this.serverInfo.platformFamily==='windows' ? win32 : posix;
+        if (source.threadSource==='codex-proxy-standalone' || !roots.some(root=>{
+          const rel=paths.relative(root,source.cwd);
+          return rel!=='..' && !rel.startsWith('..'+paths.sep) && !paths.isAbsolute(rel);
+        })) throw unavailable();
+      }
+      if (this.turns.has(threadId) || this.compactions.has(threadId) || (source.status?.type ?? source.status)==='active') {
+        throw Object.assign(new Error('原对话正在运行，请等本轮结束后再分叉。'),{status:409});
+      }
+      if (!transport || this.transport!==transport) throw unavailable();
+    } catch (error) {
+      if (error.status===409) throw error;
+      if (error.code===-32600 && /thread not (found|loaded)|no rollout found|project not found/i.test(error.message)) throw unavailable();
+      throw Object.assign(new Error('无法核实原对话和项目，请刷新后重试。'),{status:503});
+    }
+
+    // Leave permission policy inheritance to Codex. A fork otherwise defaults
+    // to the server's model, which can differ from the source conversation.
+    let child;
+    try {
+      ({thread:child}=await this.rpc('thread/fork',{
+        threadId,threadSource:'codex-proxy',excludeTurns:true,deferGoalContinuation:true,
+        ...(source.model && {model:source.model}), ...(source.modelProvider && {modelProvider:source.modelProvider}),
+      }));
+    } catch (error) {
+      if (methodUnavailable(error,'thread/fork')) throw Object.assign(new Error('此 Codex 服务不支持分叉对话。'),{status:501});
+      if (error.code===-32602) throw Object.assign(new Error('此 Codex 服务不接受分叉参数，请升级该连接上的 Codex。'),{status:400});
+      if (error.code===-32600) throw unavailable();
+      throw uncertain();
+    }
+    // This operation is not idempotent. Never repeat it or mutate an
+    // unverified target, even if an acknowledgement was incomplete.
+    if (!visibleThread(child) || typeof child.id!=='string' || !child.id.trim() || child.id===threadId ||
+        (child.forkedFromId && child.forkedFromId!==threadId) ||
+        child.cwd!==source.cwd || (child.projectId && child.projectId!==projectId)) throw uncertain();
+    const item=this.metadata({...child,projectId,turns:[]});
+    if (this.transport===transport) {
+      const name='分叉 · '+this.metadata(source).title;
+      // Naming and releasing the new subscription are best-effort. The
+      // native fork has already succeeded even if the connection goes away.
+      try { await this.rpc('thread/name/set',{threadId:child.id,name},5000); item.title=name; } catch {}
+      if (this.transport===transport) await this.rpc('thread/unsubscribe',{threadId:child.id},5000).catch(()=>{});
+    }
+    return item;
+  }
+
   cachedLastTurn(thread) {
     const entry = this.recentTurns.get(thread.id);
     if (entry?.updatedAt === thread.updatedAt && entry?.expiresAt > Date.now()) return entry.fields;

@@ -114,7 +114,7 @@ export function skillPicker({input,popup,current,post,signal,commit}) {
   }};
 }
 const compactLabels={started:'已开始',inProgress:'正在压缩',completed:'已完成',failed:'失败',interrupted:'已中断',unknown:'状态未确认'};
-export function workbenchActions({root,post,signal,manualQueries,current,hosts,hostLabel,storageKey,getSaved,save,onProject,onHost,onRename}) {
+export function workbenchActions({root,post,signal,manualQueries,current,hosts,hostLabel,storageKey,getSaved,save,onProject,onHost,onRename,onFork}) {
   const dialog=element('dialog','wb-dialog');
   dialog.setAttribute('aria-labelledby','wb-dialog-title');
   dialog.innerHTML='<form class="wb-dialog-form"><header><h2 id="wb-dialog-title"></h2><button type="button" class="wb-close" aria-label="关闭">×</button></header><div class="wb-dialog-body"></div><p class="wb-dialog-note" role="status"></p><footer><button type="button" class="wb-resolve" hidden>已核对，结束本次请求</button><button type="button" class="button wb-again" hidden>重新读取</button><button class="button primary wb-apply" type="submit"></button></footer></form>';
@@ -146,8 +146,8 @@ export function workbenchActions({root,post,signal,manualQueries,current,hosts,h
   dialog.addEventListener('close',()=>{if(!dialog.open) {stopReading();view=null;}},opts);
   signal.addEventListener('abort',reset,{once:true});
   get('.wb-close').addEventListener('click',()=>dialog.close(),opts);
-  const titles={createProject:'创建项目',addConnection:'添加远程连接',renameThread:'重命名对话',setModel:'切换模型',compact:'上下文'};
-  const verbs={createProject:'创建项目',addConnection:'添加连接',renameThread:'保存名称',setModel:'应用模型',compact:'压缩上下文'};
+  const titles={createProject:'创建项目',addConnection:'添加远程连接',renameThread:'重命名对话',forkThread:'分叉对话',setModel:'切换模型',compact:'上下文'};
+  const verbs={createProject:'创建项目',addConnection:'添加连接',renameThread:'保存名称',forkThread:'创建分叉',setModel:'应用模型',compact:'压缩上下文'};
   function field(label,name,type='text',value='') {
     const wrapper=element('label','wb-dialog-field');
     wrapper.append(element('span','',label));
@@ -199,7 +199,7 @@ export function workbenchActions({root,post,signal,manualQueries,current,hosts,h
   }
   function open(action) {
     stopReading();
-    const scoped=['renameThread','setModel','compact'].includes(action), thread=current();
+    const scoped=['renameThread','forkThread','setModel','compact'].includes(action), thread=current();
     if (scoped && !thread) return;
     const session={action,thread,scoped};view=session;
     form.reset();body.replaceChildren();result('');
@@ -215,10 +215,16 @@ export function workbenchActions({root,post,signal,manualQueries,current,hosts,h
       field('连接名称','name').maxLength=80;
       field('SSH 目标','target').placeholder='user@host 或 SSH 配置别名';
       const port=field('端口（可选）','port','number');port.required=false;port.min='1';port.max='65535';
+    } else if (action==='forkThread') {
+      const title=root.querySelector('#wb-chat-title').textContent;
+      const location=root.querySelector('#wb-chat-location').textContent;
+      body.append(element('strong','wb-fork-title',title),element('span','wb-location',location),
+        element('p','wb-fork-help','从这条对话的最新历史创建独立对话，原对话和草稿会保留。两条对话共用同一个工作目录。'));
     } else if (action==='renameThread') field('对话名称','name','text',root.querySelector('#wb-chat-title').textContent);
     if(!dialog.open) dialog.showModal();
     (body.querySelector('input:not([type=number])') || get('.wb-close')).focus();
     if (action==='renameThread') body.querySelector('input').select();
+    if (action==='forkThread') apply.focus();
     if (!again.hidden) load(session);
   }
   function writePayload(session) {
@@ -233,17 +239,25 @@ export function workbenchActions({root,post,signal,manualQueries,current,hosts,h
     const args=writePayload(session);
     if (Object.values(args).some(v=>v==='')) {result('请填写完整后再提交。',true);return;}
     const action=session.action, key=storageKey('action/'+action+'/'+JSON.stringify(args));
+    if (action==='forkThread' && root.querySelector('#wb-fork').disabled) {
+      result('当前对话暂时无法分叉，请等本轮结束后重试。',true);
+      return;
+    }
     const requestId=getSaved(key) || crypto.randomUUID();save(key,requestId);
     session.writing=true; stopReading();apply.disabled=true;again.disabled=true;resolveRequest.hidden=true;
     for(const input of body.querySelectorAll('select,input')) input.disabled=true;
     result('正在提交…');
     try {
       const data=await post(action,{...args,requestId},signal);
+      if (action==='forkThread' && (!data.thread?.id || data.thread.id===args.threadId)) {
+        throw Object.assign(new Error('分叉结果待确认，请先刷新项目对话列表。'),{code:'outcome_unknown'});
+      }
       save(key,null);
       if (signal.aborted) return;
       if(action==='createProject') onProject(args.connectionId,data.project);
       else if(action==='addConnection') onHost(data.host);
       else if(action==='renameThread') onRename(session.thread,data.thread);
+      else if(action==='forkThread') onFork(session.thread,data.thread,selectedView(session));
       else if(action==='setModel' && current()===session.thread) {
         session.thread.modelVersion=(session.thread.modelVersion || 0)+1;
         modelLabel(data.currentModel || args.model);
@@ -259,7 +273,9 @@ export function workbenchActions({root,post,signal,manualQueries,current,hosts,h
       if (e.status>=400 && e.status<500 && ![408,429].includes(e.status) && e.code!=='outcome_unknown') save(key,null);
       if (selectedView(session)) {
         session.uncertainKey=e.code==='outcome_unknown'?key:null;
-        resolveRequest.hidden=!session.uncertainKey;apply.disabled=false;result(e.message,true);
+        resolveRequest.hidden=!session.uncertainKey;apply.disabled=false;
+        const unsupported=action==='forkThread' && e.status===404 && e.message==='工作台操作不存在。';
+        result(unsupported?'接收端暂不支持分叉对话，请升级接收端 Codex Proxy。':e.message,true);
       }
     } finally {
       session.writing=false;
@@ -275,7 +291,7 @@ export function workbenchActions({root,post,signal,manualQueries,current,hosts,h
     if(view?.uncertainKey) {save(view.uncertainKey,null);view.uncertainKey=null;resolveRequest.hidden=true;result('已结束本次请求。');}
   },opts);
   document.addEventListener('visibilitychange',()=>{if(document.hidden)stopReading();else if(!manualQueries() && view && !again.hidden)load(view);},opts);
-  for(const [id,action] of Object.entries({'wb-new-project':'createProject','wb-add-connection':'addConnection','wb-rename':'renameThread','wb-model':'setModel','wb-context':'compact'})) {
+  for(const [id,action] of Object.entries({'wb-new-project':'createProject','wb-add-connection':'addConnection','wb-rename':'renameThread','wb-fork':'forkThread','wb-model':'setModel','wb-context':'compact'})) {
     root.querySelector('#'+id).addEventListener('click',()=>open(action),opts);
   }
   async function content(thread,summary,lastTurn) {

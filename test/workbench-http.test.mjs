@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { adminServer, callbackServer } from '../src/http.mjs';
 import { createWorkbench } from '../src/workbench/index.mjs';
+import { workbenchOperations } from '../src/workbench/contract.mjs';
 
 const thread = { connectionId:'remote-wsl:Ubuntu', projectId:'project:work', threadId:'thread' };
 const requests = {
@@ -17,6 +18,7 @@ const requests = {
   interrupt: { ...thread, expectedTurnId:'running', requestId:'stop-turn' },
   read: { ...thread, turnId:'seen' },
   createThread: { connectionId:thread.connectionId, projectId:thread.projectId, requestId:'new-thread' },
+  forkThread: { ...thread, requestId:'fork-thread' },
   createProject: {connectionId:thread.connectionId,name:'编译器',path:'/work/compiler',requestId:'new-project'},
   addConnection: {name:'实验室',target:'user@lab',port:2222,requestId:'new-connection'},
   models: thread,
@@ -142,12 +144,22 @@ async function configureRelayPeer(t, handler) {
 
 test('the downloaded relay delegates every workbench operation to the peer, including after restart', async t => {
   const {dir} = await configuration(t);
+  assert.deepEqual(Object.keys(requests).sort(), [...workbenchOperations].sort());
+  const localCalls = [];
+  const sendSimulatorCommand = command => {
+    localCalls.push(command);
+    throw new Error('A plugin request reached the local simulator');
+  };
   const calls = [];
   await configureRelayPeer(t, (command,args) => {
     calls.push({command,args});
     return {reply:args};
   });
-  const serve = () => listen(t, adminServer({workbench:createWorkbench({dataDir:dir})}));
+  const serve = () => {
+    const workbench = createWorkbench({dataDir:dir,sendSimulatorCommand});
+    t.after(()=>workbench.close());
+    return listen(t, adminServer({workbench,sendSimulatorCommand}));
+  };
   const origin = await serve();
   const release = await fetch(origin+'/workbench/plugins/example-backend.tgz');
   assert.equal(release.status,200);
@@ -166,27 +178,36 @@ test('the downloaded relay delegates every workbench operation to the peer, incl
     {id:'example-npm',label:'示例 · HTTP 中继',version:'2.0.0',source:'installed'});
   assert.equal((await post(origin,management+'/select',{id:'example-npm'})).status,200);
   const restarted = await serve();
-  let identity;
+  const meta=await fetch(restarted+management,{headers:{origin:restarted}});
+  const identity=meta.headers.get('x-workbench-backend');
+  assert.match(identity,/^example-npm@[a-f0-9]{64}$/);
+  assert.equal((await meta.json()).active,'example-npm');
   for (const [operation,args] of Object.entries(requests)) {
-    const headers=identity ? {'x-workbench-backend':identity} : {};
+    const headers={'x-workbench-backend':identity};
     const res=await post(restarted,'/api/workbench/'+operation,args,headers);
     assert.equal(res.status,200,operation);
     assert.deepEqual(await res.json(),{reply:args});
-    identity ??= res.headers.get('x-workbench-backend');
-    assert.match(identity,/^example-npm@[a-f0-9]{64}$/);
+    assert.equal(res.headers.get('x-workbench-backend'),identity);
     assert.deepEqual(calls.splice(0),[{command:'/agent-dummy-UI/'+operation,args}]);
   }
   // Escaping an already serialized command can double its HTTP envelope size.
-  const quoted = {...requests.send,text:'"'.repeat(100_000)};
+  const quoted = {...requests.send,requestId:'next-turn',text:'"'.repeat(100_000)};
+  delete quoted.expectedTurnId;
   const large = await post(restarted,'/api/workbench/send',quoted,{'x-workbench-backend':identity});
   assert.equal(large.status,200);
   assert.deepEqual((await large.json()).reply,quoted);
+  assert.deepEqual(calls.splice(0),[{command:'/agent-dummy-UI/send',args:quoted}]);
   assert.equal((await post(restarted,management+'/select',{id:'simulator'},{'x-workbench-backend':'simulator'})).status,412);
   assert.equal((await post(restarted,management+'/select',{id:'simulator'})).status,200);
-  assert.equal((await post(restarted,'/api/workbench/send',requests.send,{'x-workbench-backend':identity})).status,412);
+  for (const operation of ['send','interrupt','forkThread']) {
+    const res=await post(restarted,'/api/workbench/'+operation,requests[operation],{'x-workbench-backend':identity});
+    assert.equal(res.status,412);
+  }
+  assert.deepEqual(calls,[]);
+  assert.deepEqual(localCalls,[]);
 });
 
-test('a retired plugin selection falls back to the simulator and a stale tab cannot send to a same-ID replacement', async t => {
+test('a retired plugin selection requires an explicit backend and a stale tab cannot send to a same-ID replacement', async t => {
   const {dir} = await configuration(t);
   await configureRelayPeer(t, command=>command==='/agent-dummy-UI/recent' ? {threads:[{connectionId:'local',projectId:'p',id:'t'}]} : {accepted:true});
   const id = 'example-npm';
@@ -199,20 +220,24 @@ test('a retired plugin selection falls back to the simulator and a stale tab can
   await writeFile(join(oldRoot,'files','index.mjs'),source);
   await writeFile(join(oldRoot,'manifest.json'),JSON.stringify({...manifest,entry:'index.mjs',digest}));
   await writeFile(join(dir,'workbench','selection.json'),JSON.stringify({id,source:'installed'}));
-  const serve = () => listen(t,adminServer({workbench:createWorkbench({dataDir:dir,sendSimulatorCommand:()=>({hosts:[]})})}));
+  const local=[];
+  const serve = () => listen(t,adminServer({workbench:createWorkbench({dataDir:dir,sendSimulatorCommand:command=>local.push(command)})}));
   const origin = await serve();
   const management = '/api/workbench/backends';
   const status = await (await fetch(origin+management,{headers:{origin}})).json();
-  assert.equal(status.active,'simulator');
+  assert.equal(status.active,null);
   assert.ok(!status.backends.some(backend=>backend.id===id));
-  assert.equal((await post(origin,'/api/workbench/projects',{})).headers.get('x-workbench-backend'),'simulator');
+  for (const operation of ['projects','send','interrupt','forkThread']) {
+    assert.equal((await post(origin,'/api/workbench/'+operation,requests[operation])).status,503);
+  }
+  assert.deepEqual(local,[]);
   assert.equal((await post(origin,management+'/select',{id})).status,404);
 
   const pkg = await fetch(origin+'/workbench/plugins/example-backend.tgz');
   const installed = await fetch(origin+management+'/install',{method:'POST',headers:{origin,'content-type':'application/octet-stream'},
     body:await pkg.arrayBuffer()});
   assert.equal(installed.status,200);
-  assert.equal((await installed.json()).active,'simulator');
+  assert.equal((await installed.json()).active,null);
   assert.equal((await post(origin,management+'/select',{id})).status,200);
   const afterRestart = await serve();
   const oldTab = {'x-workbench-backend':id};

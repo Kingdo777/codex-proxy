@@ -374,6 +374,77 @@ test('interrupt rejects invalid scope and parameters before any native call and 
   await assert.rejects(f.run('interrupt',{...args,requestId:'unsupported'}),{status:501});
 });
 
+test('fork keeps the source directory and history on the selected host and returns one durable child receipt', async t => {
+  const f=fixture(t), args={...target,requestId:'fork'};
+  const calls=[], started=Promise.withResolvers(), finish=Promise.withResolvers();
+  f.remote.thread.cwd='/work/subdir';
+  f.remote.api.getThread=()=>assert.fail('fork must not fetch or copy history through the workbench');
+  f.local.api.forkThread=()=>assert.fail('workbench targeted the wrong host');
+  f.remote.api.forkThread=async (id,options)=>{
+    calls.push({id,options});
+    started.resolve();
+    await finish.promise;
+    return {id:'child',title:'分叉 · SSH',updatedAt:1786200011,status:'idle',turns:[{id:'private-turn'}]};
+  };
+  const first=f.run('forkThread',args);
+  await started.promise;
+  const repeat=f.run('forkThread',args);
+  finish.resolve();
+  const receipt={thread:{id:'child',title:'分叉 · SSH',status:'idle',updatedAt:1786200011}};
+  assert.deepEqual(await Promise.all([first,repeat]),[receipt,receipt]);
+  f.reopen();
+  assert.deepEqual(await f.run('forkThread',args),receipt);
+  await assert.rejects(f.run('forkThread',{...args,connectionId:'local'}),{status:409});
+  await assert.rejects(f.run('forkThread',{...args,threadId:'another'}),{status:409});
+  assert.deepEqual(calls,[{id:'shared',options:{projectId:'p',cwd:'/work/subdir'}}]);
+});
+
+test('fork requires a visible source in a registered project and refuses active turns and unavailable hosts', async t => {
+  const f=fixture(t), args={...target,requestId:'rejected'};
+  let writes=0;
+  f.remote.api.forkThread=async ()=>{writes++;return {id:'child',status:'idle'};};
+  await assert.rejects(f.run('forkThread',{...args,history:['injected']}),{status:400});
+  for (const key of Object.keys(args)) {
+    const missing={...args};
+    delete missing[key];
+    await assert.rejects(f.run('forkThread',missing),{status:400});
+  }
+  await assert.rejects(f.run('forkThread',{...args,connectionId:'offline'}),{status:503});
+  await assert.rejects(f.run('forkThread',{...args,requestId:'wrong-project',projectId:'project:empty'}),{status:404});
+  f.remote.thread.archived=true;
+  await assert.rejects(f.run('forkThread',{...args,requestId:'archived'}),{status:404});
+  f.remote.thread.archived=false;
+  f.remote.thread.status='active';
+  await assert.rejects(f.run('forkThread',{...args,requestId:'active'}),{status:409,message:/正在运行/});
+  f.remote.thread.status='idle';
+  f.remote.api.hasActiveTurn=()=>true;
+  await assert.rejects(f.run('forkThread',{...args,requestId:'just-started'}),{status:409,message:/正在运行/});
+  f.remote.api.hasActiveTurn=()=>false;
+  Object.assign(f.remote.thread,{projectId:null,standalone:true,cwd:'/unregistered'});
+  await assert.rejects(f.run('forkThread',{...args,projectId:'standalone',requestId:'standalone'}),{status:409,message:/已登记/});
+  f.remote.thread.standalone=false;
+  f.remote.api.projectCatalog=async ()=>({authoritative:false,projects:[]});
+  await assert.rejects(f.run('forkThread',{...args,projectId:'history',requestId:'history'}),{status:409,message:/已登记/});
+  assert.equal(writes,0);
+  f.wsl.api.forkThread=undefined;
+  await assert.rejects(f.run('forkThread',{...args,connectionId:'linux',requestId:'unsupported'}),{status:501});
+});
+
+test('fork retries preflight outages but never repeats a native fork whose result could not be confirmed', async t => {
+  const f=fixture(t), args={...target,requestId:'lost-ack'};
+  let attempts=0;
+  f.remote.api.forkThread=async ()=>{
+    if (++attempts===1) throw Object.assign(new Error('无法核实原对话。'),{status:503});
+    throw new Error('lost acknowledgement');
+  };
+  await assert.rejects(f.run('forkThread',args),{status:503});
+  f.reopen();
+  await assert.rejects(f.run('forkThread',args),{status:409,code:'outcome_unknown'});
+  f.reopen();
+  await assert.rejects(f.run('forkThread',args),{status:409,code:'outcome_unknown',message:/项目中的对话列表/});
+  assert.equal(attempts,2);
+});
+
 test('project creation of a chat shares the send request namespace; abandoned requests remain uncertain after restart', async t => {
   const f = fixture(t);
   const args = {connectionId:'remote',projectId:'project:empty',requestId:'once'};

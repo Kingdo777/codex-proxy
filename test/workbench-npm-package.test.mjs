@@ -139,11 +139,13 @@ test('existing v1 installations are never imported and a v2 package can reuse th
     await writeFile(join(root,'workbench','selection.json'),JSON.stringify(selection));
     const options={dataDir:root,sendSimulatorCommand:()=>'builtin'};
     const manager=createWorkbench(options);
-    assert.equal((await manager.listBackends()).active,'simulator');
+    assert.equal((await manager.listBackends()).active,null);
     assert.deepEqual(await store.list(),[]);
-    assert.equal(await manager('projects',{}),'builtin');
+    await assert.rejects(manager('projects',{}),{status:503});
     await manager.installBackend(tgz(entries()));
-    assert.equal((await createWorkbench(options).listBackends()).active,'simulator');
+    assert.equal((await createWorkbench(options).listBackends()).active,null);
+    assert.equal((await manager.selectBackend('simulator')).active,'simulator');
+    assert.equal(await manager('projects',{}),'builtin');
     assert.match((await store.installed(id)).identity,new RegExp('^'+id+'@[a-f0-9]{64}$'));
     assert.equal(await readFile(join(old,'files','index.mjs'),'utf8'),source);
     const oldArchive=tgz(entries({...files,'package.json':JSON.stringify({...pkg,codexProxy:{...manifest,apiVersion:1}})}));

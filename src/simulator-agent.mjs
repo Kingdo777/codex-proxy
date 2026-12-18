@@ -41,13 +41,23 @@ const offline = () => fail(503, '暂时无法访问此 Codex 连接。');
 const missingThread = () => fail(404, '所选对话已归档、已移除或不属于该项目。');
 const closedError = () => fail(503, '工作台正在关闭。若已发送任务，请重新打开对话确认结果。');
 function unknownOutcome(command) {
-  const location = {addConnection:'连接列表',createProject:'项目列表',createThread:'项目中的对话列表',
+  const location = {addConnection:'连接列表',createProject:'项目列表',createThread:'项目中的对话列表',forkThread:'项目中的对话列表',
     renameThread:'对话标题',setModel:'当前模型',compact:'上下文状态',interrupt:'对话进展'}[command] || '对话记录';
   return Object.assign(fail(409,'操作的受理结果待确认，请查看'+location+'。'), {code:'outcome_unknown'});
 }
 
 function requireMethod(client, method) {
   if (typeof client[method] !== 'function') throw fail(501, '此 Codex 连接不支持该操作。');
+}
+
+// These methods validate native state immediately before writing. An explicit
+// 503 means that validation failed before they issued a native mutation.
+async function checkedNativeWrite(issuing, write) {
+  try { return await write(); }
+  catch (error) {
+    if (error.status !== 503) issuing();
+    throw error;
+  }
 }
 
 async function availableSkills(client, cwd, options) {
@@ -151,6 +161,20 @@ export function createSimulatorAgent({codex, store}) {
       const created = await client.createThread({projectId:project.key.slice('project:'.length),cwd});
       return {thread:summary(created)};
     }
+    if (command === 'forkThread') {
+      if (!project.canCreateThread || !project.key.startsWith('project:') || !project.roots.some(Boolean) || !thread.cwd) {
+        throw fail(409,'只能在当前连接已登记的项目内分叉对话。');
+      }
+      requireMethod(client,'forkThread');
+      if (client.hasActiveTurn?.(thread.id) || (thread.status?.type ?? thread.status) === 'active') {
+        throw fail(409,'原对话正在运行，请等本轮结束后再分叉。');
+      }
+      const child = await checkedNativeWrite(issuing, () => client.forkThread(thread.id,{
+        projectId:project.key.slice('project:'.length),cwd:thread.cwd,
+      }));
+      if (!child?.id || child.id === thread.id) throw unknownOutcome(command);
+      return {thread:summary(child)};
+    }
     if (command === 'read') {
       if (!store.acknowledgeAgentTurn(args.connectionId, args.projectId, args.threadId, args.turnId)) {
         throw fail(409, '此完成轮次的正文尚未由工作台返回。');
@@ -170,13 +194,8 @@ export function createSimulatorAgent({codex, store}) {
     }
     if (command === 'interrupt') {
       requireMethod(client,'interruptTurn');
-      // The native client checks the exact turn, including starts not yet in
-      // history. Its explicit 503 is a preflight failure, safe to retry.
-      try { await client.interruptTurn(thread.id,args.expectedTurnId); }
-      catch (error) {
-        if (error.status !== 503) issuing();
-        throw error;
-      }
+      // The native client checks the exact turn, including starts not yet in history.
+      await checkedNativeWrite(issuing, () => client.interruptTurn(thread.id,args.expectedTurnId));
       return {accepted:true,turnId:args.expectedTurnId};
     }
     const limit=command==='content' ? (compactHistory ? pluginPageSize : pageSize) : 1;

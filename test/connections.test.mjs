@@ -488,6 +488,64 @@ function linuxProcess(requests, nativeProjects = [], respond = () => undefined) 
   };
 }
 
+test('failed fork preflight reports offline or stale source before any mutation',async t=>{
+  const files=fixture(t), local=stub('windows');
+  const router=new CodexConnections({localClient:local,platform:'win32',desktopStateFile:files.write('desktop.json',{})});
+  t.after(()=>router.close());
+  local.forkThread=async()=>assert.fail('unexpected fork');
+  const fork=cwd=>router.forConnection().forkThread('source',{projectId:'p',cwd});
+  await assert.rejects(fork('C:\\work'),{status:409});
+  local.threads.push({id:'source',projectId:'p',cwd:'C:\\work'});
+  await assert.rejects(fork('C:\\other'),{status:409});
+  local.listThreads=async()=>{throw new Error('private connection details');};
+  await assert.rejects(fork('\\\\wsl.localhost\\Ubuntu\\work'),{status:409});
+  await assert.rejects(fork('C:\\work'),e=>e.status===503 && !e.code && !e.message.includes('private'));
+});
+
+test('fork stays on the selected SSH or WSL connection and preserves desktop-only project membership before indexing',async t=>{
+  t.after(async()=>{await router.close();store.close();});
+  const files=fixture(t), local=stub('windows'), store=new Store(files.dir);
+  local.forkThread=async()=>assert.fail('unexpected local fork');
+  local.threads.push({id:'shared',cwd:String.raw`\\wsl.localhost\Ubuntu\work`});
+  const wslId='remote-wsl:Ubuntu',sshId='remote-ssh-discovered:fork-host';
+  const desktopStateFile=files.write('desktop.json',{'remote-projects':[wslId,sshId].map(hostId=>({
+    hostId,remotePath:'/work',label:'A project',
+  }))});
+  const calls={wsl:[],ssh:[]};
+  let moved=false;
+  const processFor=host=>linuxProcess(calls[host],[],req=>{
+    const source={id:'shared',name:'Original',cwd:moved ? '/work-other' : '/work/nested',status:{type:'idle'}};
+    const copy={...source,id:'fork-'+host,forkedFromId:source.id,threadSource:'codex-proxy'};
+    if(req.method==='thread/list') return {data:req.params.archived ? [] : [source]};
+    if(req.method==='thread/read') return {thread:req.params.threadId===source.id ? source : copy};
+    if(req.method==='thread/fork') return {thread:copy};
+  });
+  const ssh=processFor('ssh'),wsl=processFor('wsl');
+  const router=new CodexConnections({localClient:local,platform:'win32',desktopStateFile,store,spawnProcess:(exe,args)=>{
+    if(exe==='wsl.exe')return wsl(exe,args);
+    assert.equal(exe,'ssh.exe');
+    return ssh('wsl.exe',['--distribution','Ubuntu','--cd','~',args.at(-1).includes('test -S')?'sh':'codex']);
+  }});
+  await assert.rejects(router.forConnection().forkThread('shared',{projectId:'p'}),{status:409});
+  for (const [host,id] of [['ssh',sshId],['wsl',wslId]]) {
+    const view=router.forConnection(id);
+    const [p]=await view.listProjects();
+    const item=await view.forkThread('shared',{projectId:p.id,cwd:'/work/nested'});
+    assert.equal(item.id,'fork-'+host);
+    assert.equal(item.projectId,p.id);
+    assert.equal(item.cwd,'/work/nested');
+    const [pending]=store.listCreatedThreads(id);
+    assert.equal(pending.id,item.id);
+    const matches=await view.listThreads({includeTurnStatus:false,includedThreadIds:[item.id]});
+    assert.equal(matches.find(t=>t.id===item.id).projectId,p.id);
+    await assert.rejects(view.forkThread('shared',{projectId:p.id,cwd:'/stale'}),{status:409});
+    moved=true;
+    await assert.rejects(view.forkThread('shared',{projectId:p.id,cwd:'/work-other'}),{status:409});
+    moved=false;
+    assert.deepEqual(calls[host].filter(r=>r.method==='thread/fork').map(r=>r.params.threadId),['shared']);
+  }
+});
+
 test('an explicit placeholder name survives a cold start while other native names still take precedence', async t => {
   const files = fixture(t);
   const hostId = 'remote-wsl:Ubuntu';

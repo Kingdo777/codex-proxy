@@ -117,14 +117,6 @@ export function mountWorkbench(root) {
       if (lifetime===readLifetime && error.code==='transport_unavailable') pauseTransport(error);
       throw error;
     }
-    if (!backend && ['recent','projects'].includes(action)) {
-      backend=responseBackend || 'simulator';
-      savedRoute=getSaved(storageKey('selection'));
-      const tree=getSaved(storageKey('tree'));
-      hasTreeState=Boolean(tree);
-      for (const [id,open] of tree?.hosts || []) hostOpen.set(id,open);
-      for (const key of tree?.projects || []) projectOpen.add(key);
-    }
     if (cache) {
       // Older servers send a full JSON body each time. Keep stable object
       // identity so both versions can share the same rendering path.
@@ -142,12 +134,12 @@ export function mountWorkbench(root) {
   const requests=new Map(), timers=new Map(), drafts=new Map(), creations=new Map();
   root.classList.add('wb-root');
   document.body.classList.add('wb-page');
-  root.innerHTML='<header class="wb-head"><h1>对话工作台</h1><div class="wb-head-tools"><button type="button" class="button" id="wb-backends" aria-haspopup="dialog">管理后端</button><button type="button" class="button wb-refresh" id="wb-refresh"><span aria-hidden="true">↻</span>刷新</button></div></header>'+
+  root.innerHTML='<header class="wb-head"><div class="wb-identity"><h1>对话工作台</h1><span class="wb-backend-label" id="wb-backend-label" hidden></span></div><div class="wb-head-tools"><button type="button" class="button" id="wb-backends" aria-haspopup="dialog">管理后端</button><button type="button" class="button wb-refresh" id="wb-refresh"><span aria-hidden="true">↻</span>刷新</button></div></header>'+
     '<div class="wb-note" id="wb-transport-note" role="status"></div>'+
     '<div class="wb-layout" data-step="tree"><nav class="wb-pane wb-tree" aria-label="对话导航"><div class="wb-pane-head"><h2 id="wb-tree-heading">主机与项目</h2></div>'+
     '<div class="wb-tree-tools"><button type="button" id="wb-new-project">创建项目</button><button type="button" id="wb-add-connection">添加远程连接</button></div><input class="wb-search" id="wb-tree-filter" type="search" aria-label="搜索主机、项目或已加载的对话" placeholder="搜索主机、项目或对话"><div class="wb-note" id="wb-tree-note" role="status"></div>'+
     '<div class="wb-list" id="wb-tree-list"><details id="wb-recent" class="wb-host" open><summary class="wb-host-row"><span class="wb-chevron" aria-hidden="true"></span><strong class="wb-host-name">最近对话</strong></summary><div class="wb-host-children"><div id="wb-recent-list" aria-label="跨主机最近对话"></div><p class="wb-note" id="wb-recent-note" role="status"></p></div></details></div></nav>'+
-    '<section class="wb-pane wb-chat" aria-label="对话正文"><p id="wb-chat-empty" class="wb-chat-empty">选择一条对话，查看进展与聊天记录。</p><div class="wb-chat-head" hidden><button type="button" class="wb-back" id="wb-back-tree">‹ 主机与项目</button><div class="wb-chat-subject"><h2 id="wb-chat-title">对话</h2><span id="wb-chat-status"></span></div><p id="wb-chat-location" class="wb-location"></p><div class="wb-chat-tools"><button id="wb-update-thread" type="button" hidden>更新对话</button><button id="wb-rename" type="button">重命名</button><button id="wb-model" type="button">切换模型</button><button id="wb-context" type="button">上下文</button><span id="wb-updated-at" class="wb-location"></span></div></div>'+
+    '<section class="wb-pane wb-chat" aria-label="对话正文"><p id="wb-chat-empty" class="wb-chat-empty">选择一条对话，查看进展与聊天记录。</p><div class="wb-chat-head" hidden><button type="button" class="wb-back" id="wb-back-tree">‹ 主机与项目</button><div class="wb-chat-subject"><h2 id="wb-chat-title">对话</h2><span id="wb-chat-status"></span></div><p id="wb-chat-location" class="wb-location"></p><div class="wb-chat-tools"><button id="wb-update-thread" type="button" hidden>更新对话</button><button id="wb-rename" type="button">重命名</button><button id="wb-fork" type="button" aria-haspopup="dialog" title="分叉对话">分叉</button><button id="wb-model" type="button">切换模型</button><button id="wb-context" type="button">上下文</button><span id="wb-updated-at" class="wb-location"></span></div></div>'+
     '<div class="wb-note" id="wb-content-note" role="status"></div><div class="wb-transcript" id="wb-transcript" role="region" aria-label="聊天记录" tabindex="0" hidden></div>'+
     '<form class="wb-compose" id="wb-compose" hidden><div class="wb-send-note" role="status" id="wb-send-note"></div><button class="wb-resolve" id="wb-resolve-send" type="button" hidden>已核对，结束本次请求</button><label class="wb-label" for="wb-input">消息</label><div class="wb-input-wrap"><textarea id="wb-input" rows="2" placeholder="继续这条对话…" aria-label="消息" aria-autocomplete="list" aria-controls="wb-skills" aria-expanded="false"></textarea><div class="wb-skills" id="wb-skills" role="listbox" aria-label="可用技能" hidden></div></div>'+
     '<div class="wb-compose-actions"><small>输入 $ 选技能 · Enter 发送</small><button class="button wb-stop" type="button" id="wb-stop" hidden>停止生成</button><button class="button primary" type="submit" id="wb-send">发送</button></div></form></section></div>';
@@ -156,7 +148,7 @@ export function mountWorkbench(root) {
   const recentPanel=find('#wb-recent'), recentList=find('#wb-recent-list');
   const log=find('#wb-transcript'), input=find('#wb-input'), sendButton=find('#wb-send'), refreshButton=find('#wb-refresh');
   const updateButton=find('#wb-update-thread'), updatedAt=find('#wb-updated-at');
-  const stopButton=find('#wb-stop');
+  const stopButton=find('#wb-stop'), forkButton=find('#wb-fork');
   const picker=skillPicker({input,popup:find('#wb-skills'),current:()=>current,post,signal:life.signal,commit:acceptInput});
   const actions=workbenchActions({root,post,signal:life.signal,manualQueries:()=>slowQuery,current:()=>current,hosts:()=>hosts,hostLabel,storageKey,getSaved,save,
     onProject(id,item){
@@ -170,6 +162,14 @@ export function mountWorkbench(root) {
       hostOpen.set(host.id,true);saveTree();filter.value='';filteredHosts.clear();filteredProjects.clear();
       updateHosts({hosts:[...hosts.filter(h=>h.id!==host.id),{...host,projects:hosts.find(h=>h.id===host.id)?.projects || [],pending:true}]});
       forceCatalog();
+    },
+    onFork(source,thread,open){
+      const branch=branchFor(source.scope);
+      if (!branch || disposed) return;
+      const row={...thread,...branch.scope,connectionName:branch.host.name,projectName:branch.item.name};
+      recentRows=[row,...recentRows.filter(item=>recentKey(item)!==recentKey(row))].slice(0,15);
+      drawRecent();
+      registerThread(branch,thread,open && current===source,true);
     },
     onRename(v,thread){
       if(thread?.id!==v.id) return;
@@ -388,6 +388,9 @@ export function mountWorkbench(root) {
     const stopping=Boolean(stop?.pending || stop?.accepted);
     const pending=Boolean(draft.sending);
     const retry=matchesRetry(draft);
+    const unassigned=['standalone','history'].includes(v.scope.projectId);
+    setProperty(forkButton,'disabled',running || pending || unassigned);
+    setProperty(forkButton,'title',unassigned?'只能分叉项目中的对话':running || pending?'等本轮结束后再分叉':'分叉对话');
     setProperty(stopButton,'hidden',!v.steerId);
     setProperty(stopButton,'disabled',pending || stopping || !v.steerId);
     setText(stopButton,stop?.pending?'停止中…':stop?.accepted?'等待确认':'停止生成');
@@ -460,7 +463,7 @@ export function mountWorkbench(root) {
         applyContent(current,cached.data,true);
       } else if (current.draft.createdHere) {
         current.loaded=true;
-        note('content','新对话可直接发送，点「更新对话」查看回复。');
+        note('content',current.draft.forked?'已分叉，可直接续聊。点「更新对话」查看历史。':'新对话可直接发送，点「更新对话」查看回复。');
       } else note('content','点「更新对话」读取正文，切换对话不会自动查询。');
       updateComposer(current);updateThreadButton();
     } else {
@@ -869,6 +872,16 @@ export function mountWorkbench(root) {
       }
     }
   }
+  function registerThread(branch,thread,open,forked=false) {
+    stopLayer(branch.key);
+    if (!branch.threads.some(t=>t.id===thread.id)) branch.threads.unshift(thread);
+    branch.recent.set(thread.id,{thread,until:Date.now()+newThreadSyncMs});
+    const key=keyOf({...branch.scope,threadId:thread.id});
+    if (slowQuery && !drafts.has(key)) drafts.set(key,{text:'',mentions:[],createdHere:true,forked});
+    branch.version='';
+    if (open) {chooseThread(branch,thread);input.focus({preventScroll:true});}
+    displayTree();forceRecent();
+  }
   async function createChat(branch) {
     if (!branch.rendered || branch.item.canCreateThread!==true || branch.host.error || branch.host.pending) return;
     const key=branch.key, navigation=++intent;
@@ -882,13 +895,7 @@ export function mountWorkbench(root) {
       if (!data.thread?.id) throw new Error('服务尚未确认新对话，请重试。');
       creations.delete(key); save(savedKey,null);
       if (disposed || branches.get(key)!==branch) return;
-      stopLayer(key);
-      if (!branch.threads.some(t=>t.id===data.thread.id)) branch.threads.unshift(data.thread);
-      branch.recent.set(data.thread.id,{thread:data.thread,until:Date.now()+newThreadSyncMs});
-      if (slowQuery) drafts.set(keyOf({...branch.scope,threadId:data.thread.id}),{text:'',mentions:[],createdHere:true});
-      branch.version='';
-      if (navigation===intent && branch.rendered) { chooseThread(branch,data.thread); input.focus({preventScroll:true}); }
-      displayTree();forceRecent();
+      registerThread(branch,data.thread,navigation===intent && branch.rendered);
     } catch (e) {
       attempt.error=messageOf(e);
       if (definitivelyRejected(e)) {
@@ -1077,7 +1084,21 @@ export function mountWorkbench(root) {
       const info=await res.json();
       if (disposed) return;
       if (!res.ok || !Array.isArray(info?.backends)) throw new Error(info?.error || '无法读取后端设置。');
-      slowQuery=info.backends.find(b=>b.id===info.active)?.slowQuery===true;
+      const selected=info.backends.find(b=>b.id===info.active);
+      if (!selected) throw new Error('未找到可用的已选后端，请在「管理后端」中重新选择。');
+      // Bind even the first catalogue request and early user actions to the
+      // selected plugin. A switch in another tab must not change their target.
+      backend=res.headers.get('X-Workbench-Backend') || selected.id;
+      savedRoute=getSaved(storageKey('selection'));
+      const treeState=getSaved(storageKey('tree'));
+      hasTreeState=Boolean(treeState);
+      for (const [id,open] of treeState?.hosts || []) hostOpen.set(id,open);
+      for (const key of treeState?.projects || []) projectOpen.add(key);
+      const label=find('#wb-backend-label');
+      label.textContent='后端 · '+(selected.label || selected.id);
+      label.title=label.textContent;
+      label.hidden=false;
+      slowQuery=selected.slowQuery===true;
       modeReady=true;
       if (slowQuery) {
         updateButton.hidden=false;

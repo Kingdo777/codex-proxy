@@ -524,7 +524,9 @@ test('workbench in Edge keeps host, pagination, sends, visible read receipts and
 test('recent chats open the correct host and installed backends keep drafts and writes isolated in Edge',
   {skip:!existsSync(edge),timeout:60000},async t=>{
   const archive=await readFile(new URL('../public/workbench-plugins/example-backend.tgz',import.meta.url));
-  const requests=[], backends=[{id:'base',label:'内置测试',source:'builtin'},{id:'broken',label:'无法启动的后端',source:'configured'}];
+  const requests=[],otherApis=[], backends=[{id:'base',label:'内置测试',source:'builtin'},{id:'broken',label:'无法启动的后端',source:'configured'}];
+  const fork={id:'branch',title:'远程独立对话',status:'idle'};
+  let forked=false, rejectFork=true;
   const firstCatalog=Promise.withResolvers(), delayedCatalog=Promise.withResolvers();
   let active='base', recentCalls=0, rejected=true, brokenProjects=false, listingFailure=false, firstProjects=true, obsoleteProjects=false, archived=false;
   const list=()=>({active,backends:backends.map(b=>({...b,slowQuery:false}))});
@@ -532,6 +534,7 @@ test('recent chats open the correct host and installed backends keep drafts and 
     const pathname=new URL(req.url,'http://localhost').pathname;
     if(pathname==='/workbench/plugins/example-backend.tgz'){res.writeHead(200,{'Content-Type':'application/gzip'}).end(archive);return;}
     if(!pathname.startsWith('/api/workbench/')) {
+      if(pathname.startsWith('/api/')) otherApis.push(pathname);
       const asset=pathname==='/workbench'?'index.html':pathname.slice(1);
       if(!assets.has(asset)){res.writeHead(404).end();return;}
       res.setHeader('content-type',asset.endsWith('.js')?'text/javascript':asset.endsWith('.css')?'text/css':'text/html; charset=utf-8');
@@ -569,12 +572,22 @@ test('recent chats open the correct host and installed backends keep drafts and 
       recentCalls++;
       const rows=Array.from({length:18},(_,i)=>({id:i<2?'same':'chat-'+i,title:i<2?'同名对话':'对话 '+i,status:'idle',
         connectionId:i===1?'remote':'local',connectionName:i===1?'构建机':'本机',projectId:'p',projectName:'演示项目',recencyAt:1900000000-i}));
+      if (forked && active==='team') rows.unshift({...rows[1],...fork,recencyAt:1900000001});
       reply({threads:recentCalls===1?rows.slice(0,1):rows,pending:recentCalls===1,unavailableHosts:[]});return;
     }
-    if(action==='threads'){reply({threads:[{id:'same',title:'同名对话',status:'idle'}]});return;}
+    if(action==='threads'){reply({threads:[{id:'same',title:'同名对话',status:'idle'},...(forked && active==='team' && args.connectionId==='remote'?[fork]:[])]});return;}
+    if(action==='forkThread'){
+      if(active!=='team' || req.headers['x-workbench-backend']!=='team' || args.connectionId!=='remote' || args.projectId!=='p' || args.threadId!=='same'){
+        reply({error:'错误的分叉来源'},400);return;
+      }
+      if(rejectFork){reply({error:'这个插件暂不支持分叉'},501);return;}
+      forked=true;reply({thread:fork});return;
+    }
     if(action==='content'){
-      if(archived && args.connectionId==='remote'){reply({error:'对话已归档'},404);return;}
-      reply({thread:{id:'same',title:'同名对话',status:'idle'},turns:[{id:'turn',status:'completed',
+      if(archived && args.connectionId==='remote' && args.threadId==='same'){reply({error:'对话已归档'},404);return;}
+      const isFork=args.threadId===fork.id;
+      if(isFork && !(forked && active==='team' && args.connectionId==='remote')){reply({error:'当前后端没有这个分叉'},404);return;}
+      reply({thread:isFork?fork:{id:'same',title:'同名对话',status:'idle'},turns:[{id:'turn',status:'completed',
       userText:'测试',assistantText:active+' / '+args.connectionId}],hasMore:false});return;}
     if(action==='send'){reply({accepted:true,mode:'start'});return;}
     if(action==='read'){reply({acknowledged:true});return;}
@@ -670,12 +683,41 @@ test('recent chats open the correct host and installed backends keep drafts and 
   await type('发到新后端');await click('#wb-send');await until(()=>requests.some(r=>r.action==='send'),'new backend accepted send');
   assert.deepEqual(requests.filter(r=>r.action==='send').map(r=>[r.selected,r.args.text,r.args.connectionId]),[['team','发到新后端','remote']]);
   await wait($('#wb-input')+'.value===""');await type('仅保留在新后端的草稿');
+  await wait($('#wb-backend-label')+'.textContent.includes("测试团队")');
+  const forkButton='#wb-fork', dialog='.wb-dialog', apply=dialog+' .wb-apply';
+  const attempts=()=>requests.filter(r=>r.action==='forkThread');
+  const otherBefore=otherApis.length;
+  await wait($(forkButton)+'.offsetWidth>0 && !'+$(forkButton)+'.disabled');
+  await click(forkButton);await wait($(dialog)+'.open && !'+$(apply)+'.disabled');
+  assert.ok(await evalJs('['+$(forkButton)+','+$(apply)+'].every(el=>{const box=el.getBoundingClientRect();return box.left>=0 && box.right<=innerWidth;})'),'fork and confirmation fit the 320px viewport');
+  assert.equal(attempts().length,0,'opening the confirmation is read-only');
+  await click(apply);await wait($('.wb-dialog-note')+'.textContent.includes("这个插件暂不支持分叉")');
+  assert.equal(attempts().length,1);
+  assert.deepEqual(await evalJs('['+$('#wb-chat-title')+'.textContent,'+$('#wb-input')+'.value]'),['同名对话','仅保留在新后端的草稿']);
+  await click(dialog+' .wb-close');
+  rejectFork=false;await click(forkButton);await wait($(dialog)+'.open && !'+$(apply)+'.disabled');await click(apply);
+  await wait('!'+$(dialog)+'.open && '+$('#wb-chat-title')+'.textContent==="远程独立对话"');
+  assert.equal(await evalJs($('#wb-input')+'.value'),'');
+  await type('只发送到分叉');await wait('!'+$('#wb-send')+'.disabled');await click('#wb-send');await wait($('#wb-input')+'.value===""');
+  assert.equal(attempts().length,2);
+  for(const {selected,args:{requestId,...scope}} of attempts()) {
+    assert.equal(selected,'team');assert.match(requestId,/^[\da-f-]{36}$/);
+    assert.deepEqual(scope,{connectionId:'remote',projectId:'p',threadId:'same'});
+  }
+  assert.deepEqual(requests.filter(r=>r.action==='send').map(r=>[r.selected,r.args.connectionId,r.args.threadId,r.args.text]),
+    [['team','remote','same','发到新后端'],['team','remote',fork.id,'只发送到分叉']]);
+  assert.equal(requests.filter(r=>r.action==='createThread').length,0);
+  assert.equal(otherApis.length,otherBefore,'plugin rejection does not fall back to a different local API');
+  await click('#wb-back-tree');await click('[data-wb-recent*=remote][data-wb-recent*=same]');
+  await wait($('#wb-chat-title')+'.textContent==="同名对话" && '+$('#wb-input')+'.value==="仅保留在新后端的草稿"');
   brokenProjects=true;await command('Page.reload');await wait($('#wb-tree-note')+'?.textContent.includes("目录暂不可用")');
   await wait($('#wb-transcript')+'.textContent.includes("team / remote") && '+$('#wb-input')+'.value==="仅保留在新后端的草稿"');
-  archived=true;await click('#wb-refresh');await wait($('.wb-layout')+'.dataset.step==="tree" && !'+$('#wb-recent-list button[data-wb-recent*=remote]'));
+  const archivedRecent='#wb-recent-list button[data-wb-recent*=remote][data-wb-recent*=same]';
+  archived=true;await click('#wb-refresh');await wait($('.wb-layout')+'.dataset.step==="tree" && !'+$(archivedRecent));
   assert.ok(await evalJs($('#wb-recent-list button[data-wb-recent*=local]')+'.textContent.includes("同名对话")'));
   await click('#wb-refresh');await wait('!'+$('#wb-refresh')+'.disabled');
-  assert.equal(await evalJs('!!'+$('#wb-recent-list button[data-wb-recent*=remote]')),false);
+  assert.equal(await evalJs('!!'+$(archivedRecent)),false);
+  assert.ok(await evalJs('!!'+$('[data-wb-recent*=branch]')),'archiving the source leaves its fork available');
   archived=false;
   await click('#wb-backends');await wait($('[data-wb-backend=base]'));brokenProjects=false;await click('[data-wb-backend=base]');
   await wait($('#wb-transcript')+'?.textContent.includes("base / remote") && '+$('#wb-input')+'.value==="仅保留在旧后端的草稿"');
@@ -685,7 +727,7 @@ test('recent chats open the correct host and installed backends keep drafts and 
   delayedCatalog.resolve();await until(()=>requests.filter(r=>r.action==='projects').length>before,'stale bootstrap identity forces a clean load');
   await wait($('[data-wb-host=local]')+' && '+$('#wb-input')+'.value==="仅保留在旧后端的草稿"');
   assert.equal(await evalJs('!!'+$('[data-wb-host=foreign]')),false);
-  assert.equal(requests.filter(r=>r.action==='send').length,1);
+  assert.equal(requests.filter(r=>r.action==='send').length,2);
 });
 
 test('slow-query plugins only fetch selected chat content on demand and serialize five-minute directory updates in Edge',
@@ -729,7 +771,15 @@ test('slow-query plugins only fetch selected chat content on demand and serializ
     if (op==='projects') {if (waitProjects) await waitProjects.promise;reply({hosts});return;}
     if (op==='recent') {reply({threads:rows});return;}
     if (op==='threads') {reply({threads:rows.filter(r=>r.connectionId===args.connectionId)});return;}
+    if (op==='forkThread') {
+      if (selected!=='bridge' || args.connectionId!=='local' || args.projectId!=='p' || args.threadId!=='same' || !interrupted) {
+        reply({error:'分叉来源不正确或仍在生成'},409);return;
+      }
+      const thread={...rows[0],id:'slow-fork',title:'独立的慢查询分叉'};
+      rows.push(thread);reply({thread});return;
+    }
     if (op==='send') {
+      if(args.threadId==='slow-fork'){reply({accepted:true,mode:'start',turnId:'fork-turn'});return;}
       generated='第一段生成内容';reply({accepted:true,mode:'start',turnId:'live'});return;
     }
     if (op==='interrupt') {reply({accepted:true,turnId:args.expectedTurnId});return;}
@@ -835,6 +885,9 @@ test('slow-query plugins only fetch selected chat content on demand and serializ
   const stop=$('#wb-stop');
   await wait(stop+'.offsetWidth>0 && !'+stop+'.disabled');
   assert.equal(await evalJs($('#wb-chat-status')+'.textContent'),'进行中');
+  assert.equal(await evalJs($('#wb-fork')+'.disabled'),true,'an accepted send with an active turn disables forking even before the next manual read');
+  await click('#wb-fork');assert.equal(await evalJs($('.wb-dialog')+'.open'),false);
+  assert.equal(count('forkThread'),0);
   await evalJs('(()=>{const input='+$('#wb-input')+';input.value="还没发送的文字";input.dispatchEvent(new Event("input",{bubbles:true}));})()');
   await click('#wb-stop');await pendingReply('interrupt',1);
   const {requestId,...target}=calls.find(c=>c.op==='interrupt').args;
@@ -856,6 +909,23 @@ test('slow-query plugins only fetch selected chat content on demand and serializ
   assert.deepEqual(ops().slice(beforeSend),['send','interrupt','content','content']);
   assert.ok(calls.filter(c=>c.op!=='backends').every(c=>c.slowHeader==='1'),'requests also select the slow peer timeout');
   assert.deepEqual(await evalJs('[workbenchBudgets.threads,workbenchBudgets.content,workbenchBudgets.interrupt,workbenchBudgets.send]'),[185000,185000,100000,100000]);
+  await wait('!'+$('#wb-fork')+'.disabled && '+$('#wb-backend-label')+'.textContent.includes("办公中继")');
+  const beforeFork=calls.length;
+  await click('#wb-fork');await wait($('.wb-dialog')+'.open && !'+$('.wb-dialog .wb-apply')+'.disabled');await click('.wb-dialog .wb-apply');
+  await wait($('#wb-chat-title')+'.textContent==="独立的慢查询分叉" && !'+$('.wb-dialog')+'.open');
+  assert.deepEqual(ops().slice(beforeFork),['forkThread']);
+  await evalJs('(()=>{const e='+$('#wb-input')+';e.value="在分叉继续";e.dispatchEvent(new Event("input",{bubbles:true}));})()');
+  await wait('!'+$('#wb-send')+'.disabled');await click('#wb-send');await wait($('#wb-input')+'.value===""');
+  await delay(1750);
+  assert.deepEqual(ops().slice(beforeFork),['forkThread','send'],'slow mode opens and sends directly to the fork without fetching its transcript');
+  for (const call of calls.slice(beforeFork)) {
+    assert.equal(call.method,'POST');assert.equal(call.selected,'bridge');assert.equal(call.slowHeader,'1');
+    assert.equal(call.args.connectionId,'local');assert.equal(call.args.projectId,'p');assert.match(call.args.requestId,/^[\da-f-]{36}$/);
+  }
+  assert.equal(calls[beforeFork].args.threadId,'same');assert.equal(calls[beforeFork+1].args.threadId,'slow-fork');
+  assert.equal(calls[beforeFork+1].args.text,'在分叉继续');assert.equal(calls[beforeFork+1].args.expectedTurnId,undefined);
+  await click('[data-wb-recent*=local][data-wb-recent*=same]');
+  await wait($('#wb-chat-title')+'.textContent==="对话 local" && '+$('#wb-input')+'.value==="还没发送的文字"');
 
   const checkbox=id=>'[data-wb-query-mode="'+id+'"]', dialog='.wb-backend-dialog';
   await click('#wb-backends');await wait('!!'+$(checkbox('bridge')));

@@ -76,6 +76,39 @@ test('every read-only scope can reuse a snapshot, never guessing an ID from anot
   assert.equal(calls.length,2*queries.length+2);
 });
 
+test('fork reuses verified parent turns without copying its revision, body, or host into a child query',async t=>{
+  const large=noise(340);
+  const child={...thread,threadId:'fork'};
+  const data={thread:{id:child.threadId,title:'forked'},turns:[
+    {id:'a',assistantText:large},{id:'b',assistantText:'child-only'}
+  ]};
+  const w=await channel(t,(op,args)=>{
+    if (op===prefix+'forkThread') return {thread:data.thread};
+    if (args.connectionId!=='host-1') return {thread:{id:'fork'},turns:[]};
+    if (args.threadId===child.threadId) return data;
+    return {thread:{id:thread.threadId},turns:[data.turns[0],{id:'b',assistantText:'parent-only'}]};
+  });
+  const original=await w.client.content(thread);
+  await w.client.forkThread({...thread,requestId:'fork-1'});
+  assert.equal(w.requests.length,2,'a fork does not trigger a read');
+  assert.deepEqual(body(w.requests[1]).args,{...thread,requestId:'fork-1'});
+  assert.ok(size(w.replies[1])<150);
+  assert.deepEqual(await w.client.content(child),data);
+  const req=body(w.requests[2]), reply=body(w.replies[2]);
+  assert.deepEqual(req.a,child);
+  assert.equal(req.b,undefined);
+  assert.equal(req.t.length,2);
+  assert.deepEqual(reply.k.turns,[0,data.turns[1]]);
+  assert.ok(size(w.replies[2])<300 && size(w.requests[2])<300);
+  assert.notEqual(reply.h,body(w.replies[0]).h);
+  assert.deepEqual(await w.client.content(thread),original);
+  assert.equal(body(w.requests[3]).b,body(w.replies[0]).h);
+  assert.deepEqual(await w.client.content(child),data);
+  assert.equal(body(w.requests[4]).b,reply.h);
+  await w.client.content({...child,connectionId:'another'});
+  assert.equal(body(w.requests[5]).t,undefined);
+});
+
 test('lost replies do not move the confirmed base; the next response spans missed updates and late frames do nothing',async t=>{
   const data={turns:[{id:'abc',assistantText:'原始正文'.repeat(2000)}]};
   const w=await channel(t,()=>data);

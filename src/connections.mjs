@@ -484,6 +484,30 @@ export class CodexConnections {
         this.store?.rememberCreatedThread(id,thread);
         return thread;
       },
+      forkThread: async (threadId,{projectId,cwd}={}) => {
+        if (!client.forkThread) throw Object.assign(new Error('此连接不支持分叉对话。'),{status:501});
+        if (!projectId) throw Object.assign(new Error('请先在项目中选择要分叉的对话。'),{status:400});
+        let source;
+        try {
+          guard(cwd);
+          source=(await view.listThreads({includeTurnStatus:false,includedThreadIds:[threadId]}))
+            .find(t=>t.id===threadId);
+        } catch (error) {
+          if (error.status===409) throw error;
+          throw Object.assign(new Error('无法核实原对话和项目，请刷新后重试。'),{status:503});
+        }
+        if (!source?.cwd || source.standalone || (source.projectId && source.projectId!==projectId) ||
+            (cwd && cwdKey(source.cwd)!==cwdKey(cwd))) {
+          throw Object.assign(new Error('原对话已归档或不在所选项目中，请重新选择。'),{status:409});
+        }
+        if (view.hasActiveTurn(threadId) || (source.status?.type ?? source.status)==='active') {
+          throw Object.assign(new Error('原对话正在运行，请等本轮结束后再分叉。'),{status:409});
+        }
+        const created=await client.forkThread(threadId,{projectId,cwd:source.cwd});
+        const thread=track(created);
+        this.store?.rememberCreatedThread(id,thread);
+        return thread;
+      },
       listModels: (...args) => client.listModels(...args),
       listSkills: (cwd,options) => { guard(cwd); return client.listSkills(cwd,options); },
       setModel: async (threadId,model) => {

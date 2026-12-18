@@ -7,6 +7,7 @@ const root={connectionId:'remote',projectId:'project'}, thread={...root,threadId
 const prompt={...thread,text:'第一行\n第二行 "✔"',requestId:'durable-id'};
 const samples={projects:{},recent:{refresh:true},threads:root,content:thread,send:prompt,
   interrupt:{...thread,expectedTurnId:'in-progress',requestId:'stop-turn'},read:{...thread,turnId:'t'},
+  forkThread:{...thread,requestId:'fork-thread'},
   createThread:{...root,requestId:'new-thread'},createProject:{connectionId:'remote',name:'项目',path:'/work/app',requestId:'project'},
   addConnection:{name:'连接',target:'work',requestId:'new-connection'},models:thread,setModel:{...thread,model:'x',requestId:'model'},
   context:thread,compact:{...thread,requestId:'compact'},renameThread:{...thread,name:'标题',requestId:'title'},skills:thread};

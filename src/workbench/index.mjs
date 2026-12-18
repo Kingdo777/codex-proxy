@@ -129,7 +129,7 @@ export function createWorkbench({ sendSimulatorCommand, dataDir, configPath = pr
     return locate(saved?.id ?? await configuredId(config),saved?.source);
   }
 
-  async function listBackends() {
+  async function listBackends(onIdentity) {
     const entries = new Map();
     // An administrator can repair a bad selection in this view, even if
     // loading it would fail. Prefer the backend actually serving requests.
@@ -156,12 +156,16 @@ export function createWorkbench({ sendSimulatorCommand, dataDir, configPath = pr
     const selected = entries.get(saved ? saved.id : configured);
     const usable = selected && (saved ? saved.source === selected.source : selected.source !== 'installed');
     const active = activeBackend?.id ?? (usable ? selected.id : null);
+    // Pin the full identity before the first business request, including a
+    // previously selected npm package that hasn't been imported yet.
+    const identity=activeBackend?.identity ?? (active && saved?.source==='installed' ? active+'@'+saved.digest : active);
     const backends = await Promise.all([...entries.values()].map(async item=>{
       const gate = await scheduler(item);
       if (gate.slow) item.slowQuery=true;
       else delete item.slowQuery;
       return item;
     }));
+    if (identity) onIdentity?.(identity);
     return {active,backends:backends.sort((a,b)=>a.id.localeCompare(b.id))};
   }
 

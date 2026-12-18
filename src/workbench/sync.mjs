@@ -155,7 +155,7 @@ export function createSnapshotPeer() {
     } else {
       if (data.v!==1 || !fields(data,['id','v','a','p','t','s']) ||
           (data.p!==undefined && !validHash(data.p)) ||
-          (data.t!==undefined && (operation!=='content' || (!data.p && !data.a?.beforeTurnId) || !Array.isArray(data.t) ||
+          (data.t!==undefined && (operation!=='content' || !Array.isArray(data.t) ||
             data.t.length>64 || !data.t.every(validHash))) ||
           (data.s!==undefined && (!data.t?.length || !Array.isArray(data.s) || data.s.length!==2 ||
             !Number.isSafeInteger(data.s[0]) || data.s[0]<1 || !validHash(data.s[1])))) invalid();
@@ -196,6 +196,18 @@ export function createSnapshotClient() {
   const cache=new Cache(), fetching=new Map();
   let serial=0;
 
+  // A fork can reuse verified turns, never its parent's revision, metadata
+  // or read receipts. The peer still reads the child and proves its content.
+  function forkKey({connectionId,projectId,threadId}) {
+    return queryKey('forkSource',{connectionId,projectId,threadId});
+  }
+  function inheritedPage(args) {
+    const link=cache.get(forkKey(args));
+    if (!link) return;
+    const parent=cache.get(queryKey('content',{...args,threadId:link.source}));
+    if (parent?.h) return {json:parent.json};
+  }
+
   // When a new turn pushes an old one off the live page, that turn is now
   // on a different cursor. Seed just that cursor with verified rows so even
   // reopening the conversation and paging back needn't replay those texts.
@@ -219,7 +231,7 @@ export function createSnapshotClient() {
   }
 
   async function fetchPage(operation,args,key,send) {
-    const order=++serial, base=cache.get(key);
+    const order=++serial, base=cache.get(key) ?? (operation==='content' ? inheritedPage(args) : undefined);
     const first={v:1,a:args};
     const seed=Boolean(base && !base.h);
     if (seed) first.t=turnHashes(JSON.parse(base.json));
@@ -236,7 +248,7 @@ export function createSnapshotClient() {
     }
     if ((cache.get(key)?.order ?? -1)<order) {
       if (operation==='content' && base && next.h!==base.h) {
-        const previous=seed ? cache.get(base.predecessor) : base;
+        const previous=seed ? base.predecessor && cache.get(base.predecessor) : base;
         if (previous) seedHistory(args,previous,next);
       }
       cache.put(key,{...next,order});
@@ -257,6 +269,11 @@ export function createSnapshotClient() {
       const {json,h}=await task;
       if (h && onRevision?.(h)===true) return;
       return JSON.parse(json);
+    },
+    rememberFork(args,childId) {
+      if (typeof childId==='string' && childId && childId!==args.threadId) {
+        cache.put(forkKey({...args,threadId:childId}),{source:args.threadId,size:Buffer.byteLength(args.threadId)});
+      }
     },
     afterWrite() {fetching.clear();},
     clear() {cache.clear();fetching.clear();},

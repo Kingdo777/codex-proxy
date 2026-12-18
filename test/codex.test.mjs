@@ -33,6 +33,74 @@ function fixture(handle, serverInfo = {}) {
   return { client: new CodexClient({ endpoint: null, spawnProcess: () => child }), child, requests };
 }
 
+test('native fork keeps the source model and inherited permissions, never loads history or writes to the original',async t=>{
+  const source={id:'original',projectId:'p',cwd:'/work/sub',name:'原问题',model:'chosen',modelProvider:'private',
+    status:{type:'notLoaded'},canAcceptDirectInput:true};
+  const {client,requests}=fixture((msg,send)=>{
+    const reply=result=>send({id:msg.id,result});
+    if (msg.method==='thread/read') return reply({thread:source});
+    if (msg.method==='thread/fork') return reply({thread:{...source,id:'child',forkedFromId:source.id,
+      turns:[{id:'t',status:'failed',error:{message:'history must not leak'}}]}});
+    if (msg.method==='thread/name/set') return reply({});
+    assert.fail(msg.method);
+  });
+  t.after(()=>client.close());
+  const child=await client.forkThread(source.id,{projectId:'p',cwd:source.cwd});
+  assert.equal(child.id,'child');
+  assert.equal(child.title,'分叉 · 原问题');
+  assert.equal(child.model,'chosen');
+  assert.equal(child.projectId,'p');
+  assert.equal(child.cwd,source.cwd);
+  assert.doesNotMatch(JSON.stringify(child),/history must not leak/);
+  assert.deepEqual(requests.filter(m=>m.method.startsWith('thread/')).map(m=>[m.method,m.params]),[
+    ['thread/read',{threadId:source.id}],
+    ['thread/fork',{threadId:source.id,threadSource:'codex-proxy',excludeTurns:true,deferGoalContinuation:true,
+      model:'chosen',modelProvider:'private'}],
+    ['thread/name/set',{threadId:'child',name:'分叉 · 原问题'}],
+    ['thread/unsubscribe',{threadId:'child'}],
+  ]);
+});
+
+test('fork rejects a running or moved source and never retries or renames an ambiguous native result',async t=>{
+  const src={id:'src',cwd:'/work',projectId:'p',name:'old',status:{type:'idle'}};
+  let source=src, result, failure;
+  const {client,requests}=fixture((msg,send)=>{
+    if (msg.method==='thread/read') return send({id:msg.id,result:{thread:source}});
+    if (msg.method==='thread/fork') return send({id:msg.id,...(failure ? {error:failure} : {result})});
+    if (msg.method==='thread/name/set') return send({id:msg.id,error:{code:-32601,message:'not supported'}});
+    assert.fail(msg.method);
+  });
+  t.after(()=>client.close());
+  const fork=()=>client.forkThread(src.id,{projectId:'p',cwd:src.cwd});
+  await assert.rejects(client.forkThread(src.id),{status:400});
+  for(const change of [{archived:true},{ephemeral:true},{id:'other'},{projectId:'other'},{cwd:'/else'},
+    {canAcceptDirectInput:false},{status:{type:'active'}},{attachedToThreadId:'parent'}]) {
+    source={...src,...change};
+    await assert.rejects(fork(),{status:409});
+  }
+  source=src;
+  client.turns.set(src.id,{});
+  await assert.rejects(fork(),{status:409});
+  client.turns.delete(src.id);
+  const count=()=>requests.filter(m=>m.method==='thread/fork').length;
+  assert.equal(count(),0);
+  failure={code:-32601,message:'method unavailable'};
+  await assert.rejects(fork(),{status:501});
+  failure={code:-32603,message:'sensitive transport failure'};
+  await assert.rejects(fork(),e=>e.code==='outcome_unknown' && !e.message.includes('sensitive'));
+  failure=null;
+  for (const child of [src,undefined,{...src,id:42},{...src,id:'unexpected',forkedFromId:'other'}]) {
+    result={thread:child};
+    await assert.rejects(fork(),{status:409,code:'outcome_unknown'});
+  }
+  assert.equal(count(),6);
+  assert.equal(requests.some(m=>['thread/name/set','thread/unsubscribe'].includes(m.method)),false);
+  result={thread:{...src,id:'valid'}};
+  assert.equal((await fork()).title,'old','failure to rename must not discard a successful fork');
+  assert.equal(count(),7);
+  assert.deepEqual(requests.filter(m=>m.method==='thread/unsubscribe').map(m=>m.params.threadId),['valid']);
+});
+
 test('model changes resume a dormant thread and release only the subscription used for the change', async t => {
   let loaded = false;
   const {client,requests} = fixture((msg,send) => {
