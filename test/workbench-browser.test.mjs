@@ -118,6 +118,8 @@ test('a reported transport fault pauses background queries and read receipts unt
     if (op==='projects') reply(200,{hosts});
     else if (op==='recent') reply(200,{threads:[]});
     else if (op==='threads') reply(200,{threads:[thread]});
+    else if (op==='send' && phase==='uncertain') reply(409,{error:'操作的受理结果待确认，请查看对话记录。',code:'outcome_unknown'});
+    else if (op==='send' && phase==='occupied') reply(409,{error:'消息未发送。另一个客户端仍占用这条对话。'});
     else if (op==='content') reply(200,{thread:{...thread,model:'demo',contextUsage:{used:1,limit:100}},hasMore:false,
       turns:[{id:'done',status:'completed',userText:'示例问题',assistantText:'示例答复'}]});
     else if (op==='read' && phase==='read-offline') {
@@ -163,6 +165,21 @@ test('a reported transport fault pauses background queries and read receipts unt
   await until(()=>calls.filter(op=>op==='read').length===2,'visible receipt resumes after manual recovery');
   assert.equal(await evalJs(banner),'');
   assert.ok(!calls.includes('send'));
+  phase='uncertain';
+  await click('#wb-send');
+  await wait(el('#wb-send-note')+'.textContent.includes("避免重复发送")');
+  assert.equal(await evalJs(el('#wb-send')+'.disabled'),true);
+  await click('#wb-send');
+  assert.equal(calls.filter(op=>op==='send').length,1);
+  await click('#wb-resolve-send');
+  assert.equal(await evalJs(el('#wb-input')+'.value'),'保留草稿');
+  assert.equal(await evalJs(el('#wb-send')+'.disabled'),false);
+  phase='occupied';
+  await click('#wb-send');await wait(el('#wb-send-note')+'.textContent.includes("消息未发送")');
+  assert.equal(await evalJs(el('#wb-resolve-send')+'.hidden'),true);
+  assert.equal(await evalJs(el('#wb-send')+'.disabled'),false);
+  assert.equal(await evalJs(el('#wb-input')+'.value'),'保留草稿');
+  assert.equal(calls.filter(op=>op==='send').length,2);
 });
 
 test('workbench in Edge keeps host, pagination, sends, visible read receipts and drafts scoped to the selection',
@@ -378,6 +395,14 @@ test('workbench in Edge keeps host, pagination, sends, visible read receipts and
   await showPage(['a','b'],false,['a','b']);
   await showPage(['a'],false,['a']);
   await showPage(['a'],true,['a']);
+  // A stale older page may contain only turns already on or after its cursor.
+  // Keep the gap so the user can retry even after concurrent head updates.
+  olderSample={started:Promise.withResolvers(),release:Promise.withResolvers(),page:pageOf(['a'],true)};
+  olderSample.release.resolve();
+  await click('[data-before]');
+  await inPage('document.querySelector("#wb-content-note").textContent.includes("未读到更早")');
+  assert.equal(await evalJs('document.querySelector("[data-before=a]")?.disabled'),false);
+  assert.deepEqual(await evalJs(idsOnScreen),['a']);
   olderSample={started:Promise.withResolvers(),release:Promise.withResolvers(),page:pageOf(['gone'],false)};
   t.after(()=>olderSample.release.resolve());
   await click('[data-before]');await olderSample.started.promise;
@@ -386,6 +411,40 @@ test('workbench in Edge keeps host, pagination, sends, visible read receipts and
   await inPage('document.querySelector("#wb-transcript .wb-empty") && !document.querySelector("[data-before]")');
   await delay(100);
   assert.deepEqual(await evalJs(idsOnScreen),[],'an older reply cannot resurrect a gap removed by the authoritative empty page');
+
+  // Multiple desktop prompts and replies within one native turn must remain
+  // interleaved. Only the last completed answer can trigger a read receipt.
+  const showTurn=async (turn,status='idle')=>{
+    samplePage={thread:{...stable,status},turns:[turn],hasMore:false};
+    await click('#wb-refresh');await inPage('!document.querySelector("#wb-refresh").disabled');
+    assert.deepEqual(await evalJs(idsOnScreen),[turn.id]);
+  };
+  const spans=parts=>parts.map(([kind,text])=>[kind,text.length]);
+  const transcriptParts='Array.from(transcript.querySelectorAll(".wb-user-text,.wb-progress > div,.wb-markdown"),node=>node.textContent)';
+  const prompts=['检查版本 🔎','选稳定版','继续发布'];
+  const progress=['正在检查','选择 **哪个版本**？','是否继续？'];
+  const answers=['发现版本差异','**已发布**'];
+  const live={id:'interleaved',status:'inProgress',userText:prompts.join('\n\n'),progress:progress.join('\n\n'),
+    assistantText:'',layout:spans([['u',prompts[0]],['p',progress[0]],['q',progress[1]],['u',prompts[1]],['q',progress[2]],['u',prompts[2]]])};
+  await showTurn(live,'active');
+  assert.deepEqual(await evalJs(transcriptParts),[prompts[0],progress[0],'选择 哪个版本？',prompts[1],progress[2],prompts[2]]);
+  assert.equal(await evalJs('transcript.querySelector(".wb-answer strong").textContent'),'哪个版本');
+  assert.equal(await evalJs('transcript.querySelectorAll(".wb-status").length'),1);
+  assert.equal(await evalJs('transcript.querySelector(".wb-answer:last-child .wb-hint").textContent'),'正在等待 Codex 输出…');
+  assert.equal(await evalJs('transcript.querySelectorAll("[data-turn-id]").length'),0);
+  await showTurn({...live,status:'completed',completedAt:1760000000,assistantText:answers.join('\n\n'),
+    layout:[...live.layout,...spans([['a',answers[0]],['a',answers[1]]])]});
+  assert.deepEqual(await evalJs(transcriptParts),[prompts[0],progress[0],'选择 哪个版本？',prompts[1],progress[2],prompts[2],answers[0],'已发布']);
+  assert.deepEqual(await evalJs('[".wb-status","time","[data-turn-id]",".wb-answer"].map(s=>transcript.querySelectorAll(s).length)'),[1,1,1,3]);
+  assert.equal(await evalJs('transcript.querySelector(".wb-answer:last-child [data-turn-id]").textContent'),'已发布');
+  await evalJs('transcript.scrollTop=transcript.scrollHeight');
+  await until(()=>records('read').some(x=>x.args.turnId==='interleaved'),'only the completed answer is observed');
+  assert.equal(records('read').filter(x=>x.args.turnId==='interleaved').length,1);
+  await showTurn({id:'question',status:'completed',userText:'检查',progress:'需要确认吗？',assistantText:'',layout:[['u',2],['q',6]]});
+  assert.equal(await evalJs('transcript.querySelector(".wb-markdown").textContent'),'需要确认吗？');
+  assert.equal(await evalJs('transcript.querySelectorAll("[data-turn-id]").length'),0,'async questions alone do not mark a turn read');
+  await showTurn({id:'fallback',status:'completed',userText:'完整提问',assistantText:'完整答复',layout:[['u',2],['a',4]]});
+  assert.deepEqual(await evalJs(transcriptParts),['完整提问','完整答复'],'invalid layout cannot truncate the original fields');
   samplePage=null;
   await click('#wb-refresh');await inPage('document.querySelector("#wb-transcript").textContent.includes("后续结论") && !document.querySelector("#wb-refresh").disabled');
   await click('#wb-send');await inPage('document.querySelector("#wb-send-note").textContent==="临时不可用"');

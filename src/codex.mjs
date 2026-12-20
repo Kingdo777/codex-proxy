@@ -3,7 +3,8 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { posix, win32 } from 'node:path';
 import { createInterface } from 'node:readline';
-import { codexErrorText } from './codex-error.mjs';
+import { codexErrorText, turnNotSent } from './codex-error.mjs';
+import { workbenchTurnText } from './workbench/turn-text.mjs';
 import { scanCompletions } from './completion-scan.mjs';
 import { CompletionContent } from './completion-content.mjs';
 import { contextUsage, readRolloutContext, rolloutPath } from './rollout-context.mjs';
@@ -383,10 +384,12 @@ export class CodexClient {
       this.requests.delete(message.id);
       clearTimeout(request.timeout);
       if (message.error) {
-        const detail = /already has an active writer/i.test(message.error.message)
-          ? '另一个 Codex 客户端仍占用这个对话。请先在那里释放对话，再从这里续聊。'
+        const occupied=/already has an active writer/i.test(message.error.message);
+        if (occupied) this.onWriterConflict?.();
+        const detail = occupied
+          ? '另一个 Codex 客户端仍占用这条对话。请在那台电脑上关闭该对话，稍等后重试。'
           : message.error.message;
-        request.reject(Object.assign(new Error(detail), { code: message.error.code }));
+        request.reject(Object.assign(new Error(detail), {code:message.error.code,...(occupied && {status:409,writerConflict:true})}));
       } else {
         request.resolve(message.result);
       }
@@ -525,7 +528,8 @@ export class CodexClient {
     }
     const previous = stream.items.get(id);
     if (messageEvent) {
-      stream.items.set(id, { text: item.text || previous?.text || '', partial: false, completed: method === 'item/completed' });
+      stream.items.set(id, { text: item.text || previous?.text || '', partial: false, completed: method === 'item/completed',
+        ...(item.phase && {phase:item.phase}), ...(item.delivery && {delivery:item.delivery}) });
     } else if (!previous) {
       stream.items.set(id, { text: delta, partial: true, completed: false });
     } else if (!previous.completed) {
@@ -1039,7 +1043,7 @@ export class CodexClient {
     return {turns:turns.reverse(), hasMoreTurns:false};
   }
 
-  async getThread(threadId, { limit = 10, beforeTurnId, observe = true, includeContextUsage = true } = {}) {
+  async getThread(threadId, { limit = 10, beforeTurnId, observe = true, includeContextUsage = true, workbench = false } = {}) {
     // Some hosts negotiate their shared transport on first connect.
     if (observe) {
       this.viewed.delete(threadId);
@@ -1060,10 +1064,14 @@ export class CodexClient {
       hasMoreTurns = end > limit;
       turns = all.slice(Math.max(0, end - limit), end);
     }
-    const summaries = turns.map(turn => summarizeTurn(turn, this.observedError(threadId, turn.id)));
+    const summaries = turns.map(turn => {
+      const summary=summarizeTurn(turn,this.observedError(threadId,turn.id));
+      if (workbench) Object.assign(summary,workbenchTurnText(turn,this.liveOutput.get(threadId),summary.progress));
+      return summary;
+    });
     if (beforeTurnId) return {...this.metadata(thread), turns:summaries, hasMoreTurns};
     const last = summaries.at(-1);
-    if (last?.status === 'inProgress') Object.assign(last, visibleDraft(turns.at(-1), this.liveOutput.get(threadId)));
+    if (!workbench && last?.status === 'inProgress') Object.assign(last, visibleDraft(turns.at(-1), this.liveOutput.get(threadId)));
     const item = this.metadata(thread);
     const pending = this.statusRequests.get(threadId);
     if (pending) pending.outdated = true;
@@ -1218,25 +1226,34 @@ export class CodexClient {
   }
 
   async steerTurn(threadId, text, expectedTurnId, { skills } = {}) {
-    if (this.compactions.has(threadId)) throw new Error('这条对话正在压缩上下文，请稍后继续。');
-    const tracker = this.turns.get(threadId);
-    let currentId;
-    if (tracker) {
-      currentId = await tracker.identity.promise;
-    } else {
-      const thread = await this.getThread(threadId, {limit:1, includeContextUsage:false});
-      const latest = thread.turns.at(-1);
-      if (thread.status === 'active' && latest?.status === 'inProgress') currentId = latest.id;
-    }
-    if (!currentId) throw new Error('这个连接上没有可追加消息的运行中轮次。');
-    if (expectedTurnId && expectedTurnId !== currentId) throw new Error('原来的轮次已经结束，请刷新进展。');
-    return this.request('turn/steer', { threadId, expectedTurnId: currentId, input: textInput(text, skills) });
+    let args;
+    try {
+      if (this.compactions.has(threadId)) throw Object.assign(new Error('这条对话正在压缩上下文，请稍后继续。'),{status:409});
+      const tracker = this.turns.get(threadId);
+      let currentId;
+      if (tracker) {
+        currentId = await tracker.identity.promise;
+      } else {
+        const thread = await this.getThread(threadId, {limit:1, includeContextUsage:false});
+        const latest = thread.turns.at(-1);
+        if (thread.status === 'active' && latest?.status === 'inProgress') currentId = latest.id;
+      }
+      if (!currentId) throw Object.assign(new Error('这个连接上没有可追加消息的运行中轮次。'),{status:409});
+      if (expectedTurnId && expectedTurnId !== currentId) throw Object.assign(new Error('原来的轮次已经结束，请刷新进展。'),{status:409});
+      args={threadId, expectedTurnId:currentId, input:textInput(text,skills)};
+      await this.connect();
+    } catch (error) { throw turnNotSent(error); }
+    return this.rpc('turn/steer',args);
   }
 
   async sendTurn(threadId, text, { model, skills, onProgress, onStarted, onCompleted } = {}) {
-    if (this.modelChanges.has(threadId)) await this.modelChanges.get(threadId);
-    if (this.compactions.has(threadId)) throw new Error('这条对话正在压缩上下文，请稍后继续。');
-    if (this.turns.has(threadId)) throw new Error('这个对话正在处理上一条消息。');
+    try {
+      if (this.modelChanges.has(threadId)) await this.modelChanges.get(threadId);
+      if (this.compactions.has(threadId)) throw Object.assign(new Error('这条对话正在压缩上下文，请稍后继续。'),{status:409});
+      if (this.turns.has(threadId)) throw Object.assign(new Error('这个对话正在处理上一条消息。'),{status:409});
+    } catch (error) {
+      throw turnNotSent(error);
+    }
     const tracker = new TurnTracker(onProgress);
     this.turns.set(threadId, tracker);
     let subscribed = false;
@@ -1247,13 +1264,12 @@ export class CodexClient {
       tracker.transport = transport;
       const resumed = await this.rpc('thread/resume', { threadId, excludeTurns: true });
       subscribed = true;
-      if (resumed.thread.status?.type === 'active') throw new Error('这个对话正在运行，请在本轮结束后继续。');
+      if (resumed.thread.id && resumed.thread.id!==threadId) throw Object.assign(new Error('恢复的对话与所选对话不一致，请刷新后重试。'),{status:409});
+      if ((resumed.thread.status?.type ?? resumed.thread.status) === 'active') throw Object.assign(new Error('这个对话正在运行，请在本轮结束后继续。'),{status:409});
+      if (transport!==this.transport) throw new Error('恢复对话时 Codex 连接已变更，请刷新后重试。');
+      const args={threadId,input:textInput(text,skills),...(model && {model})};
       tracker.startRequested = true;
-      const result = await this.rpc('turn/start', {
-        threadId,
-        input: textInput(text, skills),
-        ...(model ? { model } : {}),
-      });
+      const result = await this.rpc('turn/start', args);
       tracker.started(result.turn);
       if (onStarted) {
         try { onStarted({id:result.turn.id}); } catch { /* The native turn is already accepted. */ }
@@ -1266,7 +1282,7 @@ export class CodexClient {
       return answer || '本轮已完成，Codex 没有返回文字回复。';
     } catch (error) {
       tracker.identity.reject(error);
-      throw error;
+      throw tracker.startRequested ? error : turnNotSent(error);
     } finally {
       // Release the local writer so Desktop can resume this conversation again.
       if (subscribed && this.transport === transport) {

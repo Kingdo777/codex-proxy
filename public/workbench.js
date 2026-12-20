@@ -38,6 +38,28 @@ function definitivelyRejected(error) {
   return error.status>=400 && error.status<500 && ![408,429].includes(error.status) && error.code!=='outcome_unknown';
 }
 
+// Layout indexes the existing fields in UTF-16 units, avoiding a second copy
+// of each message on the wire. Use the original fields if any span is invalid.
+function orderedMessages(turn) {
+  if (!Array.isArray(turn.layout) || !turn.layout.length) return;
+  const fields={u:turn.userText ?? '',p:turn.progress ?? '',a:turn.assistantText ?? ''};
+  const offsets={u:0,p:0,a:0}, messages=[];
+  for (const span of turn.layout) {
+    if (!Array.isArray(span) || span.length!==2) return;
+    const [kind,length]=span;
+    const field=kind==='q'?'p':kind; // Async Codex messages share the progress field.
+    if (typeof field!=='string' || !Object.hasOwn(fields,field) || !Number.isSafeInteger(length) || length<1) return;
+    const text=fields[field];
+    let start=offsets[field];
+    if (typeof text!=='string' || (start && !text.startsWith('\n\n',start))) return;
+    if (start) start+=2;
+    if (length>text.length-start) return;
+    offsets[field]=start+length;
+    messages.push([kind,text.slice(start,offsets[field])]);
+  }
+  if (Object.keys(fields).every(kind=>offsets[kind]===fields[kind].length)) return messages;
+}
+
 export function mountWorkbench(root) {
   const life = new AbortController();
   let disposed = false, savedRoute = null, backend = null, reloading = false, hasTreeState=false;
@@ -394,12 +416,14 @@ export function mountWorkbench(root) {
     setProperty(stopButton,'hidden',!v.steerId);
     setProperty(stopButton,'disabled',pending || stopping || !v.steerId);
     setText(stopButton,stop?.pending?'停止中…':stop?.accepted?'等待确认':'停止生成');
-    setProperty(sendButton,'disabled',!v.loaded || !input.value.trim() || pending || stopping || (running && !v.steerId && !retry));
-    setText(sendButton,pending?'发送中…':retry?'重试发送':running?'追加提示':'发送');
+    const uncertain=draft.unknown && retry;
+    setProperty(sendButton,'disabled',!v.loaded || !input.value.trim() || pending || stopping || uncertain || (running && !v.steerId && !retry));
+    setText(sendButton,pending?'发送中…':uncertain?'待核对':retry?'重试发送':running?'追加提示':'发送');
     setProperty(input,'placeholder',running?'向正在进行的这一轮追加提示…':'继续这条对话…');
     const stopNote=stop?.pending?'正在提交停止请求…':stop?.accepted?
       (slowQuery?'已提交停止请求，点「更新对话」确认结果。':'已提交停止请求，等待 Codex 确认。'):stop?.error;
-    note('send',stopNote || draft.error || (running && !v.steerId && !slowQuery?'正在读取当前轮次…':draft.notice) || '',Boolean(stop?.error || (!stopNote && draft.error)));
+    const uncertainNote=uncertain && ('未收到发送确认。请先'+(slowQuery?'点「更新对话」':'刷新对话')+'核对消息，避免重复发送。核对后可结束本次请求，草稿会保留。');
+    note('send',stopNote || uncertainNote || draft.error || (running && !v.steerId && !slowQuery?'正在读取当前轮次…':draft.notice) || '',Boolean(stop?.error || (!stopNote && (uncertain || draft.error))));
     setProperty(find('#wb-resolve-send'),'hidden',!draft.unknown || !draft.retry || pending);
   }
   function stopLayer(layer) {
@@ -514,34 +538,52 @@ export function mountWorkbench(root) {
   }
   function roundNode(v,turn) {
     const node=element('article','wb-turn'); node.dataset.round=turn.id;
-    if (turn.userText) {
-      const user=element('section','wb-user');
-      user.append(element('h3','wb-author','你'),element('div','wb-user-text',turn.userText)); node.append(user);
+    const messages=orderedMessages(turn) || [
+      ['u',turn.userText],['p',turn.progress!==turn.assistantText && turn.progress],['a',turn.assistantText],
+    ];
+    let assistant,byline,lastAnswer;
+    function beginReply() {
+      if (assistant) return;
+      assistant=element('section','wb-answer');
+      byline=element('div','wb-byline');
+      byline.append(element('h3','wb-author','Codex'));
+      assistant.append(byline);node.append(assistant);
     }
-    const assistant=element('section','wb-answer');
-    const byline=element('div','wb-byline');
+    for (const [kind,text] of messages) {
+      if (!text) continue;
+      if (kind==='u') {
+        const user=element('section','wb-user');
+        user.append(element('h3','wb-author','你'),element('div','wb-user-text',text)); node.append(user);
+        assistant=null;lastAnswer=null;
+      } else {
+        beginReply();
+        if (kind==='p') {
+          const progress=element('div','wb-progress');
+          progress.append(element('span','','进展'),element('div','',text)); assistant.append(progress);
+        } else {
+          const body=markdown(text);assistant.append(body);
+          if (kind==='a' && text.trim()) lastAnswer=body;
+        }
+      }
+    }
+    // A trailing steer may not have any output yet. Show the native turn's
+    // state once at the end, never implying an earlier reply answered it.
+    const waiting=!assistant;
+    beginReply();
     const status=statusNode(turn.status);
     if (turn.status==='inProgress' && v.status!=='active') {
       status.dataset.status='unknown'; status.textContent='记录未确认结束';
     }
-    byline.append(element('h3','wb-author','Codex'),status);
+    byline.append(status);
     if (turn.completedAt) byline.append(element('time','wb-time',displayTime(turn.completedAt)));
-    assistant.append(byline);
-    if (turn.liveTextPartial && turn.status==='inProgress' && v.status==='active') assistant.append(element('p','wb-hint','仅显示接入后收到的实时内容。'));
-    if (turn.progress && turn.progress!==turn.assistantText) {
-      const progress=element('div','wb-progress');
-      progress.append(element('span','','进展'),element('div','',turn.progress)); assistant.append(progress);
+    if (turn.liveTextPartial && turn.status==='inProgress' && v.status==='active') byline.after(element('p','wb-hint','仅显示接入后收到的实时内容。'));
+    if (turn.status==='completed' && lastAnswer && !v.acknowledged.has(turn.id)) {
+      lastAnswer.dataset.turnId=turn.id; v.observer.observe(lastAnswer);
     }
-    if (turn.assistantText) {
-      const body=markdown(turn.assistantText); assistant.append(body);
-      if (turn.status==='completed' && turn.assistantText.trim() && !v.acknowledged.has(turn.id)) {
-        body.dataset.turnId=turn.id; v.observer.observe(body);
-      }
-    } else if (!turn.progress && !turn.error) {
+    if (waiting && !turn.error) {
       assistant.append(element('p','wb-hint',turn.status==='inProgress' && v.status==='active'?'正在等待 Codex 输出…':'本轮暂无文字回复。'));
     }
     if (turn.error) assistant.append(element('div','wb-turn-error',typeof turn.error==='string'?turn.error:turn.error.message));
-    node.append(assistant);
     return node;
   }
   function renderRounds(v,fresh,hasMore,before) {
@@ -611,6 +653,11 @@ export function mountWorkbench(root) {
     try {
       const data=await post('content',{...v.scope,beforeTurnId:id},controller.signal);
       if (v!==current || controller.signal.aborted || !v.gaps.has(id)) return;
+      const newer=new Set(v.order.slice(v.order.indexOf(id)));
+      if ((data.hasMore || data.turns.length) && data.turns.every(turn=>newer.has(turn.id))) {
+        note('content','未读到更早的记录，请重试或刷新对话。',true);
+        return;
+      }
       v.showingSnapshot=false;
       renderRounds(v,data.turns,data.hasMore,id); note('content',''); queueRead(v);
     } catch (e) { if (v===current && !controller.signal.aborted) note('content',messageOf(e),true); }
@@ -859,7 +906,7 @@ export function mountWorkbench(root) {
       if (current===v && input.value!==draft.text) input.value=draft.text;
       forceRecent();
     } catch (e) {
-      if (definitivelyRejected(e)) draft.retry=null;
+      if (definitivelyRejected(e)) { draft.retry=null; draft.unknown=false; }
       if (e.code==='outcome_unknown') draft.unknown=true;
       draft.error=e.status===404 && v.syncUntil>Date.now()?'新对话仍在同步，消息尚未发送。请稍后重试。':messageOf(e);
     } finally {

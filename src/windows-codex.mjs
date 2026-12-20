@@ -1,11 +1,64 @@
 import { execFile, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, win32 } from 'node:path';
 import { promisify } from 'node:util';
 import { CodexClient } from './codex.mjs';
 import { SharedControlClient } from './shared-codex.mjs';
 
 const run = promisify(execFile);
+
+class LocalControlClient extends SharedControlClient {
+  // Keep multi-step mutations on one server, including the gaps between RPCs.
+  // sendTurn, compactThread and setModel have their own in-flight maps.
+  writes = 0;
+
+  async write(method,args) {
+    this.writes++;
+    try { return await method.apply(this,args); }
+    finally { this.writes--; }
+  }
+
+  createProject(...args) { return this.write(super.createProject,args); }
+  createThread(...args) { return this.write(super.createThread,args); }
+  forkThread(...args) { return this.write(super.forkThread,args); }
+  steerTurn(...args) { return this.write(super.steerTurn,args); }
+  interruptTurn(...args) { return this.write(super.interruptTurn,args); }
+
+  // A separately started Desktop can bring up its own shared service after
+  // our initial daemon probe failed. Never replay the rejected submission.
+  onWriterConflict() {
+    const home = this.serverInfo?.codexHome;
+    if (!this.endpoint && this.serverInfo?.platformFamily === 'windows' &&
+        typeof home === 'string' && win32.isAbsolute(home)) {
+      this.conflictTransport = this.transport;
+    }
+  }
+
+  async open() {
+    const source = this.conflictTransport;
+    if (!source || source !== this.transport) {
+      this.conflictTransport = null;
+      return super.open();
+    }
+    const idle = () => !this.closed && source === this.transport && !this.endpoint && !this.writes &&
+      ![this.requests,this.turns,this.compactions,this.modelChanges,this.observers,
+        this.statusRequests,this.usageReads].some(map => map.size);
+    if (idle()) {
+      this.conflictTransport = null;
+      const home = this.serverInfo.codexHome;
+      try {
+        if (await this.hasControl() && idle()) {
+          await this.tryControlHandoff(info => idle() && info?.platformFamily === 'windows' &&
+            info.codexHome === home);
+        }
+      } catch { /* A failed secondary probe leaves the original connection usable. */ }
+      if (this.closed) throw new Error('该连接已关闭。');
+      // A write or observation can begin while the control socket is opening.
+      if (this.transport === source && !idle()) this.conflictTransport = source;
+    }
+    return super.open();
+  }
+}
 
 export function createLocalCodexClient({
   executable = process.env.CODEX_BIN || process.env.CODEX_APP_RUNTIME_CLI_PATH || 'codex',
@@ -14,7 +67,7 @@ export function createLocalCodexClient({
   spawnProcess = spawn, runCommand = run,
 } = {}) {
   if (endpoint) return new CodexClient({ executable, endpoint, tokenFile, spawnProcess });
-  return new SharedControlClient({
+  return new LocalControlClient({
     executable, spawnProcess,
     hasControl: async () => {
       try {

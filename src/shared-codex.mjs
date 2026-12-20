@@ -78,6 +78,39 @@ export class SharedControlClient extends CodexClient {
     }
   }
 
+  // Complete a second initialize handshake without replacing a working stdio
+  // connection. The caller must recheck idleness and the server identity at
+  // handoff. Only initialization frames are sent on the candidate connection.
+  async tryControlHandoff(accept) {
+    const bridge = await bridgeToControlSocket(this.startProxy);
+    if (this.closed) { bridge.close(); return; }
+    const candidate = new CodexClient({endpoint:bridge.endpoint,tokenFile:null});
+    const discard = () => { candidate.close(); bridge.close(); };
+    this.cancelHandoff = discard;
+    const timer = setTimeout(discard, 5000);
+    let adopted = false;
+    try {
+      await candidate.connect();
+      if (this.closed || !candidate.transport || !accept(candidate.serverInfo)) return;
+      // The WebSocket callbacks refer to the client that opened it. Forward
+      // later frames and disconnects to the owner of the request/turn maps.
+      candidate.frame = (transport,data) => this.frame(transport,data);
+      candidate.disconnect = (transport,error) => this.disconnect(transport,error);
+      super.disconnect(this.transport, new Error('已连接本机共享 Codex 服务。'));
+      this.bridge = bridge;
+      this.endpoint = bridge.endpoint;
+      this.ready = candidate.ready;
+      this.serverInfo = candidate.serverInfo;
+      this.transport = candidate.transport;
+      this.nextId = Math.max(this.nextId,candidate.nextId);
+      adopted = true;
+    } finally {
+      clearTimeout(timer);
+      this.cancelHandoff = null;
+      if (!adopted) discard();
+    }
+  }
+
   releaseBridge() {
     this.bridge?.close();
     this.bridge = null;
@@ -91,6 +124,7 @@ export class SharedControlClient extends CodexClient {
 
   close() {
     this.closed = true;
+    this.cancelHandoff?.();
     this.releaseBridge();
     super.close();
   }

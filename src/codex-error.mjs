@@ -17,3 +17,12 @@ export function codexErrorText(error) {
   const parts = [error?.message, error?.additionalDetails, error?.detail].map(publicText).filter(Boolean);
   return [...new Set(parts)].join('\n');
 }
+
+// One transport error can reject several pending RPCs. Mark only the
+// particular send whose native turn/start or turn/steer was never issued.
+export function turnNotSent(cause) {
+  if (cause?.turnNotSent) return cause;
+  return Object.assign(new Error(cause?.message || '无法连接 Codex。',{cause}),{
+    turnNotSent:true, code:cause?.code, status:cause?.status, publicMessage:cause?.publicMessage,
+  });
+}

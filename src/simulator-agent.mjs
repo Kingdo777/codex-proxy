@@ -33,7 +33,7 @@ function publicTurn(turn) {
   const draft = turn.status === 'inProgress' ? turn.liveText : '';
   const error = codexErrorText(turn.errorMessage || turn.error);
   return {id:turn.id, status:turn.status, userText:turn.userText || '', assistantText:draft || turn.assistantText || '',
-    ...(draft && turn.liveTextPartial && {liveTextPartial:true}), ...(turn.progress && {progress:turn.progress}),
+    ...(turn.layout && {layout:turn.layout}), ...(turn.liveTextPartial && {liveTextPartial:true}), ...(turn.progress && {progress:turn.progress}),
     ...(error && {error}), ...(Number.isFinite(turn.completedAt) && {completedAt:turn.completedAt})};
 }
 
@@ -200,6 +200,7 @@ export function createSimulatorAgent({codex, store}) {
     }
     const limit=command==='content' ? (compactHistory ? pluginPageSize : pageSize) : 1;
     const snapshot = await client.getThread(thread.id, {limit,
+      ...(command==='content' && {workbench:true}),
       ...(args.beforeTurnId && {beforeTurnId:args.beforeTurnId}), observe:command === 'content' && !args.beforeTurnId,
       includeContextUsage:command === 'context' || command === 'models'});
     if (snapshot.id !== thread.id) throw missingThread();
@@ -286,6 +287,16 @@ export function createSimulatorAgent({codex, store}) {
       cancelRequests.add(stopped.reject);
       try { return await Promise.race([operate(command,args, () => {issued = true;},compactHistory), stopped.promise]); }
       catch (error) {
+        // A native send may still be connecting, resuming or verifying an
+        // active turn. Only an explicit negative acknowledgement permits
+        // retry. A timeout after turn/start or turn/steer remains uncertain.
+        if (command==='send' && (error.turnNotSent || error.writerConflict)) {
+          issued=false;
+          const detail=codexErrorText(error.publicMessage || error.message) || '无法恢复所选 Codex 对话。';
+          const status=[400,404,409,501].includes(error.status) ? error.status :
+            error.code===-32601 ? 501 : error.code===-32602 ? 400 : error.code===-32600 ? 409 : 503;
+          throw fail(status,'消息未发送。'+detail);
+        }
         if ([400,404,409,501,503].includes(error.status)) throw error;
         if (error.code === -32601 || (error.code === -32600 && /^Invalid request: unknown variant/.test(error.message))) {
           throw fail(501, '此 Codex 服务不支持该操作。');

@@ -109,6 +109,8 @@ body.wb-page { height: 100vh; height: 100dvh; display: flex; flex-direction: col
 .wb-turn { max-width: 850px; margin: 0 auto; padding: 15px 0 18px; }
 .wb-turn + .wb-turn { border-top: 1px solid #e6ebe3; }
 .wb-user { width: fit-content; max-width: 92%; margin-left: auto; margin-bottom: 18px; padding: 8px 13px; background: #edf4e9; border: 1px solid #dce9d7; border-radius: 10px 10px 3px; }
+.wb-answer + .wb-user { margin-top: 18px; }
+.wb-user + .wb-user { margin-top: -10px; }
 .wb-user-text, .wb-progress > div, .wb-turn-error { white-space: pre-wrap; overflow-wrap: anywhere; }
 .wb-user-text, .wb-markdown { font-size: 14px; line-height: 1.72; }
 .wb-author { margin: 0; font-size: 12px; font-weight: 650; color: #435c49; }

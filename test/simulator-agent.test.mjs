@@ -208,6 +208,66 @@ test('external workbench only fetches three native turns at a time and reuses hi
   assert.equal((await f.run('content',target)).turns.length,20,'local history keeps its original pagination');
 });
 
+test('a local Desktop turn keeps interleaved questions, user replies and answers across the plugin and incremental refresh',async t=>{
+  const f=fixture(t), {turns,api}=f.local, replies=[];
+  const scope={...target,connectionId:'local'};
+  const peer=createTransportPeer(f.agent);
+  const client=await createTransportBackend(({onMessage})=>({async send(request){
+    const reply=await peer(request);
+    replies.push(decodeTransportMessage(reply).data);
+    onMessage(reply);
+  }}));
+  t.after(()=>client.dispose());
+  const user=text=>({type:'userMessage',content:[{type:'text',text}]});
+  const reply=answers=>user('<send_user_message_question_reply>\n'+JSON.stringify(answers.map(answer=>({
+    questionItemId:'private-question-id',question:'do not repeat the question',answer,
+  })))+'\n</send_user_message_question_reply>');
+  const agent=(id,text,other={})=>({type:'agentMessage',phase:'final_answer',id,text,...other});
+  const turn=turns.at(-1);
+  turn.status='inProgress';
+  delete turn.completedAt;
+  const prompt='choose 🙂',long='distinct saved reply '+('a'.repeat(1300));
+  turn.items=[user(prompt),agent('p','检查',{phase:'commentary'}),agent('first','第一问？',{delivery:'async'}),
+    reply(['继续']),agent('msg',long),agent('second','还有两问',{delivery:'async'}),reply(['甲','乙']),
+    {type:'commandExecution',aggregatedOutput:'private-tool-output'},{type:'reasoning',content:['private-reasoning']}];
+  api.liveOutput.set('shared',{turnId:turn.id,items:new Map([
+    ['first',{text:'第一问？',completed:true}],['more',{text:'stream',partial:true}],
+  ])});
+  const first=(await client.content(scope)).turns.at(-1);
+  assert.equal(first.userText,prompt+'\n\n继续\n\n1. 甲\n2. 乙');
+  assert.equal(first.progress,'检查\n\n第一问？\n\n还有两问');
+  assert.equal(first.assistantText,long+'\n\nstream');
+  assert.equal(first.liveTextPartial,true);
+  assert.deepEqual(first.layout,[['u',prompt.length],['p',2],['q',4],['u',2],['a',long.length],['q',4],['u',9],['a',6]]);
+  assert.doesNotMatch(JSON.stringify(first),/private-|do not repeat/);
+  assert.equal(JSON.stringify(first).split(long).length,2,'each body appears only once');
+  turn.items.push(agent('more','stream finished'));
+  turn.status='completed';turn.completedAt=1760000010;
+  const last=(await client.content(scope)).turns.at(-1);
+  assert.deepEqual(last.layout,[...first.layout.slice(0,-1),['a',15]]);
+  assert.equal(last.assistantText,long+'\n\nstream finished');
+  assert.ok(!JSON.stringify(replies.at(-1)).includes(long));
+  assert.equal(last.liveTextPartial,undefined);
+  assert.deepEqual(await client.read({...scope,turnId:turn.id}),{acknowledged:true});
+  assert.equal((await api.getThread('shared',{limit:1,observe:false})).turns[0].assistantText,'stream finished');
+  assert.equal((await client.content(scope)).turns.at(-1).id,turn.id);
+  assert.deepEqual(Object.keys(replies.at(-1)).sort(),['h','id']);
+});
+
+test('a legacy local question alone is not a final answer or a readable receipt and literal text stays intact',async t=>{
+  const f=fixture(t), scope={...target,connectionId:'local'};
+  f.local.thread.legacy=true;
+  const turn=f.local.turns.at(-1);
+  const literal='<send_user_message_question_reply>not json</send_user_message_question_reply>';
+  turn.items=[{type:'userMessage',content:[{type:'text',text:literal}]},
+    {type:'agentMessage',delivery:'async',phase:'final_answer',text:'confirm?'}];
+  const latest=(await f.run('content',scope)).turns.at(-1);
+  assert.equal(latest.assistantText,'');
+  assert.equal(latest.userText,literal);
+  assert.deepEqual(latest.layout,[['u',literal.length],['q',8]]);
+  await assert.rejects(f.run('read',{...scope,turnId:turn.id}),{status:409});
+});
+
 test('expired native cursors recover using the last displayed turn ID', async t => {
   const f = fixture(t), client = f.remote.api;
   const first = await f.run('content',target);
@@ -469,6 +529,63 @@ test('project creation of a chat shares the send request namespace; abandoned re
   f.reopen();
   await assert.rejects(f.run('createThread',{...args,requestId:'interrupted'}),{status:409,code:'outcome_unknown'});
   wait.resolve({id:'late',title:'Late',status:'idle'});
+});
+
+test('native writer conflict, resume disconnection and compression all precede submission; lost start remains uncertain',async t=>{
+  const f=fixture(t), {api}=f.local, calls=[];
+  const args={...target,connectionId:'local',text:'continue',requestId:'locked'};
+  const peer=createTransportPeer(f.agent);
+  const client=await createTransportBackend(({onMessage})=>({async send(request){onMessage(await peer(request));}}));
+  t.after(()=>client.dispose());
+  api.connect=async()=>{};
+  let mode='locked',conflicts=0;
+  api.onWriterConflict=()=>conflicts++;
+  api.transport={write(line){
+    const {id,method}=JSON.parse(line);
+    calls.push(method);
+    if (method==='thread/resume' && mode==='locked') return api.receive({id,error:{code:-32600,message:'thread xyz already has an active writer'}});
+    if (method==='thread/resume' && mode==='offline') return api.receive({id,error:{code:-32000,message:'offline token=secret'}});
+    if (method==='turn/start' && mode==='lost') {
+      api.disconnect(api.transport,new Error('lost start acknowledgement'));return;
+    }
+    const result=method==='turn/start'?{turn:{id:'accepted',status:'completed'}}:{thread:{id:'shared',status:{type:'idle'}}};
+    api.receive({id,result});
+  },close(){}};
+  await assert.rejects(client.send(args),e=>e.status===409 && !e.code && /消息未发送.*占用/.test(e.message));
+  assert.equal(conflicts,1);
+  await assert.rejects(client.send(args),{message:/占用/});
+  assert.equal(calls.length,1);
+  api.compactions.set('shared',{});
+  await assert.rejects(client.send({...args,requestId:'compacting'}),{status:409,message:/消息未发送.*压缩/});
+  api.compactions.clear();
+  mode='offline';
+  const retry={...args,requestId:'retry'};
+  await assert.rejects(client.send(retry),e=>e.status===503 && /消息未发送.*offline/.test(e.message) && !e.message.includes('secret'));
+  assert.equal(calls.includes('turn/start'),false);
+  mode='ready';
+  assert.equal((await client.send(retry)).turnId,'accepted');
+  await new Promise(resolve=>setImmediate(resolve));
+  mode='lost';
+  for (let i=0;i<2;i++) await assert.rejects(client.send({...args,requestId:'lost'}),{status:409,code:'outcome_unknown'});
+  assert.equal(calls.filter(x=>x==='turn/start').length,2);
+});
+
+test('local steering distinguishes failure to inspect the current turn from loss after turn/steer',async t=>{
+  const f=fixture(t), {thread,turns,api}=f.local;
+  thread.status='active';
+  const turn=turns.at(-1);
+  turn.status='inProgress';
+  const args={...target,connectionId:'local',text:'continue',expectedTurnId:turn.id,requestId:'steer-connection'};
+  let writes=0;
+  const lost=new Error('connection closed');
+  api.connect=async()=>{throw lost;};
+  api.rpc=async method=>{assert.equal(method,'turn/steer');writes++;throw lost;};
+  await assert.rejects(f.run('send',args),{status:503,message:/消息未发送/});
+  assert.equal(writes,0);
+  assert.equal(lost.turnNotSent,undefined,'a common transport failure must not mark other submissions as safe');
+  api.connect=async()=>{};
+  for(let i=0;i<2;i++) await assert.rejects(f.run('send',args),{status:409,code:'outcome_unknown'});
+  assert.equal(writes,1,'neither a lost response nor a repeated request may append a second time');
 });
 
 test('a send receipt recorded before skills and model arguments were introduced is replayed without a second write', async t => {

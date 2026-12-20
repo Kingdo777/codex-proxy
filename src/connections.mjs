@@ -4,6 +4,7 @@ import { homedir } from 'node:os';
 import { join, posix, win32 } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { SharedControlClient } from './shared-codex.mjs';
+import { turnNotSent } from './codex-error.mjs';
 import { createLocalCodexClient } from './windows-codex.mjs';
 import { socketProbe, sshDestination, sshRunner, validateNamedSshConnection, validateSshTarget } from './ssh.mjs';
 
@@ -517,20 +518,24 @@ export class CodexConnections {
       getThread: async (...args) => { const [thread]=savedMemberships([track(await client.getThread(...args))]); guard(thread.cwd); return thread; },
       hasActiveTurn: threadId => starting.has(threadId) || Boolean(client.hasActiveTurn?.(threadId)),
       sendTurn: async (threadId,...args) => {
-        if (primaryWindows && !cwdByThread.has(threadId)) {
-          if (starting.has(threadId)) throw new Error('这个对话正在开始上一轮请求。');
-          const checking=client.getThread(threadId,{limit:1,includeContextUsage:false}).then(thread=>{track(thread);guard(thread.cwd);});
-          starting.set(threadId,checking);
-          try { await checking; } finally { starting.delete(threadId); }
-        }
-        guard(cwdByThread.get(threadId));
+        try {
+          if (primaryWindows && !cwdByThread.has(threadId)) {
+            if (starting.has(threadId)) throw Object.assign(new Error('这个对话正在开始上一轮请求。'),{status:409});
+            const checking=client.getThread(threadId,{limit:1,includeContextUsage:false}).then(thread=>{track(thread);guard(thread.cwd);});
+            starting.set(threadId,checking);
+            try { await checking; } finally { starting.delete(threadId); }
+          }
+          guard(cwdByThread.get(threadId));
+        } catch (error) { throw turnNotSent(error); }
         try { return await client.sendTurn(threadId,...args); }
         finally { releaseRetired(); }
       },
       steerTurn: async (threadId,...args) => {
-        if (starting.has(threadId)) await starting.get(threadId);
-        if (primaryWindows && !cwdByThread.has(threadId)) track(await client.getThread(threadId,{limit:1,includeContextUsage:false}));
-        guard(cwdByThread.get(threadId));
+        try {
+          if (starting.has(threadId)) await starting.get(threadId);
+          if (primaryWindows && !cwdByThread.has(threadId)) track(await client.getThread(threadId,{limit:1,includeContextUsage:false}));
+          guard(cwdByThread.get(threadId));
+        } catch (error) { throw turnNotSent(error); }
         return client.steerTurn(threadId,...args);
       },
       interruptTurn: async (threadId,expectedTurnId) => {
