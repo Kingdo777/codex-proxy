@@ -86,6 +86,81 @@ async function openBrowser(t) {
   return {command,evalJs,tabId:target.id,resize:(width,height)=>command('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:false})};
 }
 
+for (const slowQuery of [false,true]) test('Edge removes deleted hosts and cached conversations, retaining drafts (slowQuery='+slowQuery+')',
+  {skip:!existsSync(edge),timeout:60000},async t=>{
+  const late=Promise.withResolvers(),readded=Promise.withResolvers(),calls=[];
+  let phase='online';
+  const rows=['local','remote'].map(connectionId=>({id:'same',title:'同名对话',status:'idle',connectionId,
+    projectId:'outside',projectName:'最近项目',connectionName:connectionId}));
+  const server=createServer(async(req,res)=>{
+    const path=new URL(req.url,'http://localhost').pathname;
+    if (!path.startsWith('/api/workbench/')) {
+      const name=path==='/workbench'?'index.html':path.slice(1);
+      if (!assets.has(name)) {res.writeHead(404).end();return;}
+      const type=name.endsWith('.js')?'text/javascript':name.endsWith('.css')?'text/css':'text/html';
+      res.writeHead(200,{'Content-Type':type+'; charset=utf-8'}).end(await readFile(new URL('../public/'+name,import.meta.url)));
+      return;
+    }
+    const op=path.split('/').at(-1),call={op,phase};calls.push(call);
+    const reply=(data,status=200)=>snapshotReply(req,res,call,'fixture',op,status,data);
+    if (op==='backends') reply({active:'fixture',backends:[{id:'fixture',source:'installed',slowQuery}]});
+    else if (op==='projects') {
+      if (!slowQuery && phase==='back') await readded.promise;
+      const hosts=[{id:'local',kind:'local',name:'本机',projects:[]}];
+      if (phase!=='removed') hosts.push({id:'remote',kind:'ssh',name:'构建机',projects:[{id:'p',name:'远程项目'}],
+        pending:phase==='pending',error:phase==='offline'?'暂时不可达':null});
+      reply({hosts});
+    } else if (op==='recent') {
+      // Simulate an old reply arriving after projects has already confirmed deletion.
+      if (phase==='removed') await late.promise;
+      reply({threads:rows,unavailableHosts:call.phase==='removed'?[{id:'remote',name:'已删主机'}]:[]});
+      if (phase==='back') readded.resolve();
+    } else if (op==='content') reply({thread:rows[1],hasMore:false,turns:[
+      {id:'one',status:'interrupted',userText:'核实',assistantText:phase==='back'?'新正文':'旧正文'}]});
+    else if (op==='read') reply({acknowledged:true});
+    else reply({error:'未实现'},501);
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(async()=>{late.resolve();readded.resolve();server.closeAllConnections();await new Promise(resolve=>server.close(resolve));});
+  const {command,evalJs,resize}=await openBrowser(t);
+  const $=s=>'document.querySelector('+JSON.stringify(s)+')';
+  const wait=s=>until(()=>evalJs(s),s),click=s=>evalJs($(s)+'.click()');
+  const refresh=async()=>{await click('#wb-refresh');await wait('!'+$('#wb-refresh')+'.disabled');};
+  const remote='[data-wb-recent*=remote]',host='[data-wb-host=remote]';
+  await resize(1280,820);await command('Page.navigate',{url:'http://127.0.0.1:'+server.address().port+'/workbench'});
+  await command('Page.bringToFront');
+  await wait('!!'+$(remote)+' && !!'+$(host));
+  await click(remote);
+  if (slowQuery) await click('#wb-update-thread');
+  await wait($('#wb-transcript')+'.textContent.includes("旧正文")');
+  await evalJs('(()=>{const input='+$('#wb-input')+';input.value="未发草稿";input.dispatchEvent(new Event("input",{bubbles:true}));})()');
+  for (phase of ['pending','offline']) {
+    await refresh();
+    assert.ok(await evalJs('!!'+$(remote)+' && !!'+$(host)));
+    assert.equal(await evalJs($('#wb-input')+'.value'),'未发草稿');
+  }
+  if (slowQuery) await click('#wb-recent summary');
+  phase='removed';await click('#wb-refresh');
+  await wait('!'+$(host)+' && !'+$(remote)+' && '+$('.wb-layout')+'.dataset.step==="tree"');
+  assert.equal(await evalJs($('#wb-transcript')+'.textContent'),'');
+  assert.equal(await evalJs($('#wb-chat-location')+'.textContent'),'');
+  late.resolve();await wait('!'+$('#wb-refresh')+'.disabled');
+  if (slowQuery) await click('#wb-recent summary');
+  assert.equal(calls.some(call=>call.phase==='removed' && call.op==='recent'),!slowQuery);
+  assert.ok(await evalJs('!!'+$('[data-wb-recent*=local]')+' && !'+$(remote)));
+  assert.doesNotMatch(await evalJs($('#wb-recent-note')+'.textContent'),/已删主机/);
+  phase='back';await refresh();
+  assert.equal(calls.find(call=>call.phase==='back' && call.op==='recent').revision,undefined);
+  await click(remote);
+  assert.equal(await evalJs($('#wb-input')+'.value'),'未发草稿');
+  if (slowQuery) {
+    assert.doesNotMatch(await evalJs($('#wb-transcript')+'.textContent'),/旧正文/);
+    await click('#wb-update-thread');
+  }
+  await wait($('#wb-transcript')+'.textContent.includes("新正文")');
+  assert.equal(calls.find(call=>call.phase==='back' && call.op==='content').revision,undefined);
+});
+
 test('a reported transport fault pauses background queries and read receipts until an explicit successful refresh in Edge',
   {skip:!existsSync(edge),timeout:60000},async t=>{
   const firstProject=Promise.withResolvers(), readGate=Promise.withResolvers(), calls=[];

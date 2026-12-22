@@ -590,6 +590,20 @@ test('remote menus discover new hosts and never send old selections or prompts t
   assert.deepEqual(f.remote.writes, []);
 });
 
+test('a saved recent menu drops a deleted host before reusing its number',async ()=>{
+  const f=fixture();
+  f.remote.threads[0].updatedAt=24;
+  assert.match(await f.send('1'), /`1` \| 远程任务/);
+  f.connections.splice(1);
+  const updated=await f.send('1');
+  assert.match(updated,/远程连接已移除.*最近对话列表已更新/);
+  assert.match(updated,/`1` \| 本地任务/);
+  assert.doesNotMatch(updated,/开发机|远程任务/);
+  assert.equal(f.sessions.get('test').stack.at(-1).screen,'recent');
+  assert.deepEqual(f.local.writes,[]);
+  assert.deepEqual(f.remote.writes,[]);
+});
+
 test('recent chat menus stop at fifteen and obsolete saved numbers refresh without opening a different chat',async () => {
   const f=fixture();
   f.remote.threads.length=0;

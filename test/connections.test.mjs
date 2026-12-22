@@ -10,6 +10,8 @@ import { CodexConnections } from '../src/connections.mjs';
 import { validateSshTarget } from '../src/ssh.mjs';
 import { Store } from '../src/store.mjs';
 import { createLocalCodexClient } from '../src/windows-codex.mjs';
+import { createSimulatorAgent } from '../src/simulator-agent.mjs';
+import { createTransportBackend, createTransportPeer } from '../src/workbench/transport.mjs';
 
 test('local clients retry initialization on stdio if a detected shared service stops before the handshake', async t => {
   const calls = [];
@@ -721,13 +723,14 @@ test('live Desktop SQLite updates add, retarget and remove SSH hosts without exp
 test('Desktop SSH registrations and opaque disconnected device projects keep their host identity', async t => {
   const files=fixture(t), calls=[], native=[], local=stub('Windows');
   const sshId='remote-control:has-ssh', deviceId='remote-control:opaque';
-  const desktopStateFile=files.write('desktop.json',{
+  const state={
     'codex-managed-remote-connections':[{hostId:sshId,displayName:'SSH Lab',sshAlias:'lab'}],
     'remote-projects':[
       {hostId:sshId,remotePath:'/work/project',label:'SSH project'},
       {hostId:deviceId,remotePath:'/work/project',label:'Device project'},
     ],
-  });
+  };
+  const desktopStateFile=files.write('desktop.json',state);
   const linux=linuxProcess(calls,native);
   const router=new CodexConnections({platform:'linux',localClient:local,desktopStateFile,spawnProcess:(exe,args)=>{
     assert.equal(exe,'ssh');
@@ -748,6 +751,11 @@ test('Desktop SSH registrations and opaque disconnected device projects keep the
     await ssh.createThread({projectId:project.id});
     assert.equal(calls.find(x=>x.method==='thread/start').params.cwd,'/work/project');
     assert.deepEqual(await router.forConnection('local').listProjects(),[]);
+    state['codex-managed-remote-connections']=[];
+    files.write('desktop.json',state);
+    assert.deepEqual(router.listConnections().map(h=>h.id),['local',deviceId]);
+    assert.deepEqual(router.registeredProjects(sshId),[]);
+    assert.throws(()=>router.forConnection(sshId),/找不到/);
     files.write('desktop.json',{'remote-projects':[]});
     assert.deepEqual(router.registeredProjects(deviceId),[]);
     assert.throws(()=>router.forConnection(sshId),/找不到/);
@@ -811,7 +819,99 @@ test('short host locations keep explicit Desktop names verbatim and otherwise us
   } finally {await router.close();}
 });
 
+test('workbench transport refresh drops a deleted SSH host from both cached lists and refuses the old route',async t=>{
+  const files=fixture(t), store=new Store(files.dir), local=stub('local');
+  local.listRecentThreads=async()=>({threads:[],nextCursor:null});
+  const connectionId='managed-id', key='codex-managed-remote-connections';
+  const data={
+    [key]:[{hostId:connectionId,source:'codex-managed',hostname:'dev@lab',displayName:'Lab'}],
+    'remote-projects':[{hostId:connectionId,remotePath:'/work',label:'Work'}],
+  };
+  const codex=new CodexConnections({store,localClient:local,desktopStateFile:files.write('desktop.json',data),
+    spawnProcess:()=>assert.fail('Unexpected SSH process')});
+  const remote=codex.forConnection(connectionId);
+  const thread={id:'thread',cwd:'/work',title:'Remote task',updatedAt:20};
+  remote.projectCatalog=async()=>({projects:codex.registeredProjects(connectionId),authoritative:true});
+  remote.listThreads=async()=>[thread];
+  remote.listRecentThreads=async()=>({threads:[thread],nextCursor:null});
+  const agent=createSimulatorAgent({codex,store}), peer=createTransportPeer(agent);
+  const client=await createTransportBackend(({onMessage})=>({async send(request){onMessage(await peer(request));}}));
+  try {
+    const {hosts}=await client.projects();
+    assert.deepEqual(hosts.map(h=>h.id),['local',connectionId]);
+    const [recent]=(await client.recent()).threads;
+    assert.equal(recent.connectionId,connectionId);
+    const route={connectionId,projectId:hosts[1].projects[0].id,threadId:recent.id};
+    assert.equal((await client.threads({connectionId,projectId:route.projectId})).threads[0].id,thread.id);
+    data[key]=[];
+    files.write('desktop.json',data);
+    assert.deepEqual((await client.projects({refresh:true})).hosts.map(h=>h.id),['local']);
+    assert.deepEqual(await client.recent({refresh:true}),{threads:[],pending:false,unavailableHosts:[]});
+    await assert.rejects(client.content(route),{status:404});
+    assert.deepEqual(local.calls,[]);
+  } finally {await client.dispose();agent.dispose();await codex.close();store.close();}
+});
+
 for (const format of ['SQLite','JSON']) {
+  function desktopFixture(files, data) {
+    const desktopStateFile=files.write('desktop.json',{});
+    const db=format==='SQLite'?new DatabaseSync(join(files.dir,'desktop.sqlite')):null;
+    if (db) db.exec('CREATE TABLE settings(scope TEXT,key TEXT,value TEXT,PRIMARY KEY(scope,key))');
+    const write=()=>{
+      if (!db) return files.write('desktop.json',data);
+      db.exec('DELETE FROM settings');
+      const insert=db.prepare("INSERT INTO settings VALUES('global',?,?)");
+      for (const [key,value] of Object.entries(data)) insert.run(key,JSON.stringify(value));
+    };
+    write();
+    return {desktopStateFile,db,write};
+  }
+
+  test(format+' removes deleted Desktop SSH hosts despite old projects and auto-connect flags, including after restart', async t=>{
+    const files=fixture(t), store=new Store(files.dir);
+    const key='codex-managed-remote-connections', wsl='remote-wsl:Ubuntu';
+    const manual={hostId:'managed-lab',source:'codex-managed',hostname:'dev@lab',sshPort:2222,displayName:'Lab'};
+    const alias={hostId:'remote-ssh-discovered:build',source:'discovered',alias:'build'};
+    const data={
+      [key]:[manual,alias],
+      'remote-projects':[manual.hostId,alias.hostId,wsl].map(hostId=>({hostId,remotePath:'/work',label:'Work'})),
+      'remote-connection-auto-connect-by-host-id':{[manual.hostId]:true,[alias.hostId]:true},
+    };
+    const {desktopStateFile,db,write}=desktopFixture(files,data);
+    const start=()=>new CodexConnections({store,desktopStateFile,platform:'win32',localClient:stub('local'),
+      spawnProcess:()=>assert.fail('Listing registrations must not open a connection')});
+    let router=start();
+    try {
+      const independent=router.addConnection({name:'独立主机',target:'independent'});
+      const check=(...ids)=>assert.deepEqual(new Set(router.listConnections({includeAliases:true}).map(h=>h.id)),
+        new Set(['local',wsl,independent.id,...ids]));
+      check(manual.hostId,alias.hostId);
+      const old=router.forConnection(manual.hostId);
+      assert.equal(router.registeredProjects(manual.hostId)[0].name,'Work');
+      data[key]=[alias]; write();
+      check(alias.hostId);
+      assert.deepEqual(router.registeredProjects(manual.hostId),[]);
+      assert.throws(()=>router.forConnection(manual.hostId),/找不到/);
+      await assert.rejects(old.listProjects(),/移除或改变/);
+
+      data[key]=[]; write();
+      check();
+      await router.close(); router=start();
+      check();
+      delete data[key];
+      data[db?'electron-account-remote-preference:remote-project-connection-backfill-completed:test':
+        'remote-project-connection-backfill-completed']=true;
+      write();
+      await router.close(); router=start();
+      check();
+      assert.throws(()=>router.forConnection(alias.hostId),/找不到/);
+      data[key]=[{...manual,displayName:'Restored'}]; write();
+      check(manual.hostId);
+      assert.equal(router.listConnections().find(h=>h.id===manual.hostId).name,'Restored');
+      assert.equal(router.registeredProjects(manual.hostId)[0].name,'Work');
+    } finally {await router.close();db?.close();store.close();}
+  });
+
   test(format+' recognizes enabled Codex auto-connect hosts before their first project', async t=>{
     const files=fixture(t), hostKey='remote-connection-auto-connect-by-host-id';
     const ssh='remote-ssh-discovered:dev%40lab', wsl='remote-wsl:Dev%20Ubuntu';
@@ -825,15 +925,7 @@ for (const format of ['SQLite','JSON']) {
         'remote-ssh-discovered:%zz':true,'remote-wsl:bad%5Cpath':true},
       'remote-connection-analytics-id-by-host-id':{'remote-wsl:stale':'old'},
     };
-    const desktopStateFile=files.write('desktop.json',format==='JSON'?data:{});
-    const db=format==='SQLite'?new DatabaseSync(join(files.dir,'desktop.sqlite')):null;
-    if (db) db.exec('CREATE TABLE settings(scope TEXT,key TEXT,value TEXT,PRIMARY KEY(scope,key))');
-    const write=()=>{
-      if (db) for (const [key,value] of Object.entries(data)) {
-        db.prepare("INSERT OR REPLACE INTO settings VALUES('global',?,?)").run(key,JSON.stringify(value));
-      } else files.write('desktop.json',data);
-    };
-    write();
+    const {desktopStateFile,db,write}=desktopFixture(files,data);
     const router=new CodexConnections({desktopStateFile,platform:'win32',localClient:stub('local'),
       spawnProcess:()=>assert.fail('Listing registrations connected to an SSH or WSL host')});
     try {

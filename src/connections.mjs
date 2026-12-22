@@ -13,6 +13,9 @@ const discoveredSshPrefix = 'remote-ssh-discovered:';
 const desktopProjectPrefix = 'desktop-wsl-root:';
 const remoteProjectPrefix = 'desktop-remote-root:';
 const namedSshPrefix = 'workbench-ssh:';
+const managedConnections = 'codex-managed-remote-connections';
+const projectBackfill = 'remote-project-connection-backfill-completed';
+const accountBackfill = 'electron-account-remote-preference:' + projectBackfill + ':';
 
 // Compare only the OpenSSH options that we actually pass to the child.
 // Different aliases can resolve through different Match/ProxyJump/IdentityFile rules.
@@ -52,8 +55,8 @@ function desktopSettings(file, sqlite) {
   if (sqlite) {
     const db = new DatabaseSync(sqlite, { readOnly: true });
     try {
-      const rows = db.prepare("SELECT key,value FROM settings WHERE scope='global' AND key IN (?,?,?)")
-        .all('remote-projects', 'codex-managed-remote-connections', 'remote-connection-auto-connect-by-host-id');
+      const rows = db.prepare("SELECT key,value FROM settings WHERE scope='global' AND (key IN (?,?,?,?) OR key GLOB ?)")
+        .all('remote-projects', managedConnections, 'remote-connection-auto-connect-by-host-id', projectBackfill, accountBackfill+'*');
       return Object.fromEntries(rows.map(row => [row.key, JSON.parse(row.value)]));
     } finally { db.close(); }
   }
@@ -62,6 +65,21 @@ function desktopSettings(file, sqlite) {
     if (error.code === 'ENOENT') return {};
     throw error;
   }
+}
+
+// Desktop used to discover SSH aliases from project paths. After migration
+// only saved SSH connections are current. Project and auto-connect rows can
+// outlive deletion. An empty saved list is an explicit list, too.
+function hasSshRegistry(data) {
+  if (!data) return false;
+  if (data[projectBackfill] === true ||
+      Object.keys(data).some(key => key.startsWith(accountBackfill) && data[key] === true)) return true;
+  const saved = data[managedConnections];
+  if (saved === undefined) return false;
+  // Pre-migration builds could keep manual hostname entries and discovered
+  // aliases separately. Only those legacy entries lack both source and alias.
+  return !Array.isArray(saved) || !saved.length || saved.some(row => row?.source || row?.alias ||
+    row?.sshAlias || (typeof row?.hostId === 'string' && row.hostId.startsWith(discoveredSshPrefix)));
 }
 
 class LinuxClient extends SharedControlClient {
@@ -116,6 +134,7 @@ export class CodexConnections {
     this.desktopStateFile = desktopStateFile;
     this.desktopSqlite = desktopStateFile && desktopStateFile.replace(/\.json$/i, '') + '.sqlite';
     this.desktopProjects = new Map();
+    this.managedDeviceIds = new Set();
     this.draining = new Set();
     this.nextRevision = 0;
     this.platform = platform;
@@ -177,8 +196,16 @@ export class CodexConnections {
     const projects = new Map();
     const liveIds = new Set();
     const hostById = new Map();
-    for (const row of Array.isArray(data?.['codex-managed-remote-connections']) ? data['codex-managed-remote-connections'] : []) {
-      if (typeof row?.hostId === 'string') hostById.set(row.hostId, row);
+    this.usingSshRegistry ||= hasSshRegistry(data);
+    const autoConnect = data?.['remote-connection-auto-connect-by-host-id'];
+    const legacyAlias = id => !this.usingSshRegistry && id.startsWith(discoveredSshPrefix) &&
+      (typeof autoConnect?.[id] === 'boolean' || (data?.[managedConnections] === undefined && autoConnect === undefined));
+    for (const row of Array.isArray(data?.[managedConnections]) ? data[managedConnections] : []) {
+      if (typeof row?.hostId !== 'string') continue;
+      hostById.set(row.hostId, row);
+      // Legacy SSH registrations could share the device ID namespace. Once
+      // identified, never downgrade them to project-only device placeholders.
+      if (row.hostId.startsWith('remote-control:')) this.managedDeviceIds.add(row.hostId);
     }
     const desktopHost = (id, autoOnly = false) => {
       if (typeof id !== 'string' || !id.trim() || /[\x00-\x1f]/.test(id) || id === 'local' || id.startsWith(namedSshPrefix)) return null;
@@ -215,12 +242,18 @@ export class CodexConnections {
       }
     };
     for (const id of hostById.keys()) desktopHost(id);
-    for (const [id, enabled] of Object.entries(data?.['remote-connection-auto-connect-by-host-id'] || {})) {
-      if (enabled === true && (id.startsWith(wslPrefix) || id.startsWith(discoveredSshPrefix))) desktopHost(id, true);
+    for (const [id, enabled] of Object.entries(autoConnect ?? {})) {
+      if (enabled === true && (id.startsWith(wslPrefix) || legacyAlias(id))) desktopHost(id, true);
     }
     for (const row of Array.isArray(data?.['remote-projects']) ? data['remote-projects'] : []) {
-      const host = desktopHost(row?.hostId);
-      if (host && typeof row.remotePath === 'string' && posix.isAbsolute(row.remotePath)) {
+      const id = row?.hostId;
+      if (typeof id !== 'string' || typeof row.remotePath !== 'string' || !posix.isAbsolute(row.remotePath)) continue;
+      // WSL and device registrations are separate from the SSH catalogue.
+      // Never turn an orphaned SSH project into a new host or a placeholder.
+      const device = id.startsWith('remote-control:') && !this.managedDeviceIds.has(id);
+      if (!liveIds.has(id) && !id.startsWith(wslPrefix) && !device && !legacyAlias(id)) continue;
+      const host = liveIds.has(id) ? this.entries.get(id) : desktopHost(id);
+      if (host) {
         const path = posix.normalize(row.remotePath);
         if (!projects.has(host.id)) projects.set(host.id, new Map());
         projects.get(host.id).set(path, {

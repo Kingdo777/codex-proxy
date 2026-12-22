@@ -147,7 +147,7 @@ export function mountWorkbench(root) {
     }
     return data;
   }
-  let hosts=[], appliedHosts, current=null, projectsVersion='', catalogError=false, manual=false, intent=0;
+  let hosts=[], appliedHosts, catalogHostIds, current=null, projectsVersion='', catalogError=false, manual=false, intent=0;
   let recentRows=[], recentPending=false, recentUnsupported=false, recentSettled=false;
   const unavailableRecent=new Map();
   const hostOpen=new Map(), projectOpen=new Set(), branches=new Map();
@@ -174,13 +174,14 @@ export function mountWorkbench(root) {
   const picker=skillPicker({input,popup:find('#wb-skills'),current:()=>current,post,signal:life.signal,commit:acceptInput});
   const actions=workbenchActions({root,post,signal:life.signal,manualQueries:()=>slowQuery,current:()=>current,hosts:()=>hosts,hostLabel,storageKey,getSaved,save,
     onProject(id,item){
-      if (!item?.id) return;
+      if (!item?.id || !hosts.some(host=>host.id===id)) return;
       hostOpen.set(id,true); projectOpen.add(keyFor(id,item.id)); saveTree();filter.value='';filteredHosts.clear();filteredProjects.clear();
       updateHosts({hosts:hosts.map(h=>h.id!==id?h:{...h,projects:[item,...(h.projects || []).filter(p=>p.id!==item.id)]})});
       forceCatalog();
     },
     onHost(host){
       if (!host?.id) return;
+      catalogHostIds?.add(host.id);
       hostOpen.set(host.id,true);saveTree();filter.value='';filteredHosts.clear();filteredProjects.clear();
       updateHosts({hosts:[...hosts.filter(h=>h.id!==host.id),{...host,projects:hosts.find(h=>h.id===host.id)?.projects || [],pending:true}]});
       forceCatalog();
@@ -457,6 +458,7 @@ export function mountWorkbench(root) {
   }
   function removedThread(message) {
     closeThread(); showPane('tree'); displayTree(); note('tree',message,true);
+    setText(find('#wb-chat-title'),'');setText(find('#wb-chat-location'),'');
     filter.focus({preventScroll:true});
   }
   function chooseThread(branch,thread,step='content',syncUntil=0) {
@@ -667,11 +669,42 @@ export function mountWorkbench(root) {
       if (v===current) for (const b of log.querySelectorAll('[data-before]')) b.disabled=false;
     }
   }
-  function updateHosts(data) {
-    if (appliedHosts===data.hosts) return;
+  function reconcileHostIds(rows) {
+    // A first, slow catalogue may have started before the recent list found
+    // a new connection. Confirm those recent-only IDs on the next catalogue,
+    // even if the server returns 204. Pending/offline hosts still have an ID.
+    const next=new Set(rows.map(host=>host.id));
+    if (!catalogHostIds) for (const row of recentRows) next.add(row.connectionId);
+    const removed=new Set();
+    for (const id of catalogHostIds || hostOpen.keys()) if (!next.has(id)) removed.add(id);
+    catalogHostIds=next;
+    if (!removed.size) return;
+    recentRows=recentRows.filter(row=>!removed.has(row.connectionId));
+    delete directoryCache.recent.snapshot;
+    note('recent','');
+    for (const id of removed) {hostOpen.delete(id);filteredHosts.delete(id);}
+    for (const key of projectOpen) {
+      try {if (removed.has(JSON.parse(key)[0])) projectOpen.delete(key);}
+      catch {projectOpen.delete(key);} // Ignore invalid entries restored from session storage.
+    }
+    for (const cache of [snapshots,unavailableRecent]) {
+      for (const key of cache.keys()) if (removed.has(JSON.parse(key)[0])) cache.delete(key);
+    }
+    // Preserve unsent text and unresolved request IDs. A returning connection
+    // must obtain a fresh transcript before any previous live state can apply.
+    for (const [key,draft] of drafts) if (removed.has(JSON.parse(key)[0])) {
+      if (!draft.sending && !draft.text && !draft.retry) drafts.delete(key);
+      else {draft.createdHere=false;draft.startedId=null;draft.interrupt=null;draft.notice='';}
+    }
+    if (savedRoute && removed.has(savedRoute.connectionId)) {savedRoute=null;saveSelection();}
+    return removed;
+  }
+  function updateHosts(data,fromCatalog=false) {
+    const removed=fromCatalog && reconcileHostIds(data.hosts);
+    if (!removed && appliedHosts===data.hosts) return;
     const version=JSON.stringify(data.hosts);
     appliedHosts=data.hosts;
-    if (projectsVersion===version) return;
+    if (!removed && projectsVersion===version) return;
     projectsVersion=version;
     labelHosts(data.hosts);
     hosts=[...data.hosts].sort((a,b)=>Number(isLocal(b))-Number(isLocal(a)) || hostLabel(a).localeCompare(hostLabel(b),'zh-CN'));
@@ -688,14 +721,16 @@ export function mountWorkbench(root) {
       const host=hosts.find(h=>h.id===branch.scope.connectionId);
       stopLayer(key);
       if (host?.error || host?.pending) {branch.host=host; continue;}
-      if (branch.recentOnly && currentBranch(branch)) {
+      const disappeared=removed && removed.has(branch.scope.connectionId);
+      if (!disappeared && branch.recentOnly && currentBranch(branch)) {
         if (host) branch.host=host;
         refresh('content',null,{verifyMissing:true});
         continue;
       }
-      branches.delete(key); projectOpen.delete(key);
-      if (currentBranch(branch)) removedThread('原项目已移除，请重新选择。');
+      branches.delete(key); projectOpen.delete(key); filteredProjects.delete(key);
+      if (currentBranch(branch)) removedThread(disappeared?'原连接已移除，请重新选择。':'原项目已移除，请重新选择。');
     }
+    if (removed) saveTree();
     if (current) {
       const branch=branchFor(current.scope);
       if (branch) setText(find('#wb-chat-location'),hostLabel(branch.host)+' / '+(branch.item.name || branch.item.id));
@@ -754,7 +789,7 @@ export function mountWorkbench(root) {
     if (!modeReady || (slowQuery && layer==='content' && !explicit)) return;
     if ((transportFault && !reconnect) || document.hidden || disposed || (layer==='content' && !(contentVisible() || (verifyMissing && current))) ||
         (layer==='recent' && (!recentVisible() || (recentUnsupported && !manual && !forceCatalog))) ||
-        (branch && (!branch.rendered || !tree.getClientRects().length || branch.host.error || branch.host.pending))) return;
+        (branch && (branches.get(branch.key)!==branch || !branch.rendered || !tree.getClientRects().length || branch.host.error || branch.host.pending))) return;
     const key=branch?.key || layer;
     if (requests.has(key)) return requests.get(key).promise;
     clearTimeout(timers.get(key)); timers.delete(key);
@@ -771,6 +806,11 @@ export function mountWorkbench(root) {
         const owner=branch || v;
         const cache=directoryCache[layer] || (owner.responseCache ??= {});
         const data=await post(layer,payload,controller.signal,{reconnect,cache});
+        // A newly added connection may be present in recent before its
+        // concurrent catalogue reply. Only wait when its ID is unfamiliar.
+        if (layer==='recent' && catalogHostIds && data.threads.some(row=>!catalogHostIds.has(row.connectionId))) {
+          await requests.get('projects')?.promise;
+        }
         if (controller.signal.aborted || disposed || document.hidden) return;
         if (reconnect) {
           transportFault=null; note('transport','');
@@ -780,18 +820,21 @@ export function mountWorkbench(root) {
         }
         if (layer==='projects') {
           if (!find('#wb-tree-note').classList.contains('wb-error') || catalogError) note('tree','');
-          catalogError=false; updateHosts(data);
+          catalogError=false; updateHosts(data,true);
           if(!slowQuery && !requests.has('recent') && !timers.has('recent')) refresh('recent');
         } else if (layer==='recent') {
           recentUnsupported=false; recentPending=Boolean(data.pending);
-          recentSettled=!recentPending && !data.unavailableHosts?.length;
+          // This response may predate the catalogue that removed a connection.
+          const available=id=>!catalogHostIds || catalogHostIds.has(id);
+          const unavailable=(data.unavailableHosts || []).filter(h=>available(h.id)).map(h=>h.name || h.id);
+          if (data.threads.some(row=>!available(row.connectionId)) || unavailable.length<(data.unavailableHosts?.length || 0)) delete cache.snapshot;
+          recentSettled=!recentPending && !unavailable.length;
           for (const [key,expires] of unavailableRecent) {
             if (Date.now()>=expires || !data.threads.some(row=>recentKey(row)===key)) unavailableRecent.delete(key);
           }
-          const rows=data.threads.filter(row=>!unavailableRecent.has(recentKey(row))).slice(0,15);
+          const rows=data.threads.filter(row=>available(row.connectionId) && !unavailableRecent.has(recentKey(row))).slice(0,15);
           if(JSON.stringify(rows)!==JSON.stringify(recentRows)) {recentRows=rows;drawRecent();}
           restoreSelection();
-          const unavailable=(data.unavailableHosts || []).map(h=>h.name || h.id);
           note('recent',[recentPending?(slowQuery?'部分主机正在连接，稍后可刷新列表。':'正在读取其他主机…'):!rows.length?'暂无最近对话。':'',unavailable.length?'暂时无法连接：'+unavailable.join('、'):''].filter(Boolean).join(' '),Boolean(unavailable.length));
         } else if (layer==='threads') {
           const selected=currentBranch(branch)?current:null;

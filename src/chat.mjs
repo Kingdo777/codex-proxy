@@ -585,6 +585,13 @@ async function reconcileMenu(codex, state) {
     return originalMenuNotice(state, '提醒中的连接、项目或对话已不可用。');
   };
   const hosts = codex.listConnections({includeAliases:true});
+  if (f.screen==='recent' && f.options.some(choice=>choice.action==='recentThread' &&
+      !hosts.some(host=>host.id===choice.value.connectionId))) {
+    // Refresh before interpreting the old number. Otherwise a deleted host
+    // can remain in a saved menu, or its number could select a different chat.
+    return '远程连接已移除，最近对话列表已更新，请使用下面的编号。\n\n' +
+      await open(codex,state,'recent',{page:1},true);
+  }
   if (f.connectionId !== 'local' && !hosts.some(host => host.id === f.connectionId)) {
     if (completionRoot > 0) return restoreCompletionOrigin();
     while (state.stack.length > 1 && top(state).connectionId !== 'local') state.stack.pop();
